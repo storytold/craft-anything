@@ -218,9 +218,10 @@ pub struct RemovePluginParams {
 }
 
 fn save_settings(ctx: &mut Ctx<'_>, next: Settings) -> Result<String, ToolError> {
-    let path = ctx.session.config_dir().join("config.toml");
+    let path = ctx.session.settings_path();
     next.save_to(&path)?;
     ctx.session.settings = next;
+    ctx.session.refresh_settings_stamp();
     Ok(path.display().to_string())
 }
 
@@ -584,11 +585,11 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     if id == "ghidra" {
         // The session's own file, as every other settings change here: an isolated session must
         // never write the person's real config.toml.
-        let config = ctx.session.config_dir().join("config.toml");
-        let s = &mut ctx.session.settings;
-        if s.ghidra_folder_selects_other(&path) {
-            s.engines.ghidra.install_dir = None;
-            s.save_to(&config)?;
+        let config = ctx.session.settings_path();
+        if ctx.session.settings.ghidra_folder_selects_other(&path) {
+            ctx.session.settings.engines.ghidra.install_dir = None;
+            ctx.session.settings.save_to(&config)?;
+            ctx.session.refresh_settings_stamp();
         }
     }
     Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string()})))
@@ -616,23 +617,42 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
     }
     let mut doc = serde_json::to_value(settings).map_err(|e| ToolError::internal(e.to_string()))?;
     let mut pointer = String::new();
+    let mut parent_pointer = String::new();
+    let mut missing_keys: Option<Vec<String>> = None;
     for (i, part) in parts.iter().enumerate() {
         let Some(obj) = doc.pointer(&pointer).and_then(Value::as_object) else {
             return Err(ToolError::invalid(format!("{} has no settings inside it.", parts.get(..i).unwrap_or_default().join("."))));
         };
+        let is_last = i + 1 == parts.len();
         if !obj.contains_key(*part) {
-            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            let mut keys: Vec<String> = obj.keys().cloned().collect();
             keys.sort_unstable();
-            return Err(ToolError::invalid(format!("There's no setting {key:?}.")).with_remediation(format!("Keys here: {}.", keys.join(", "))));
+            if !is_last {
+                return Err(ToolError::invalid(format!("There's no setting {key:?}.")).with_remediation(format!("Keys here: {}.", keys.join(", "))));
+            }
+            parent_pointer.clone_from(&pointer);
+            missing_keys = Some(keys);
         }
         pointer.push('/');
         pointer.push_str(&part.replace('~', "~0").replace('/', "~1"));
     }
-    if let Some(slot) = doc.pointer_mut(&pointer) {
+    if missing_keys.is_some() {
+        if let Some((last, _)) = parts.split_last()
+            && let Some(parent) = doc.pointer_mut(&parent_pointer).and_then(Value::as_object_mut)
+        {
+            parent.insert((*last).to_string(), value);
+        }
+    } else if let Some(slot) = doc.pointer_mut(&pointer) {
         *slot = value;
     }
     let mut next: Settings = serde_json::from_value(doc)
         .map_err(|e| ToolError::invalid(format!("That value doesn't fit {key}: {e}")).with_remediation("Check the type in settings_show."))?;
+    if let Some(keys) = missing_keys {
+        let round_trip = serde_json::to_value(&next).map_err(|e| ToolError::internal(e.to_string()))?;
+        if round_trip.pointer(&pointer).is_none() {
+            return Err(ToolError::invalid(format!("There's no setting {key:?}.")).with_remediation(format!("Keys here: {}.", keys.join(", "))));
+        }
+    }
     // Not part of the saved settings, so the round trip above drops them: keep this session's.
     next.engines.only_configured = settings.engines.only_configured;
     next.not_loaded.clone_from(&settings.not_loaded);
@@ -641,10 +661,12 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
 
 fn settings_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetParams = parse_params(params)?;
-    let next = with_setting(&ctx.session.settings, &p.key, p.value)?;
-    let path = ctx.session.config_dir().join("config.toml");
+    let path = ctx.session.settings_path();
+    let base = crate::settings::read_for_merge_save(&path, &ctx.session.settings)?;
+    let base = ctx.session.with_runtime_flags(base);
+    let next = with_setting(&base, &p.key, p.value)?;
     next.save_to(&path)?;
-    ctx.session.settings = next;
+    ctx.session.publish_saved_settings(next);
     Ok(ToolOutput::Value(json!({"set": p.key, "path": path.display().to_string()})))
 }
 
@@ -665,6 +687,36 @@ mod tests {
         assert!(with_setting(&s, "version", json!(9)).is_err());
         assert!(with_setting(&s, "auto_mode.inner", json!(1)).is_err());
         assert!(with_setting(&s, "", json!(1)).is_err());
+    }
+
+    #[test]
+    fn with_setting_accepts_omitted_optional_fields_and_rejects_unknown_keys() {
+        let s = Settings::default();
+        assert_eq!(s.ui_scale, None);
+        assert_eq!(with_setting(&s, "ui_scale", json!(1.7)).unwrap().ui_scale, Some(1.7));
+        let bad_type = with_setting(&s, "ui_scale", json!("big")).unwrap_err();
+        assert!(bad_type.message.contains("doesn't fit ui_scale"), "{bad_type:?}");
+        let unknown = with_setting(&s, "ui_scael", json!(1.7)).unwrap_err();
+        assert!(unknown.message.contains("There's no setting"), "{unknown:?}");
+        assert!(unknown.remediation.unwrap_or_default().contains("Keys here:"));
+    }
+
+    #[test]
+    fn settings_set_accepts_ui_scale_omitted_on_disk_with_pending_ui_zoom() {
+        let mut s = crate::testing::session();
+        let path = s.settings_path();
+        s.settings.save_to(&path).unwrap();
+        s.refresh_settings_stamp();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("ui_scale"));
+
+        let base = s.settings.clone();
+        let mut edited = base.clone();
+        edited.ui_scale = Some(1.5);
+        s.record_ui_edits(&base, &edited);
+
+        let e = Engine::new(s);
+        e.call("settings_set", json!({"key": "ui_scale", "value": 1.7}), CallOptions::new(Caller::Cli)).unwrap();
+        assert_eq!(Settings::load_from(&path).ui_scale, Some(1.7));
     }
 
     /// Changing a setting rebuilds the settings from their saved form, which has no room for why
