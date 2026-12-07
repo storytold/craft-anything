@@ -517,6 +517,21 @@ Every round spends the person's money or quota. One that can't do anything shoul
       a limit the person sets. That price is an estimate, so a limit that holds reserves each
       turn's input and output allowance, counts calls in flight, in parallel and retried, and
       settles against what the turn used; a turn whose use isn't known doesn't count as money
+      left. #503's spending controls wait on R5.2's wide-PR decision too
+- [x] Show the plan's usage limits beside a project's time, tokens and cost (#941, first half).
+      Claude Code's `rate_limit_event` (shape read from Claude Code 2.1.332's own message schema:
+      `status`, `rateLimitType`, `utilization`, `resetsAt`, `unifiedWindows`) is read into typed
+      `LimitWindow`s and saved with the builder's turn in `usage.json` as `plan`, so `project_show`
+      gives it to the CLI and MCP; no extra network calls. Agents that report none are said to.
+      Unit tests of the parser, the record and the screen's words, a stand-in Claude Code turn
+      through the worker, a UI smoke test. Not seen live: the stand-in prints the event's shape
+      - claimed: ilijachrchev, branch feature/941-agent-usage
+- [ ] #941, second half: an optional limit the person sets (pause when a window passes N%, at the
+      next turn boundary, with the existing Pause), read from the `plan` the builder last
+      reported. The issue's comments ask a maintainer whether it should wait for a decision
+- [ ] Plan limits from other agents and from questions: only Claude Code's stream is read, and
+      only the builder's turns are saved (a question's turn reports limits too but isn't)
+- [ ] Check live that a real Claude Code subscription build shows its 5-hour and weekly rows
       left. R2.12's limits per asset type (from #503) wait on this
 - [ ] Check live that the stop fires on a real API-backend build and the message reads well. It
       fired on a local Ollama build (the same built-in loop) after two turns that changed nothing

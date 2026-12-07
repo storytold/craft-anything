@@ -2264,7 +2264,8 @@ mod tests {
         let event =
             |status: &str| json!({"type":"rate_limit_event","rate_limit_info":{"status":status,"resetsAt":4_102_444_800u64,"rateLimitType":"seven_day"}});
         let mut p = StreamParser::new(adapter_for("claude-code"));
-        assert!(p.line(&event("rejected").to_string()).is_empty(), "nothing to show by itself");
+        let said = p.line(&event("rejected").to_string());
+        assert!(matches!(said.as_slice(), [AgentEvent::PlanUsage { .. }]), "only the window's figures by itself (#941): {said:?}");
         let events = p.line(&error.to_string());
         assert_eq!(p.failure, Some(TurnFailure::new(FailureKind::UsageLimit)));
         assert!(!p.failure.unwrap().retryable());
@@ -2281,6 +2282,29 @@ mod tests {
         p.line(&event("allowed").to_string());
         p.line(&error.to_string());
         assert_eq!(p.failure, Some(TurnFailure::new(FailureKind::RateLimited)));
+    }
+
+    /// #941: a `rate_limit_info` of an unexpected shape gives what it can and never fails: a field
+    /// of the wrong type or out of range is left out, an unknown status is unknown, and a window
+    /// named only in `unifiedWindows` is still read.
+    #[test]
+    fn claude_limit_windows_take_only_what_is_well_formed() {
+        use craft_anything_engine::workspace::LimitStatus;
+        let mut info = json!({
+            "status": "throttled",
+            "rateLimitType": "five_hour",
+            "utilization": "high",
+            "resetsAt": -5,
+            "unifiedWindows": {"seven_day": {"utilization": -1.0, "resetsAt": 7, "status": "rejected"}, "bad": 3}
+        });
+        info["unifiedWindows"]["x".repeat(65)] = json!({"utilization": 0.5, "resetsAt": 1});
+        let windows = adapters::claude_limit_windows(&info);
+        let names: Vec<_> = windows.iter().map(|w| w.window.as_str()).collect();
+        assert_eq!(names, ["five_hour", "seven_day"]);
+        assert_eq!((windows[0].status, windows[0].used, windows[0].resets_at), (LimitStatus::Unknown, None, None));
+        assert_eq!((windows[1].status, windows[1].used, windows[1].resets_at), (LimitStatus::Rejected, None, Some(7)));
+        assert!(adapters::claude_limit_windows(&json!({"status": "allowed"})).is_empty(), "no window named, nothing to keep");
+        assert!(adapters::claude_limit_windows(&json!("not an object")).is_empty());
     }
 
     #[test]

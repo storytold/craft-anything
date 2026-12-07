@@ -14,6 +14,10 @@ mod stall;
 #[path = "empty_turn_tests.rs"]
 mod empty_turn;
 
+#[cfg(unix)]
+#[path = "plan_usage_tests.rs"]
+mod plan_usage;
+
 // Helpers that take a built-in kind's id, so each test reads as one line.
 fn kind(id: &str) -> Arc<dyn TargetKind> {
     KindRegistry::built_in().get(id).unwrap()

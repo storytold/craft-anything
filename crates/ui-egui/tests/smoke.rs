@@ -3803,6 +3803,43 @@ fn a_projects_saved_time_and_ai_use_show_beside_it_and_the_session_total_in_the_
     h.get_by_label("about $3.21 (estimate)");
 }
 
+/// #941: the plan's usage limits the builder reported show beside time, tokens and cost, and an
+/// agent that reported none is said to.
+#[test]
+fn a_projects_plan_limits_show_beside_its_usage_or_say_they_were_not_reported() {
+    use craft_anything_engine::workspace::{LimitStatus, LimitWindow, PlanUsage, ProjectUsage};
+    for reported in [true, false] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        let windows = [LimitWindow { window: "five_hour".into(), status: LimitStatus::Warning, used: Some(0.82), resets_at: Some(4_102_444_800) }];
+        let windows: &[LimitWindow] = if reported { &windows } else { &[] };
+        ProjectUsage::update(&root, |u| {
+            u.work_ms = 725_000;
+            u.add_turn(1_000, 100, Some(0.5), true);
+            u.plan = Some(PlanUsage::record(None, "Claude Code", windows, 4_000_000_000));
+        })
+        .unwrap();
+        let mut h = harness(move || {
+            let mut a = demo::app(demo::engine(Mode::Beginner, true));
+            demo::fill_project(&mut a);
+            if let Some(ws) = a.workspace.as_mut() {
+                ws.root = root.clone();
+            }
+            a
+        });
+        h.run_steps(3);
+        h.get_by_label("Time spent");
+        if reported {
+            h.get_by_label("5-hour limit");
+            h.get_by_label_contains("82% used, resets in");
+            h.get_by_label_contains("Reported by Claude Code");
+        } else {
+            assert!(h.query_by_label("5-hour limit").is_none());
+            h.get_by_label("Claude Code hasn't reported its plan's usage limits, so they can't be shown.");
+        }
+    }
+}
+
 #[test]
 fn a_big_cost_doesnt_paint_over_its_caption() {
     use craft_anything_engine::workspace::ProjectUsage;

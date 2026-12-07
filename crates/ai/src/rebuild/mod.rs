@@ -23,7 +23,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{CheckResult, LimitWindow, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -440,7 +440,7 @@ impl RebuildRun {
                     ctx.run(&mut ws, entry, api, extractor, kept_without_api, &opts)
                 }));
                 let (ok, message, paused) = run_outcome(result, &mut ws);
-                ctx.record_usage(None);
+                ctx.record_usage(None, &[]);
                 // The CLI can exit as soon as it sees completion: release the helper while its
                 // supervisor threads are still available to stop it.
                 drop(awake);
@@ -752,15 +752,17 @@ impl Worker {
     /// Add the time worked since the last record (and an agent turn's tokens and reported cost)
     /// to the project's usage.json. A question can add its own cost at the same time; a failure is
     /// logged and the build carries on.
-    fn record_usage(&mut self, turn: Option<&AgentEvent>) {
+    /// `limits` are the plan's limit windows the turn's agent reported during it (#941).
+    fn record_usage(&mut self, turn: Option<&AgentEvent>, limits: &[LimitWindow]) {
         let Some(clock) = self.usage.as_mut() else { return };
         let ms = u64::try_from(clock.since.elapsed().as_millis()).unwrap_or(u64::MAX);
         clock.since = Instant::now();
         let saved = ProjectUsage::update(&clock.root, |u| {
             u.work_ms = u.work_ms.saturating_add(ms);
-            if let Some(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) = turn {
+            if let Some(AgentEvent::TurnDone { backend, input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate }) = turn {
                 u.tokens_incomplete |= *tokens_unknown;
                 u.add_turn(*input_tokens, *output_tokens, *cost_usd, *cost_is_estimate);
+                u.plan = Some(PlanUsage::record(u.plan.take(), backend, limits, crate::cli_agents::unix_now()));
             }
         });
         if let Err(e) = saved {
@@ -1588,6 +1590,8 @@ impl Worker {
         }
         let mut reply = String::new();
         let mut failed = None;
+        // The plan's limit windows the agent reports during this turn, saved with it (#941).
+        let mut limits: Vec<LimitWindow> = Vec::new();
         let mut said = HashMap::new();
         // An API builder's next tool (a decompile waiting on Ghidra, #1714) may already hold the
         // session when its last one finishes: the refresh waits for a free moment, so the loop
@@ -1641,11 +1645,12 @@ impl Worker {
                         ws.manifest.decompiled = true
                     }
                     AgentEvent::Error { message, remediation, .. } => failed = Some((message.clone(), remediation.clone())),
+                    AgentEvent::PlanUsage { windows } => limits.extend(windows.iter().cloned()),
                     _ => {}
                 }
                 let done = matches!(e, AgentEvent::TurnDone { .. });
                 if done {
-                    self.record_usage(Some(&e));
+                    self.record_usage(Some(&e), &limits);
                 }
                 // A saved session that isn't on this computer isn't the build failing: the turn
                 // starts a new one (or, with nothing to start it from, the run's error says why).
@@ -1700,7 +1705,7 @@ impl Worker {
                 return Err(error);
             }
             if self.usage.as_ref().is_some_and(|c| c.since.elapsed() >= USAGE_FLUSH) {
-                self.record_usage(None);
+                self.record_usage(None, &[]);
             }
             std::thread::sleep(Duration::from_millis(120));
         }

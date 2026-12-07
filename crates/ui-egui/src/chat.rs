@@ -24,8 +24,9 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
                 chat.push(ChatItem::Assistant { text, backend: None, streaming: true });
             }
         }
-        // For logs and the Raw tab, not the conversation.
-        AgentEvent::Output { .. } | AgentEvent::Raw { .. } => {}
+        // For logs and the Raw tab, not the conversation; plan usage is shown with the project's
+        // usage (#941).
+        AgentEvent::Output { .. } | AgentEvent::Raw { .. } | AgentEvent::PlanUsage { .. } => {}
         AgentEvent::Status { text } => {
             if let Some(ChatItem::Status(s)) = chat.last_mut() {
                 *s = text;

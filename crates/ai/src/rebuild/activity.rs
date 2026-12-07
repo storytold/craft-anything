@@ -219,6 +219,8 @@ impl Activity {
             RunEvent::Agent(a) => match a {
                 // The raw stream's own text (#547): not a line of the activity log.
                 AgentEvent::TextDelta { .. } | AgentEvent::Raw { .. } => {}
+                // Shown with the project's usage (#941), not as a line of the log.
+                AgentEvent::PlanUsage { .. } => {}
                 AgentEvent::Status { text } => new.push((LineKind::Note, text.clone())),
                 AgentEvent::Output { text } => new.push((LineKind::Output, text.clone())),
                 AgentEvent::ToolStarted { tool, .. } if is_checklist(tool) => new.push((LineKind::Note, "Updated its checklist".into())),
