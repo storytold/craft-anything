@@ -1649,6 +1649,15 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r2.2-uninstall-blocker-advice
 - [ ] See whether Hermes still fails on 0.3.0 (#460: the fix its `fixed` label names was already in
       0.3.0 when it was filed, and it gives no version)
+- [x] A Hermes `-z` turn that shows no sign of work (no output, no file changed in the project
+      outside Craft Anything's own files) for 20 minutes (`cli_agents::silent::SILENT_TURN_LIMIT`)
+      ends with `FailureKind::NoProgress`, not retried, and a message that names ACP mode and
+      Hermes's logs, instead of waiting for the builder's 8-hour idle deadline (#1692)
+      (claimed: ilijachrchev, branch bugfix/1692-silent-hermes-turn)
+- [ ] Find why Hermes's one-shot turns in #1692 never finish (Hermes itself, its model or its
+      setup); the watch above only ends them sooner. Run a live Hermes turn through the watch
+- [ ] A silent turn over SSH is still judged on output alone, by the idle deadline: the project's
+      files are on the other computer
 
 **Approvals:**
 - [ ] **decision** One approval behaviour across agents, and whether we want an auto-approve mode
