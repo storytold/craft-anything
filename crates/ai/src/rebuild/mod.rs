@@ -967,6 +967,8 @@ impl Worker {
         let remote = remote_host.is_some();
         if api.is_none() {
             let adapter = opts.adapters.for_backend(&entry.config.model, &entry.options);
+            let auto_mode = self.engine.session().settings.auto_mode;
+            commands_policy_can_be_enforced(adapter.as_ref(), &entry.config.name, ws, auto_mode)?;
             if let Some(host) = remote_host {
                 adapter.check_remote_tool_server(host, &self.stop)?;
                 // The settings check may be slow (one ssh read), so it follows the run's stop.
@@ -1885,6 +1887,31 @@ fn unchecked_build_error(e: ToolError) -> ToolError {
         out = out.with_details(details);
     }
     out
+}
+
+/// A project whose effective Commands approval is Ask or Refuse relies on the host seeing every
+/// command: Refuse blocks them all, and Ask shows an approval card for each one. One that can run
+/// some on its own (Qwen Code's read-only shell commands, or those its own saved allow rules cover)
+/// would run them anyway, so the run only starts when Commands approval is Allow.
+fn commands_policy_can_be_enforced(
+    adapter: &dyn crate::cli_agents::adapters::AgentAdapter,
+    name: &str,
+    ws: &Workspace,
+    auto_mode: bool,
+) -> Result<(), ToolError> {
+    use craft_anything_engine::workspace::{ActionKind, Approval};
+    if !adapter.runs_some_commands_unasked() {
+        return Ok(());
+    }
+    let mode = match ws.manifest.approval(ActionKind::Commands, auto_mode) {
+        Approval::Allow => return Ok(()),
+        Approval::Ask => "asks before commands",
+        Approval::Refuse => "refuses commands",
+    };
+    Err(ToolError::invalid(format!(
+        "This project {mode}, but {name} can run some commands (read-only shell commands or saved allow rules) without asking the host."
+    ))
+    .with_remediation("Build with another AI, or set this project's Commands approval to Allow, then try again."))
 }
 
 fn not_working(ws: &Workspace) -> ToolError {
