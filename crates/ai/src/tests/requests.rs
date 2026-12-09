@@ -94,6 +94,47 @@ fn a_model_reply_in_a_project_is_recorded_and_read_by_the_tool() {
 }
 
 #[test]
+fn a_late_builder_request_does_not_recreate_or_write_into_another_project() {
+    use craft_anything_engine::ai_requests::RequestResult;
+    use craft_anything_engine::workspace::{MANIFEST, TargetRef, Workspace};
+
+    let _alone = one_at_a_time();
+    for (backend, deleted, replaced) in
+        [("Requests-current-build", false, false), ("Requests-deleted-build", true, false), ("Requests-replaced-build", true, true)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("build");
+        let original = Workspace::create_at(&root, "Original", "Build a website", TargetRef::None, None).unwrap();
+        let tag = Tag { project: Some(root.clone()), project_identity: Some(original.identity().unwrap().clone()), ..Tag::default() };
+        let retry = tag.again();
+        let request = Call::start(Some(Count { backend, model: "m", tag: &retry, stop: None }));
+        if deleted {
+            // A pending backend request must not hold a reservation that blocks deletion.
+            original.delete().unwrap();
+            if replaced {
+                Workspace::create_at(&root, "Replacement", "Keep this new project", TargetRef::None, None).unwrap();
+            }
+        }
+        let manifest = (!deleted || replaced).then(|| std::fs::read(root.join(MANIFEST)).unwrap());
+        request.finish(&Ok::<(), ToolError>(()));
+        assert!(live_of(backend).iter().any(|record| record.retry && record.result == RequestResult::Success), "the request is still visible in memory");
+        if let Some(saved) = manifest {
+            assert_eq!(std::fs::read(root.join(MANIFEST)).unwrap(), saved);
+        } else {
+            assert!(!root.join(MANIFEST).exists(), "the deleted project must not regain its manifest");
+        }
+        if deleted {
+            // delete deliberately retains its terminal inbox shell; it must gain no journal.
+            assert!(!journal::journal_dir(&root).exists(), "a late request must not recreate a journal or write into the replacement");
+        } else {
+            let recorded = craft_anything_engine::ai_requests::read(&root, &journal::days(&root), || Ok(())).unwrap();
+            assert_eq!(recorded.requests.len(), 1, "a current build keeps its request record");
+            assert_eq!(recorded.requests[0].backend, backend);
+        }
+    }
+}
+
+#[test]
 fn a_failed_request_and_unreported_tokens_are_recorded_as_such() {
     let _alone = one_at_a_time();
     let refused = json!({"error":{"message":"walrus-error-text"}}).to_string();
