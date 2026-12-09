@@ -489,6 +489,20 @@ fn project_build_finish(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
     let mut items = feed::load_for_write(&ws);
     items.push(feed::FeedItem::Step { step: Step::Done, text: CALLED_DONE.into() });
     feed::save(&ws.root, &mut items)?;
+    // Called done: a later Try again must not start already stalled on the old unchanged-turn count.
+    crate::workspace::progress::BuildProgress::load(&ws.root)
+        .and_then(|mut progress| {
+            progress.reset();
+            progress.request = Default::default();
+            progress.save(&ws.root)
+        })
+        .map_err(|e| {
+            let remediation = e
+                .remediation
+                .map(|r| format!("{r} Then call project_build_finish again."))
+                .unwrap_or_else(|| "Fix the project's build progress file, then call project_build_finish again.".into());
+            ToolError::new(e.code, format!("Marked the build Ready, but couldn't reset the unchanged-turn count: {}", e.message)).with_remediation(remediation)
+        })?;
     Ok(ToolOutput::Value(json!({"project": ws.root, "status": ws.manifest.status})))
 }
 
@@ -829,9 +843,17 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(d.path(), "Site", "A website", TargetRef::None).unwrap();
         ws.set_status(Status::Stopped, "Paused.").unwrap();
+        // The build stalled: two builder turns changed no files. Calling it done clears that count,
+        // so a later Try again doesn't start already stalled on it.
+        let stalled = crate::workspace::progress::BuildProgress { unchanged_turns: 2, ..Default::default() };
+        stalled.save(&ws.root).unwrap();
+        assert!(crate::workspace::progress::BuildProgress::load(&ws.root).unwrap().stalled());
         let e = Engine::new(crate::testing::session());
         let r = e.call("project_build_finish", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(r["result"]["status"], "ready", "{r}");
+        let after = crate::workspace::progress::BuildProgress::load(&ws.root).unwrap();
+        assert_eq!(after.unchanged_turns, 0, "calling it done resets the unchanged-turn count");
+        assert!(!after.stalled());
         let ws = Workspace::open(&ws.root).unwrap();
         assert_eq!((ws.manifest.status, ws.manifest.note.as_str()), (Status::Ready, CALLED_DONE));
         let items = feed::load(&ws);
@@ -841,6 +863,11 @@ mod tests {
         );
         let err = e.call("project_build_finish", json!({"project": d.path().join("nope")}), CallOptions::new(Caller::Cli)).unwrap_err();
         assert!(err.message.contains("isn't a project folder"), "{err:?}");
+
+        std::fs::write(ws.root.join(crate::workspace::progress::BUILD_PROGRESS_FILE), b"{ not json").unwrap();
+        let err = e.call("project_build_finish", json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert!(err.message.contains("Ready") && err.message.contains("unchanged-turn count"), "{err:?}");
+        assert!(err.remediation.as_deref().is_some_and(|r| r.contains("project_build_finish")), "{err:?}");
     }
 
     #[test]

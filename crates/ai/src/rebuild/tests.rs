@@ -564,6 +564,7 @@ fn notes_added_while_it_works_reach_the_agent_at_its_next_step() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     assert!(w.added(&mut ws, true, true).unwrap().is_none(), "nothing added, nothing to say");
@@ -712,6 +713,7 @@ fn notes_worker(ws: &Workspace, run: &RebuildRun) -> Worker {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     }
 }
@@ -1818,6 +1820,7 @@ fn an_api_backend_builds_with_the_build_tools() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     w.attach(&ws).unwrap();
@@ -2029,6 +2032,7 @@ fn the_mechanics_sheet_is_required_without_claiming_effective_behavior() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let check = |round| w.run_checks(&ws, &SheetKind, round).unwrap().remove(0);
@@ -2218,7 +2222,12 @@ mod picking_up_a_build {
                 std::fs::write(&file, (left - 1).to_string()).unwrap();
                 return Err(ToolError::new(ErrorCode::EngineMissing, "the WebSocket is closed"));
             }
-            Ok(CheckResult::new(self.id(), cx.round, true, "Fine."))
+            let mut result = CheckResult::new(self.id(), cx.round, true, "Fine.");
+            // A working build with something still unmet that no edit to the files can settle.
+            if cx.ws.root.join("unmet-check").is_file() {
+                result.unknowns.push("The likeness couldn't be confirmed.".into());
+            }
+            Ok(result)
         }
     }
 
@@ -3379,6 +3388,107 @@ mod picking_up_a_build {
         );
     }
 
+    /// A finished app (files in app/, a working build) whose last unmet check can't be settled by
+    /// editing: two unchanged builder turns end the run Ready, naming what is unmet, and Try again
+    /// on it ends Ready too, without another builder turn.
+    #[test]
+    fn two_unchanged_turns_on_finished_work_end_ready_not_in_an_error() {
+        let b = bench();
+        let ws = worked_on(&b);
+        std::fs::write(ws.app_dir().join("index.html"), "<h1>Bakery</h1>").unwrap();
+        std::fs::write(ws.root.join("unmet-check"), "1").unwrap();
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "finished work isn't an error: {feed:?}");
+        assert_eq!(prompts_given(&b), 2, "it stops refining after two unchanged turns");
+        let saved = Workspace::open(&ws.root).unwrap();
+        assert_eq!(saved.manifest.status, Status::Ready);
+        assert!(
+            feed.iter().any(|i| matches!(i, feed::FeedItem::Step { step: Step::Done, text } if text.contains("nothing left to change"))),
+            "the summary says the builder found nothing to change: {feed:?}"
+        );
+        assert!(!feed.iter().any(|i| matches!(i, feed::FeedItem::Error { .. })), "{feed:?}");
+
+        // Try again starts with the count at its limit: still Ready, and no builder turn is paid for.
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "{feed:?}");
+        assert_eq!(prompts_given(&b), 2, "a resumed run on finished work asks the builder for nothing");
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Ready);
+    }
+
+    /// The stand-in writes `new-<n>.txt` into app/ on its first `times` turns, so a request is
+    /// carried out for that many turns and then the builder has nothing left to change.
+    fn builder_changes_files_for(b: &Bench, ws: &Workspace, times: usize) {
+        let agent = b._dir.path().join("agent.sh");
+        let script = std::fs::read_to_string(&agent).unwrap();
+        let counter = b._dir.path().join("turns.txt");
+        let change = format!(
+            "n=$(cat '{c}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{c}'\nif [ $n -le {times} ]; then echo dark > '{app}/new-'$n'.txt'; fi\n",
+            c = counter.display(),
+            app = ws.app_dir().display()
+        );
+        std::fs::write(&agent, script.replacen("echo Done.", &(change + "echo Done."), 1)).unwrap();
+    }
+
+    /// Finished work whose last unmet check can't be settled by editing: ended Ready once, with
+    /// the unchanged-turn count at its limit.
+    fn finished_and_stalled(b: &Bench) -> Workspace {
+        let ws = worked_on(b);
+        std::fs::write(ws.app_dir().join("index.html"), "<h1>Bakery</h1>").unwrap();
+        std::fs::write(ws.root.join("unmet-check"), "1").unwrap();
+        let (ok, feed) = try_it(b, &ws);
+        assert!(ok, "{feed:?}");
+        assert_eq!(prompts_given(b), 2);
+        ws
+    }
+
+    /// #1478 review: the passing checks of the round before a follow-up say nothing about it. When
+    /// the builder changes no file for the request, the run stays the error and isn't called Ready.
+    #[test]
+    fn a_request_the_builder_changed_nothing_for_is_not_called_ready() {
+        let b = bench();
+        let ws = finished_and_stalled(&b);
+        // The conversation keeps the first run's Ready: only what the request's run said is looked at.
+        let earlier = feed::load(&Workspace::open(&ws.root).unwrap()).len();
+        let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("add dark mode".into()), ..RunOptions::default() });
+        assert!(!ok, "the request was never carried out: {feed:?}");
+        assert_eq!(prompts_given(&b), 4, "it asked for two builder turns for the request");
+        let said = feed.get(earlier..).unwrap_or_default();
+        assert!(said.iter().any(|i| matches!(i, feed::FeedItem::Error { .. })), "{said:?}");
+        assert!(!said.iter().any(|i| matches!(i, feed::FeedItem::Step { step: Step::Done, .. })), "no Ready for a request nothing was done for: {said:?}");
+        assert_ne!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Ready);
+    }
+
+    /// The other side of it: the builder did carry the request out (it changed a file), then had
+    /// nothing more to change, so the run ends Ready.
+    #[test]
+    fn a_request_the_builder_carried_out_then_stalled_on_ends_ready() {
+        let b = bench();
+        let ws = finished_and_stalled(&b);
+        builder_changes_files_for(&b, &ws, 1);
+        let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("add dark mode".into()), ..RunOptions::default() });
+        assert!(ok, "the request changed files, then the builder had nothing left: {feed:?}");
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.status, Status::Ready);
+        assert!(ws.app_dir().join("new-1.txt").is_file());
+    }
+
+    /// #1478 review (CodeRabbit): a check still owed means the stored round doesn't cover the app
+    /// as it is, so a stall is not Ready even on a passing round.
+    #[test]
+    fn a_stall_with_a_check_still_owed_is_not_called_ready() {
+        let b = bench();
+        let ws = finished_and_stalled(&b);
+        let mut owed = Workspace::open(&ws.root).unwrap();
+        owed.manifest.awaiting_check = true;
+        owed.save().unwrap();
+        // A blank message isn't a request, and isn't Try again's check-only resume either: the run
+        // starts at the builder, where the count is already at its limit.
+        let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("  ".into()), ..RunOptions::default() });
+        assert!(!ok, "the owed check keeps the stall an error: {feed:?}");
+        assert_eq!(prompts_given(&b), 2, "no builder turn is paid for");
+        assert!(feed.iter().any(|i| matches!(i, feed::FeedItem::Error { .. })), "{feed:?}");
+        assert!(Workspace::open(&ws.root).unwrap().manifest.awaiting_check, "the check is still owed");
+    }
+
     /// The empty-folder wording is only for an empty app/: a folder with files gets the plain stop.
     #[test]
     fn the_stop_names_an_empty_app_and_only_then() {
@@ -3564,6 +3674,7 @@ pub(crate) fn check_worker(ws: &Workspace, deep: bool) -> Worker {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
@@ -4174,6 +4285,7 @@ fn preparing_the_builders_agent_does_not_lock_up() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let entry = crate::BackendEntry {
@@ -4219,6 +4331,7 @@ fn the_run_answers_the_builders_own_check_during_its_turn() {
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let mut builder = ChecksItsWork { root: ws.root.clone(), asked: None, reply: None };
@@ -4260,6 +4373,7 @@ fn a_stopped_build_answers_the_check_it_took() {
         usage: None,
         self_check: Some((Arc::new(SheetKind), 90.0)),
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let asks = Inbox::new(self_check::asks_dir(&ws.root));
@@ -4421,6 +4535,7 @@ fn decompiling_once_is_remembered_by_the_project() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let mut builder = Decompiles { events: Vec::new() };
@@ -4488,6 +4603,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let mut builder = AsksConsent::default();
@@ -4739,6 +4855,7 @@ fn a_note_the_builder_took_at_a_step_joins_the_feed_and_isnt_sent_again() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let dir = notes::notes_dir(&ws.inbox_dir());
@@ -5198,6 +5315,7 @@ fn a_session_left_on_another_computer_starts_a_new_one_from_the_project() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let first = resumed_elsewhere("THE BRIEF", &ws.manifest.last_reply, None);
@@ -5256,6 +5374,7 @@ fn a_missing_session_with_nothing_to_start_from_is_said_plainly() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let e = w
@@ -5325,6 +5444,7 @@ fn the_builders_conversation_travels_with_the_project() {
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
     let adapter = KeepsSessions(store.path().to_path_buf());
@@ -5405,6 +5525,7 @@ fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync
         usage: None,
         self_check: None,
         reset_progress_after_notes: false,
+        note_read_baseline: None,
         taken_in_turn: Vec::new(),
     };
 
@@ -5501,6 +5622,7 @@ fn a_later_run_opens_the_projects_program_again_for_the_builder() {
             usage: None,
             self_check: None,
             reset_progress_after_notes: false,
+            note_read_baseline: None,
             taken_in_turn: Vec::new(),
         };
         w.reopen_target(&mut ws, app.as_ref(), true, deep).unwrap();

@@ -22,7 +22,7 @@ use crate::{AgentEvent, AiHub, BackendKind, Conversation, Role};
 use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
-use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
+use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress, OpenRequest};
 use craft_anything_engine::workspace::{CheckResult, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
@@ -420,6 +420,7 @@ impl RebuildRun {
             usage: Some(UsageClock { root: root.clone(), since: Instant::now() }),
             self_check: None,
             reset_progress_after_notes: false,
+            note_read_baseline: None,
             taken_in_turn: Vec::new(),
             keys: hub.keys.clone(),
             kept_checks: Mutex::default(),
@@ -658,6 +659,8 @@ struct Worker {
     self_check: Option<(Arc<dyn kinds::TargetKind>, f64)>,
     /// A hook consumed a new request; persist its reset only after the builder finishes.
     reset_progress_after_notes: bool,
+    /// App fingerprint when a mid-turn note was claimed by the builder's hook.
+    note_read_baseline: Option<String>,
     /// Notes the builder's hook took during the turn under way. If that turn ends with its
     /// conversation lost or too long, they go to the new one (review of #2043).
     taken_in_turn: Vec<Note>,
@@ -958,6 +961,7 @@ impl Worker {
         // unchanged files; restarting the app or resuming a paused run keeps the saved count.
         if opts.message.as_deref().is_some_and(|m| !m.trim().is_empty()) {
             progress.reset();
+            progress.request.arrived(None);
             progress.save(&ws.root)?;
             // Ghidra, if the person stopped it for this project, may be used again (#948).
             let_ghidra_run_again(&ws.root, opts.asked);
@@ -1117,6 +1121,19 @@ impl Worker {
         }
         let mut refinements = 0;
         let mut reminded = false;
+        // Set when the builder changed nothing on finished work: the run ends Ready and says so.
+        let mut nothing_left_to_change = false;
+        // A request this run was started with (a message, notes an earlier run left, or an
+        // unfulfilled request kept from a stalled run) or that reached it since, and whether the
+        // builder has carried it out.
+        let mut request = progress.request.clone();
+        if new_request || !self.notes.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            request.arrived(None);
+            if progress.request != request {
+                progress.request = request.clone();
+                progress.save(&ws.root)?;
+            }
+        }
         // The builder finished and only the check didn't: the build is there to check.
         let mut only_check = carrying_on && !first && opts.message.is_none() && ws.manifest.awaiting_check;
         loop {
@@ -1124,10 +1141,23 @@ impl Worker {
                 progress = BuildProgress::load(&ws.root)?;
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
                     progress.before_turn(fingerprint);
+                    request.seen(progress.fingerprint.as_deref());
+                    progress.request = request.clone();
+                    progress.save(&ws.root)?;
                     if progress.stalled() {
+                        if let Some(added) = self.added(ws, deep, sees_pictures)? {
+                            apply_added(ws, &mut request, &mut asked, &mut progress, &mut prompt, true, added)?;
+                            continue;
+                        }
+                        // Try again on finished work: the last checks found a working build in a
+                        // non-empty app/, so there is nothing to refine by editing files.
+                        let notes_pending = !self.notes.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
+                        if stall_ends_ready(ws, &request, progress.fingerprint.as_deref(), notes_pending) {
+                            nothing_left_to_change = true;
+                            break;
+                        }
                         return Err(no_build_progress(ws));
                     }
-                    progress.save(&ws.root)?;
                 }
                 let doing = match (round, carrying_on) {
                     (0, false) => "Building the first version…",
@@ -1191,18 +1221,25 @@ impl Worker {
                 // must not make Try again repeat work that only needs its checks.
                 // A consumed note starts another attempt, but its record I/O must not
                 // interrupt a live builder or enter the provider retry path.
+                let note_read_in_turn = self.reset_progress_after_notes;
+                let note_baseline = self.note_read_baseline.take();
                 progress = self.progress_after_notes(ws)?;
+                if note_read_in_turn {
+                    // The builder was handed a note during this turn: the app as it stood then is the baseline.
+                    request.arrived(note_baseline);
+                }
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
                     progress.after_turn(fingerprint);
+                    request.settle(progress.fingerprint.as_deref());
+                    progress.request = request.clone();
+                    progress.save(&ws.root)?;
+                } else if note_read_in_turn {
+                    progress.request = request.clone();
                     progress.save(&ws.root)?;
                 }
                 // What the person added while the agent worked goes in before anything else.
-                if let Some((p, more)) = self.added(ws, deep, sees_pictures)? {
-                    asked.extend(more);
-                    progress.reset();
-                    progress.save(&ws.root)?;
-                    ws.manifest.not_working_checks = 0;
-                    prompt = p;
+                if let Some(added) = self.added(ws, deep, sees_pictures)? {
+                    apply_added(ws, &mut request, &mut asked, &mut progress, &mut prompt, false, added)?;
                     continue;
                 }
                 if !reminded && needs_decompile_reminder(deep, &ws.manifest) {
@@ -1230,12 +1267,8 @@ impl Worker {
             for c in &checks {
                 self.emit(RunEvent::Checked(c.clone()));
             }
-            if let Some((p, more)) = self.added(ws, deep, sees_pictures)? {
-                asked.extend(more);
-                progress.reset();
-                progress.save(&ws.root)?;
-                ws.manifest.not_working_checks = 0;
-                prompt = p;
+            if let Some(added) = self.added(ws, deep, sees_pictures)? {
+                apply_added(ws, &mut request, &mut asked, &mut progress, &mut prompt, false, added)?;
                 continue;
             }
             let kind_checks = kind.checks(ws);
@@ -1245,8 +1278,19 @@ impl Worker {
                 // while the project was closed (or during this check) still starts an attempt.
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
                     progress.before_turn(fingerprint);
+                    request.seen(progress.fingerprint.as_deref());
+                    progress.request = request.clone();
                     progress.save(&ws.root)?;
                     if progress.stalled() {
+                        if let Some(added) = self.added(ws, deep, sees_pictures)? {
+                            apply_added(ws, &mut request, &mut asked, &mut progress, &mut prompt, true, added)?;
+                            continue;
+                        }
+                        let notes_pending = !self.notes.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
+                        if stall_ends_ready(ws, &request, progress.fingerprint.as_deref(), notes_pending) {
+                            nothing_left_to_change = true;
+                            break;
+                        }
                         return Err(no_build_progress(ws));
                     }
                 }
@@ -1282,6 +1326,9 @@ impl Worker {
         // The last round's checks, all of them: the last one alone (say a mechanics sheet) isn't the verdict.
         let last_round: Vec<CheckResult> = last.map(|l| ws.manifest.checks.iter().filter(|c| c.round == l.round).cloned().collect()).unwrap_or_default();
         let mut summary = if last_round.is_empty() { "Ready.".to_string() } else { format!("Ready: {}.", self_check::summary(&last_round, opts.good_enough)) };
+        if nothing_left_to_change {
+            summary.push_str(" The builder found nothing left to change in the files, so the checks above that aren't met are left as they are.");
+        }
         // What the builder couldn't find out is said, not hidden.
         match self_check::open_questions(ws).len() {
             0 => {}
@@ -1310,6 +1357,7 @@ impl Worker {
             progress.reset();
             progress.save(&ws.root)?;
             self.reset_progress_after_notes = false;
+            self.note_read_baseline = None;
         }
         Ok(progress)
     }
@@ -1730,7 +1778,11 @@ impl Worker {
             read
         };
         // The hook already delivered these notes, even if their language choice cannot be saved.
-        self.reset_progress_after_notes |= read.iter().any(|n| !n.text.trim().is_empty());
+        let has_non_empty = read.iter().any(|n| !n.text.trim().is_empty());
+        self.reset_progress_after_notes |= has_non_empty;
+        if has_non_empty {
+            self.note_read_baseline = ws.app_fingerprint(&self.stop).ok();
+        }
         if let Some((kind, _)) = &self.self_check {
             let requests: Vec<&str> = read.iter().map(|n| n.shown.as_str()).collect();
             if !requests.is_empty()
@@ -1895,6 +1947,43 @@ fn not_working(ws: &Workspace) -> ToolError {
 /// The builder's next request when app/ holds no files: write the project first, then say what the
 /// build printed. The reporter's agent claimed `npm run build` had passed while app/ was empty (#736).
 const NO_PROJECT_PROMPT: &str = "The check found no project: app/ has no files, so nothing has been written yet and nothing can be built. Create the project's files in app/ now (for a website, a package.json and an index.html or the source files), then build it. Reply with the exact command you ran and the last lines of its output. Say something is built only when that output says so.";
+
+/// Whether the work is finished as far as editing files can tell: app/ holds files and every check
+/// of the latest round found a working build. A stall on this ends Ready; on an empty app/ or a
+/// build that doesn't work it stays an error (#736).
+fn finished_work(ws: &Workspace) -> bool {
+    let Some(latest) = ws.manifest.checks.iter().map(|c| c.round).max() else { return false };
+    !app_is_empty(ws) && ws.manifest.checks.iter().filter(|c| c.round == latest).all(|c| c.passed)
+}
+
+/// Apply notes the person added while the run was working, resetting the stall budget for them.
+fn apply_added(
+    ws: &mut Workspace,
+    request: &mut OpenRequest,
+    asked: &mut Vec<AskedQuestion>,
+    progress: &mut BuildProgress,
+    prompt: &mut String,
+    use_current_baseline: bool,
+    (p, more): (String, Vec<AskedQuestion>),
+) -> Result<(), ToolError> {
+    let baseline = use_current_baseline.then(|| progress.fingerprint.clone()).flatten();
+    request.arrived(baseline);
+    asked.extend(more);
+    progress.reset();
+    progress.request = request.clone();
+    progress.save(&ws.root)?;
+    ws.manifest.not_working_checks = 0;
+    *prompt = p;
+    Ok(())
+}
+
+/// Whether a stall (unchanged builder turns) may end the run Ready: nothing is owed (no check is
+/// still to run on the app as it is, no note is waiting, and no request is waiting) and the work is
+/// finished. Decided from everything the project records, not from the last round of checks alone.
+/// Otherwise the stall stays the error.
+fn stall_ends_ready(ws: &Workspace, request: &OpenRequest, app_now: Option<&str>, notes_pending: bool) -> bool {
+    !notes_pending && !ws.manifest.awaiting_check && request.carried_out(app_now) && finished_work(ws)
+}
 
 fn no_build_progress(ws: &Workspace) -> ToolError {
     let stop = format!("The build stopped after two builder turns changed no files in {}.", ws.app_place());
