@@ -48,6 +48,7 @@ mod locate;
 mod long_step;
 pub mod notes;
 mod output;
+mod preamble;
 pub mod project;
 pub mod question;
 mod queued_request;
@@ -1098,6 +1099,11 @@ impl Worker {
             let handoff = keeper.as_ref().and_then(|a| a.handoff(&kept_session(ws)?, HANDOFF_CHARS));
             resumed_elsewhere(&brief(kind, &cx, opts.message.as_deref()), &ws.manifest.last_reply, handoff.as_deref())
         });
+        // Where the project stands, read from disk now (#2185): every run's first prompt ends with it.
+        if let Some(standing) = preamble::Preamble::read(ws).text() {
+            prompt.push_str(&standing);
+            fresh = fresh.map(|f| f + &standing);
+        }
         // "Just ask" runs apart from the builder's session, and the person's message may follow on from it (#857).
         let new_request = opts.message.as_deref().is_some_and(|m| !m.trim().is_empty());
         let mut asked = if new_request { craft_anything_engine::questions::untold(ws, deep) } else { Vec::new() };
