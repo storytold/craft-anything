@@ -4,7 +4,8 @@
 //! summary, PNG pixel diffing and base64.
 
 use crate::tool::Ctx;
-use craft_anything_engines::cdp::{self, CdpClient, Deadline, Endpoint, WsConn};
+use craft_anything_analysis::web_har::{contains_ascii_ci, encode_query, replace_needles_with};
+use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, WsConn};
 use craft_anything_evidence::{Environment, ErrorCode, ToolError, host_triple, sha256_hex};
 use craft_anything_platform::process::{Process, RunningProcess, StdinMode};
 use serde_json::{Value, json};
@@ -32,12 +33,39 @@ pub struct LaunchOptions {
     pub no_sandbox: bool,
     /// Seconds to wait for a launched browser to start listening.
     pub startup_secs: u64,
+    /// Which profile a launched browser uses.
+    pub profile: ProfileChoice,
+    /// The page a launched browser starts on (default `about:blank`).
+    pub start_url: Option<String>,
+    /// Its profile is copied out afterwards as a saved sign-in (cookies kept with a key every
+    /// later launch can read).
+    pub keeps_sign_in: bool,
 }
 
 impl Default for LaunchOptions {
     fn default() -> Self {
-        LaunchOptions { allow_launch: true, headless: true, no_sandbox: false, startup_secs: 30 }
+        LaunchOptions {
+            allow_launch: true,
+            headless: true,
+            no_sandbox: false,
+            startup_secs: 30,
+            profile: ProfileChoice::Fresh,
+            start_url: None,
+            keeps_sign_in: false,
+        }
     }
+}
+
+/// The profile a launched browser gets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProfileChoice {
+    /// A new empty private profile, deleted when the browser is dropped.
+    #[default]
+    Fresh,
+    /// A new private profile filled with a copy of a saved sign-in first (see
+    /// [`super::site_sign_in::copy_profile`]); deleted when the browser is dropped, so the saved
+    /// sign-in is never changed.
+    SeededFrom(std::path::PathBuf),
 }
 
 /// A connected browser: its loopback endpoint and product info. If we launched it, the owned
@@ -49,12 +77,54 @@ pub struct Browser {
     /// The `User-Agent` from `/json/version` (empty when unknown); names the runtime.
     pub user_agent: String,
     pub launched: bool,
-    // Held only so the owned browser process (and its temp profile) are killed/kept alive for the
-    // lifetime of this handle and cleaned up on drop; never read directly.
+    /// The tab browser tools look at when none is named: the study tab `web_site_open` opened in
+    /// the person's own browser, so their other tabs aren't read. `None`: the first page.
+    pub tab: Option<String>,
+    // The process is dropped before the profile so its supervisor is asked to stop it first.
     #[allow(dead_code)]
     _proc: Option<RunningProcess>,
     #[allow(dead_code)]
-    _profile: Option<std::path::PathBuf>,
+    _profile: Option<BrowserProfile>,
+    /// Stops the browser and deletes its profile if the app ends without dropping it (#810).
+    #[allow(dead_code)]
+    _watch: Option<RunningProcess>,
+}
+
+/// Launch flags for a browser that holds a sign-in (a sign-in window, or a copy of a saved one).
+fn sign_in_args(opts: &LaunchOptions) -> Vec<String> {
+    if opts.profile == ProfileChoice::Fresh && !opts.keeps_sign_in {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    // Only this profile has password saving turned off (`prepare_sign_in_profile`): never let a
+    // copied `Local State` pick another one.
+    args.push(format!("--profile-directory={}", super::site_sign_in::SIGN_IN_PROFILE));
+    // Chromium needs an explicit session restore on macOS to reload session-only cookies. The
+    // copied profile excludes session and tab files, so old pages are not reopened.
+    args.push("--restore-last-session".into());
+    args
+}
+
+struct BrowserProfile(std::path::PathBuf);
+
+fn remove_profile_with(mut remove: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match remove() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if started.elapsed() >= Duration::from_secs(5) => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+impl Drop for BrowserProfile {
+    fn drop(&mut self) {
+        if let Err(e) = remove_profile_with(|| std::fs::remove_dir_all(&self.0)) {
+            log::warn!("couldn't remove the private browser profile {}: {e}", self.0.display());
+        }
+    }
 }
 
 /// What is answering on a CDP endpoint: `electron`, `edge`, `chrome`, or `unknown`, from the
@@ -75,7 +145,7 @@ pub fn runtime_of(product: &str, user_agent: &str) -> &'static str {
 /// The error returned when no browser is available and none was asked to launch.
 pub fn engine_missing(detail: impl std::fmt::Display) -> ToolError {
     ToolError::new(ErrorCode::EngineMissing, format!("no browser is available: {detail}")).with_remediation(
-        "Give a loopback CDP endpoint (start a browser with --remote-debugging-port), or install a browser from Settings → Engines so one can be launched.",
+        "Give a loopback CDP endpoint (start a browser with --remote-debugging-port), or install a Chromium-based browser so one can be launched (set its path in Settings → Engines if it isn't found).",
     )
 }
 
@@ -92,7 +162,40 @@ fn profile_base(exe: &std::path::Path, home: Option<std::path::PathBuf>) -> std:
     }
 }
 
+/// The snap a small launcher script hands over to, when it does and that snap is there: Ubuntu's
+/// `/usr/bin/chromium-browser` ends in `exec /snap/bin/chromium "$@"` and comes first on the search
+/// path (#1054). The snap is what runs, so it's what to start, with a snap's profile.
+fn snap_behind(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    const LARGEST_SCRIPT: u64 = 64 * 1024;
+    if std::fs::metadata(exe).ok()?.len() > LARGEST_SCRIPT {
+        return None;
+    }
+    snap_in_script(&std::fs::read(exe).ok()?).filter(|snap| snap.exists())
+}
+
+fn snap_in_script(script: &[u8]) -> Option<std::path::PathBuf> {
+    if !script.starts_with(b"#!") {
+        return None;
+    }
+    String::from_utf8_lossy(script).lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        let target = words.next().filter(|w| *w == "exec").and(words.next())?.trim_matches(['"', '\'']);
+        target.starts_with("/snap/bin/").then(|| std::path::PathBuf::from(target))
+    })
+}
+
 impl Browser {
+    /// The profile folder of a browser we launched (deleted when this is dropped).
+    pub(crate) fn profile_dir(&self) -> Option<&std::path::Path> {
+        self._profile.as_ref().map(|p| p.0.as_path())
+    }
+
+    /// Stop a browser we launched and wait (at most `d`) until it's gone. Returns whether it
+    /// confirmed in time.
+    pub(crate) fn stop_and_wait(&mut self, d: Duration) -> bool {
+        self._proc.as_mut().is_none_or(|p| p.kill_and_wait(d))
+    }
+
     /// A handle to a browser someone else owns (it is not killed when this drops).
     pub fn attached(endpoint: &Endpoint, product: &str, version: &str) -> Browser {
         Browser {
@@ -101,8 +204,10 @@ impl Browser {
             version: version.into(),
             user_agent: String::new(),
             launched: false,
+            tab: None,
             _proc: None,
             _profile: None,
+            _watch: None,
         }
     }
 
@@ -117,15 +222,17 @@ impl Browser {
                 user_agent: version.get("User-Agent").and_then(Value::as_str).unwrap_or_default().to_string(),
                 endpoint,
                 launched: false,
+                tab: None,
                 _proc: None,
                 _profile: None,
+                _watch: None,
             });
         }
         // A website opened with web_site_open is the page every browser tool looks at by default.
         if let Some(site) = ctx.session.ext.get::<super::website_tools::SiteBrowser>()
             && cdp::json_version(&site.endpoint, dl).is_ok()
         {
-            return Ok(Browser::attached(&site.endpoint, &site.product, &site.version));
+            return Ok(Browser { tab: site.own_tab.clone(), ..Browser::attached(&site.endpoint, &site.product, &site.version) });
         }
         if !opts.allow_launch {
             return Err(engine_missing("no endpoint was given"));
@@ -134,11 +241,30 @@ impl Browser {
     }
 
     pub(crate) fn launch(ctx: &Ctx<'_>, opts: &LaunchOptions, dl: &Deadline) -> Result<Browser, ToolError> {
-        let exe = craft_anything_engines::locate("chromium", &ctx.session.settings.engines.tools, &ctx.session.settings.engine_store_dir())
-            .ok_or_else(|| engine_missing("no Chromium-based browser was found"))?;
-        let profile = super::artifact_tools::fresh_dir_in(&profile_base(&exe, dirs::home_dir()), "craft-browser")?;
+        let exe =
+            craft_anything_engines::locate("chromium", &ctx.session.settings.engines.tools, &ctx.session.settings.engine_store_dir()).ok_or_else(|| {
+                // Browser tools that take an endpoint come here without `Requires::Engine`'s check.
+                let (reason, fix) = ctx.session.settings.engine_not_found("chromium");
+                ToolError::new(ErrorCode::EngineMissing, reason)
+                    .with_remediation(format!("{fix} Or give a loopback CDP endpoint (start a browser with --remote-debugging-port)."))
+            })?;
+        let exe = snap_behind(&exe).unwrap_or(exe);
+        // Always a profile of our own where this browser can reach it (a Snap's or Flatpak's
+        // folder, #747), so a saved sign-in is only ever copied in and out, never used in place.
+        let owned = BrowserProfile(super::artifact_tools::fresh_dir_in(&profile_base(&exe, dirs::home_dir()), "craft-browser")?);
+        if let ProfileChoice::SeededFrom(saved) = &opts.profile {
+            // The caller holds the site's reservation: a profile saved before password stores
+            // were left out loses them here (the copy below skips them either way).
+            super::site_sign_in::remove_credential_stores(saved);
+            // On error the half-filled copy is removed as `owned` drops.
+            super::site_sign_in::copy_profile(saved, &owned.0, &super::site_sign_in::CopyCaps::default())?;
+        }
+        if opts.keeps_sign_in || opts.profile != ProfileChoice::Fresh {
+            super::site_sign_in::prepare_sign_in_profile(&owned.0)?;
+        }
+        let (profile_dir, profile) = (owned.0.clone(), Some(owned));
         let mut args: Vec<String> = vec![
-            format!("--user-data-dir={}", profile.display()),
+            format!("--user-data-dir={}", profile_dir.display()),
             "--remote-debugging-port=0".into(),
             "--remote-allow-origins=*".into(),
             "--no-first-run".into(),
@@ -155,7 +281,14 @@ impl Browser {
         if opts.no_sandbox {
             args.push("--no-sandbox".into());
         }
-        args.push("about:blank".into());
+        // On Linux the desktop's keyring is never asked: outside a desktop session it waits on a
+        // password prompt nobody sees (#2264), and a saved sign-in, made in a window and read
+        // later without one, needs both launches to keep cookies with the same key.
+        if cfg!(target_os = "linux") {
+            args.push("--password-store=basic".into());
+        }
+        args.extend(sign_in_args(opts));
+        args.push(opts.start_url.clone().unwrap_or_else(|| "about:blank".into()));
         let cancel = ctx.cancel.clone();
         let tail = StderrTail::default();
         let sink = tail.clone();
@@ -170,7 +303,7 @@ impl Browser {
             .hands_off()
             .spawn()?;
         let name = exe.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "the browser".into());
-        let endpoint = Self::await_devtools(&profile, dl, &mut proc, &tail, &name)?;
+        let endpoint = Self::await_devtools(&profile_dir, dl, &mut proc, &tail, &name)?;
         let version = cdp::json_version(&endpoint, dl)?;
         Ok(Browser {
             product: version.get("Browser").and_then(Value::as_str).unwrap_or("unknown").to_string(),
@@ -178,8 +311,10 @@ impl Browser {
             user_agent: version.get("User-Agent").and_then(Value::as_str).unwrap_or_default().to_string(),
             endpoint,
             launched: true,
+            tab: None,
+            _watch: craft_anything_platform::end_with_this_process(&proc, profile.as_ref().map(|p| p.0.as_path())),
             _proc: Some(proc),
-            _profile: Some(profile),
+            _profile: profile,
         })
     }
 
@@ -191,9 +326,9 @@ impl Browser {
             return Err(ToolError::new(ErrorCode::NotFound, format!("{} is not a file", exe.display()))
                 .with_remediation("Give the absolute path of the app's executable."));
         }
-        let profile = super::artifact_tools::fresh_temp_dir("craft-electron")?;
+        let profile = BrowserProfile(super::artifact_tools::fresh_temp_dir("craft-electron")?);
         let mut args: Vec<String> = vec![
-            format!("--user-data-dir={}", profile.display()),
+            format!("--user-data-dir={}", profile.0.display()),
             "--remote-debugging-port=0".into(),
             "--remote-allow-origins=*".into(),
             "--no-first-run".into(),
@@ -212,7 +347,7 @@ impl Browser {
             .hands_off()
             .spawn()?;
         let name = exe.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "the app".into());
-        let endpoint = Self::await_devtools(&profile, dl, &mut proc, &tail, &name)?;
+        let endpoint = Self::await_devtools(&profile.0, dl, &mut proc, &tail, &name)?;
         let version = cdp::json_version(&endpoint, dl)?;
         Ok(Browser {
             product: version.get("Browser").and_then(Value::as_str).unwrap_or("Electron app").to_string(),
@@ -220,6 +355,8 @@ impl Browser {
             user_agent: version.get("User-Agent").and_then(Value::as_str).unwrap_or_default().to_string(),
             endpoint,
             launched: true,
+            tab: None,
+            _watch: craft_anything_platform::end_with_this_process(&proc, Some(&profile.0)),
             _proc: Some(proc),
             _profile: Some(profile),
         })
@@ -280,6 +417,20 @@ pub fn pick_target<'a>(targets: &'a [Value], target_id: Option<&str>, want_kind:
     })
 }
 
+impl Browser {
+    /// The page a browser tool works on: `target_id`, else the study tab, else the first page. In
+    /// the person's own browser only the study tab: another of their tabs is refused, never read.
+    pub fn page_target<'a>(&self, targets: &'a [Value], target_id: Option<&str>) -> Result<&'a Value, ToolError> {
+        if let (Some(tab), Some(id)) = (self.tab.as_deref(), target_id)
+            && id != tab
+        {
+            return Err(ToolError::invalid(format!("{id:?} is another tab of your own browser; only the study tab is looked at"))
+                .with_remediation("Leave out target_id to use the study tab, or close the study with web_site_close first."));
+        }
+        pick_target(targets, target_id.or(self.tab.as_deref()), Some("page"))
+    }
+}
+
 /// Connect a page/renderer target's WebSocket and build a JSON-RPC client.
 pub fn connect_target(browser: &Browser, target: &Value, max_message: usize, dl: &Deadline) -> Result<CdpClient, ToolError> {
     let ws_url = target.get("webSocketDebuggerUrl").and_then(Value::as_str).ok_or_else(|| {
@@ -289,6 +440,58 @@ pub fn connect_target(browser: &Browser, target: &Value, max_message: usize, dl:
     let wt = cdp::ws_target(ws_url, &browser.endpoint)?;
     let conn = WsConn::connect(&wt, max_message, dl)?;
     Ok(CdpClient::new(conn))
+}
+
+/// Connect to a page, enable the Page domain that delivers `Page.javascriptDialogOpening`, and
+/// answer any dialog it opens by itself, so a call never waits on one. The dialog events stay in
+/// the client's queue for the caller to report.
+pub fn connect_target_answering_dialogs(browser: &Browser, target: &Value, max_message: usize, dl: &Deadline) -> Result<CdpClient, ToolError> {
+    let mut client = connect_target(browser, target, max_message, dl).map(CdpClient::answering_dialogs)?;
+    let _ = client.call("Page.enable", json!({}), None, dl);
+    Ok(client)
+}
+
+/// The dialogs a page opened during a run, from its events: kind, first line and how it was answered.
+pub fn dialogs_from(events: &[CdpEvent]) -> Vec<Value> {
+    let line = |s: &str| s.lines().next().unwrap_or_default().chars().take(300).collect::<String>();
+    let mut dialogs = Vec::new();
+    for e in events.iter().filter(|e| e.method == cdp::DIALOG_OPENING).take(30) {
+        let p = &e.params;
+        let answered = if cdp::dialog_answer(p)["accept"] == true { "accepted" } else { "dismissed" };
+        let message = p.get("message").and_then(Value::as_str).unwrap_or_default();
+        dialogs.push(json!({"type": p["type"], "message": line(message), "answered": answered}));
+    }
+    dialogs
+}
+
+/// The summary's sentence on dialogs a page opened by itself (empty when none).
+pub fn dialogs_said(dialogs: &[Value]) -> String {
+    let Some(first) = dialogs.first() else { return String::new() };
+    let kind = match first["type"].as_str() {
+        Some("alert") => "an alert",
+        Some("confirm") => "a confirm question",
+        Some("prompt") => "a prompt",
+        Some("beforeunload") => "a leave-page question",
+        _ => "a dialog",
+    };
+    let message = first["message"].as_str().unwrap_or_default();
+    let more = if dialogs.len() > 1 { format!(" and {} more", dialogs.len() - 1) } else { String::new() };
+    format!(" The page opened {kind} by itself (\"{message}\"){more}; it was {} so the page could go on.", first["answered"].as_str().unwrap_or("answered"))
+}
+
+/// [`dialogs_said`] for a result's `dialogs` value.
+pub fn dialogs_said_in(dialogs: &Value) -> String {
+    dialogs_said(dialogs.as_array().map(Vec::as_slice).unwrap_or_default())
+}
+
+/// Redact declared secrets in each dialog's message (a page may echo one).
+pub fn redact_dialogs(dialogs: &mut [Value], secrets: &mut Secrets) {
+    for dialog in dialogs {
+        if let Some(message) = dialog["message"].as_str() {
+            let redacted = secrets.text(message);
+            dialog["message"] = json!(redacted);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -308,7 +511,28 @@ impl Secrets {
     pub fn new(values: &[String]) -> Self {
         let mut spellings: Vec<String> = Vec::new();
         for v in values.iter().filter(|v| !v.is_empty()) {
-            for s in [v.clone(), percent_encode(v), json_escape(v)] {
+            let pct_component = percent_encode(v);
+            let pct_up = encode_query(v, false, true);
+            let pct_lo = encode_query(v, false, false);
+            let form_up = encode_query(v, true, true);
+            let form_lo = encode_query(v, true, false);
+            let quote_plus_up = pct_up.replace("%20", "+");
+            let quote_plus_lo = pct_lo.replace("%20", "+");
+            for s in [
+                v.clone(),
+                v.to_ascii_lowercase(),
+                v.to_ascii_uppercase(),
+                pct_component.clone(),
+                pct_component.to_ascii_lowercase(),
+                pct_up,
+                pct_lo,
+                form_up,
+                form_lo,
+                quote_plus_up,
+                quote_plus_lo,
+                json_escape(v),
+                v.replace(' ', "+"),
+            ] {
                 if !s.is_empty() && !spellings.contains(&s) {
                     spellings.push(s);
                 }
@@ -323,19 +547,10 @@ impl Secrets {
         self.raw.len()
     }
 
-    /// Redact every declared spelling in a string.
+    /// Redact every declared spelling (ASCII case-insensitively, merging overlapping matches) in a string.
     pub fn text(&mut self, s: &str) -> String {
-        if self.spellings.is_empty() {
-            return s.to_string();
-        }
-        let mut out = s.to_string();
-        for spelling in &self.spellings {
-            if out.contains(spelling.as_str()) {
-                let n = out.matches(spelling.as_str()).count() as u64;
-                out = out.replace(spelling.as_str(), REDACTED);
-                self.redactions += n;
-            }
-        }
+        let (out, count) = replace_needles_with(s, &self.spellings, REDACTED);
+        self.redactions = self.redactions.saturating_add(count);
         out
     }
 
@@ -355,10 +570,9 @@ impl Secrets {
         }
     }
 
-    /// True when a string (or its bytes) still contains any raw declared value — used by tests to
-    /// prove nothing leaked.
+    /// True when `haystack` still contains any declared spelling (raw or encoded, ASCII case-insensitively).
     pub fn leaks_in(&self, haystack: &str) -> bool {
-        self.raw.iter().any(|v| haystack.contains(v.as_str()))
+        self.spellings.iter().any(|sp| contains_ascii_ci(haystack, sp))
     }
 }
 
@@ -619,68 +833,76 @@ pub struct Image {
 
 /// Read a PNG's declared dimensions without decoding the pixels.
 pub fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), ToolError> {
-    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let reader = decoder.read_info().map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG: {e}")))?;
-    let info = reader.info();
-    Ok((info.width, info.height))
+    let (w, h, _) = craft_image_codecs::png_probe::header(bytes).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG: {e}")))?;
+    Ok((w, h))
+}
+
+/// The decode budget: decoders refuse a pixel buffer over `max_alloc`. Pixels are kept as stored,
+/// not turned upright by EXIF orientation, since a screenshot comparison wants the bytes the
+/// picture holds.
+fn picture_options(max_alloc: u64) -> craft_image_codecs::DecodeOptions {
+    let limits = craft_image_codecs::Limits { max_alloc, ..Default::default() };
+    craft_image_codecs::DecodeOptions { limits, keep_orientation: true }
+}
+
+/// `format` decoded from `bytes` (within `decode_alloc`) and converted to 8-bit RGBA (within
+/// `rgba_alloc`).
+fn decode_rgba8(format: craft_image_codecs::Format, bytes: &[u8], decode_alloc: u64, rgba_alloc: u64) -> Result<Image, craft_image_codecs::CodecError> {
+    let decode_opts = picture_options(decode_alloc);
+    let rgba_limits = picture_options(rgba_alloc).limits;
+    let img = craft_image_codecs::decode_as_with(format, bytes, &decode_opts)?;
+    let (width, height) = img.dimensions();
+    let rgba = img.into_rgba8(&rgba_limits)?;
+    Ok(Image { width, height, rgba })
+}
+
+/// Map a codec error to `OverLimit` when a decode limit refused the image, else `GarbledOutput`.
+fn codec_error(prefix: &str, e: craft_image_codecs::CodecError) -> ToolError {
+    let code = if matches!(e, craft_image_codecs::CodecError::LimitExceeded(_)) { ErrorCode::OverLimit } else { ErrorCode::GarbledOutput };
+    ToolError::new(code, format!("{prefix}: {e}"))
+}
+
+/// Decode a picture (PNG, JPEG, WebP, or a GIF's first frame) to 8-bit RGBA, refusing anything
+/// whose working set exceeds `max_rgba_bytes`.
+fn decode_picture_within(bytes: &[u8], max_rgba_bytes: u64) -> Result<Image, ToolError> {
+    use craft_image_codecs::Format;
+    if bytes.starts_with(b"\x89PNG") {
+        return decode_png_within(bytes, max_rgba_bytes);
+    }
+    let unreadable = |e: &dyn std::fmt::Display| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG, JPEG, WebP or GIF picture: {e}"));
+    let format = match craft_image_codecs::detect(bytes) {
+        Some(f @ (Format::Jpeg | Format::WebP | Format::Gif)) => f,
+        Some(other) => return Err(unreadable(&format!("{other:?} is not one of them"))),
+        None => return Err(unreadable(&"the format is not recognised")),
+    };
+    decode_rgba8(format, bytes, max_rgba_bytes, max_rgba_bytes).map_err(|e| codec_error("not a readable PNG, JPEG, WebP or GIF picture", e))
 }
 
 /// Decode a picture (PNG, JPEG, WebP, or a GIF's first frame) to 8-bit RGBA, within the same
 /// memory budget as [`decode_png`].
 pub fn decode_picture(bytes: &[u8]) -> Result<Image, ToolError> {
-    if bytes.starts_with(b"\x89PNG") {
-        return decode_png(bytes);
+    decode_picture_within(bytes, MAX_PIXELS_WORKING_SET)
+}
+
+/// Decode a PNG to 8-bit RGBA, refusing anything whose 8-bit RGBA working set exceeds
+/// `max_rgba_bytes`. A 16-bit PNG decodes through an intermediate 16-bit buffer before conversion
+/// to 8-bit RGBA, so the decoder receives twice the 8-bit budget while the final RGBA buffer still
+/// stays within `max_rgba_bytes`.
+fn decode_png_within(bytes: &[u8], max_rgba_bytes: u64) -> Result<Image, ToolError> {
+    let (w, h) = png_dimensions(bytes)?;
+    if u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > max_rgba_bytes {
+        return Err(ToolError::new(ErrorCode::OverLimit, format!("the image is too large to decode ({w}×{h})")));
     }
-    let unreadable = |e: image::ImageError| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG, JPEG, WebP or GIF picture: {e}"));
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| unreadable(e.into()))?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_PIXELS_WORKING_SET);
-    reader.limits(limits);
-    let rgba = reader.decode().map_err(unreadable)?.into_rgba8();
-    Ok(Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
+    let decode_alloc = match craft_image_codecs::png_probe::pixel_model(bytes) {
+        Ok(m) if m.bit_depth == 16 => max_rgba_bytes.saturating_mul(2),
+        _ => max_rgba_bytes,
+    };
+    decode_rgba8(craft_image_codecs::Format::Png, bytes, decode_alloc, max_rgba_bytes).map_err(|e| codec_error("could not decode the PNG", e))
 }
 
 /// Decode a PNG to 8-bit RGBA, refusing anything whose working set would exceed the budget.
 pub fn decode_png(bytes: &[u8]) -> Result<Image, ToolError> {
-    let (w, h) = png_dimensions(bytes)?;
-    if (w as u64).saturating_mul(h as u64).saturating_mul(4) > MAX_PIXELS_WORKING_SET {
-        return Err(ToolError::new(ErrorCode::OverLimit, format!("the image is too large to decode ({w}×{h})")));
-    }
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("not a readable PNG: {e}")))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let frame = reader.next_frame(&mut buf).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("could not decode the PNG: {e}")))?;
-    let channels = frame.color_type.samples();
-    let (fw, fh) = (frame.width, frame.height);
-    let pixels = (fw as usize).saturating_mul(fh as usize);
-    let mut rgba = vec![0u8; pixels.saturating_mul(4)];
-    let data = buf.get(..frame.buffer_size()).unwrap_or(&buf);
-    for i in 0..pixels {
-        let src = i.saturating_mul(channels);
-        let dst = i.saturating_mul(4);
-        let (r, g, b, a) = match channels {
-            1 => {
-                let v = data.get(src).copied().unwrap_or(0);
-                (v, v, v, 255)
-            }
-            2 => {
-                let v = data.get(src).copied().unwrap_or(0);
-                (v, v, v, data.get(src + 1).copied().unwrap_or(255))
-            }
-            3 => (data.get(src).copied().unwrap_or(0), data.get(src + 1).copied().unwrap_or(0), data.get(src + 2).copied().unwrap_or(0), 255),
-            _ => (
-                data.get(src).copied().unwrap_or(0),
-                data.get(src + 1).copied().unwrap_or(0),
-                data.get(src + 2).copied().unwrap_or(0),
-                data.get(src + 3).copied().unwrap_or(255),
-            ),
-        };
-        if let Some(px) = rgba.get_mut(dst..dst + 4) {
-            px.copy_from_slice(&[r, g, b, a]);
-        }
-    }
-    Ok(Image { width: fw, height: fh, rgba })
+    decode_png_within(bytes, MAX_PIXELS_WORKING_SET)
 }
 
 /// Compare two decoded images. A pixel differs when any channel's absolute difference exceeds the
@@ -1051,6 +1273,87 @@ pub fn png_artifact(bytes: &[u8]) -> Result<Value, ToolError> {
 
 #[cfg(test)]
 mod tests {
+    /// The dialogs a page opened are reported with the first line of their message and the answer
+    /// `answering_dialogs` gives: alerts accepted, confirm/prompt dismissed.
+    #[test]
+    fn page_dialogs_are_reported_with_their_answer() {
+        use super::{dialogs_from, dialogs_said, dialogs_said_in};
+        use craft_anything_engines::cdp::{CdpEvent, DIALOG_OPENING};
+        use serde_json::json;
+        let event = |params| CdpEvent { method: DIALOG_OPENING.into(), params, session_id: None };
+        let dialogs = dialogs_from(&[
+            event(json!({"type": "alert", "message": "Saved\nsecond line"})),
+            event(json!({"type": "confirm", "message": "Delete everything?"})),
+        ]);
+        assert_eq!(
+            dialogs,
+            vec![
+                json!({"type": "alert", "message": "Saved", "answered": "accepted"}),
+                json!({"type": "confirm", "message": "Delete everything?", "answered": "dismissed"}),
+            ],
+            "one line each, and a confirm is never agreed to"
+        );
+        assert_eq!(dialogs_said(&dialogs), " The page opened an alert by itself (\"Saved\") and 1 more; it was accepted so the page could go on.");
+        assert_eq!(dialogs_said(&[]), "");
+        assert_eq!(dialogs_said_in(&json!([])), "");
+        assert_eq!(dialogs_said_in(&serde_json::Value::Null), "");
+        let mut secrets = super::Secrets::new(&["tok-SECRET".to_string()]);
+        let mut echoed = dialogs_from(&[event(json!({"type": "alert", "message": "token tok-SECRET"}))]);
+        super::redact_dialogs(&mut echoed, &mut secrets);
+        assert_eq!(echoed[0]["message"], "token «redacted»", "a declared secret in a dialog is redacted");
+    }
+
+    /// Review of #1459: a copied `Local State` must not open a profile where saving passwords is on.
+    #[test]
+    fn sign_in_browsers_open_the_prepared_profile_and_fresh_ones_stay_plain() {
+        use super::{LaunchOptions, ProfileChoice, sign_in_args};
+        let pinned = format!("--profile-directory={}", super::super::site_sign_in::SIGN_IN_PROFILE);
+        let seeded = LaunchOptions { profile: ProfileChoice::SeededFrom("saved".into()), ..LaunchOptions::default() };
+        let window = LaunchOptions { keeps_sign_in: true, ..LaunchOptions::default() };
+        for opts in [&seeded, &window] {
+            let args = sign_in_args(opts);
+            assert!(args.contains(&pinned), "{args:?}");
+            assert!(args.iter().any(|a| a == "--restore-last-session"), "{args:?}");
+        }
+        assert!(sign_in_args(&LaunchOptions::default()).is_empty());
+    }
+
+    #[test]
+    fn a_launched_browser_deletes_its_profile_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("private-profile");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("Preferences"), b"private browser state").unwrap();
+        let browser = super::Browser {
+            endpoint: super::cdp::parse_endpoint("http://127.0.0.1:9222").unwrap(),
+            product: "Test Browser".into(),
+            version: String::new(),
+            user_agent: String::new(),
+            launched: true,
+            tab: None,
+            _proc: None,
+            _profile: Some(super::BrowserProfile(profile.clone())),
+            _watch: None,
+        };
+        drop(browser);
+        assert!(!profile.exists(), "the private browser profile survived its owner");
+    }
+
+    #[test]
+    fn profile_cleanup_retries_while_the_browser_releases_files() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("private-profile");
+        std::fs::create_dir(&profile).unwrap();
+        let mut attempts = 0;
+        super::remove_profile_with(|| {
+            attempts += 1;
+            if attempts < 3 { Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "still locked")) } else { std::fs::remove_dir_all(&profile) }
+        })
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert!(!profile.exists());
+    }
+
     /// #747: a Flatpak or Snap browser keeps its profile where its sandbox can reach it and we can
     /// read its port; any other browser uses the temp folder.
     #[test]
@@ -1063,6 +1366,19 @@ mod tests {
         assert_eq!(base("/snap/bin/chromium"), Path::new("/home/me/snap/chromium/common"));
         assert_eq!(base("/usr/bin/google-chrome"), std::env::temp_dir());
         assert_eq!(super::profile_base(Path::new("/var/lib/flatpak/exports/bin/com.google.Chrome"), None), std::env::temp_dir(), "no home folder");
+    }
+
+    /// #1054: Ubuntu's `/usr/bin/chromium-browser` is a script that hands over to the snap.
+    #[test]
+    fn a_script_that_hands_over_to_a_snap_is_read_and_nothing_else_is() {
+        use std::path::Path;
+        let ubuntu = b"#! /bin/sh\n# transitional package\nif ! [ -x /snap/bin/chromium ]; then\n  exit 1\nfi\nexec /snap/bin/chromium \"$@\"\n";
+        assert_eq!(super::snap_in_script(ubuntu).as_deref(), Some(Path::new("/snap/bin/chromium")));
+        assert_eq!(super::snap_in_script(b"#!/bin/sh\nexec \"/snap/bin/brave\" \"$@\"\n").as_deref(), Some(Path::new("/snap/bin/brave")));
+        assert_eq!(super::snap_in_script(b"#!/bin/sh\nexec /opt/chrome/chrome \"$@\"\n"), None, "not a snap");
+        assert_eq!(super::snap_in_script(b"#!/bin/sh\necho exec /snap/bin/chromium\n"), None, "only a line that runs it");
+        assert_eq!(super::snap_in_script(b"\x7fELF exec /snap/bin/chromium"), None, "a program, not a script");
+        assert_eq!(super::snap_behind(Path::new("no-such-browser")), None);
     }
 
     /// The capped encoder gives a PNG of the same pixels when it fits, and stops without one when
@@ -1127,6 +1443,48 @@ mod tests {
         assert!(!text.contains("tok-123"));
         assert!(!text.contains("p%40ss%20word"));
         assert!(s.redactions >= 4);
+    }
+
+    /// Form-encoded (`+`, `*` literal, `~` as `%7E`), mixed-case `%xx`, and ASCII case variants redact in `Secrets`.
+    #[test]
+    fn secrets_redact_form_urlencoded_asterisk_tilde_and_mixed_case_spellings() {
+        let mut s = Secrets::new(&["Bearer tok==".into(), "MySecret/1".into(), "a*b~ c".into()]);
+        let v = json!({
+            "url": "https://api.example.test/v1/MYSECRET%2f1?auth=Bearer+tok%3D%3D&q=a*b%7E+c&py=a%2Ab~+c&gen=a%2ab~%20c",
+            "header": "hint=Bearer+Tok%3d%3d; v=A*B%7e+C; py=a%2Ab~+c",
+            "body": "MYSECRET/1 and MySecret%2f1 and a*b%7e+c and a%2ab~+c",
+        });
+        let out = s.scrub(&v);
+        let text = out.to_string().to_ascii_lowercase();
+        assert!(!s.leaks_in(&text), "{text}");
+        for forbidden in ["tok==", "tok%3d%3d", "mysecret/1", "mysecret%2f1", "a*b~ c", "a*b%7e+c", "a%2ab~+c", "a%2ab~%20c"] {
+            assert!(!text.contains(forbidden), "Secrets leaked `{forbidden}` in `{text}`");
+        }
+        assert!(s.redactions >= 7, "expected at least 7 redactions, got {}", s.redactions);
+    }
+
+    /// Overlapping, adjacent, and same-origin secret matches merge into complete redactions without leaking suffixes.
+    #[test]
+    fn secrets_redact_overlapping_adjacent_and_same_origin_matches() {
+        let mut overlap = Secrets::new(&["Bearer abc".into(), "abc123456789".into()]);
+        let out = overlap.text("Bearer abc123456789");
+        assert_eq!(out, "«redacted»");
+        assert!(!overlap.leaks_in(&out), "{out}");
+        assert!(!out.contains("123456789"), "{out}");
+        assert_eq!(overlap.redactions, 1);
+        assert_eq!(overlap.text("前Bearer abc123456789后"), "前«redacted»后");
+
+        let mut partial = Secrets::new(&["alpha-beta".into(), "beta-gamma".into(), "Key One".into(), "One/Two".into()]);
+        assert_eq!(partial.text("id=alpha-beta-gamma&q=key+one%2ftwo&keep=safe"), "id=«redacted»&q=«redacted»&keep=safe");
+        assert_eq!(partial.redactions, 2);
+
+        let mut adjacent = Secrets::new(&["pfx-".into(), "tok999".into()]);
+        assert_eq!(adjacent.text("hdr=pfx-tok999!"), "hdr=«redacted»«redacted»!");
+        assert_eq!(adjacent.redactions, 2);
+
+        let mut same_origin = Secrets::new(&["tok".into(), "tok-extended".into()]);
+        assert_eq!(same_origin.text("a=tok-extended&b=tok"), "a=«redacted»&b=«redacted»");
+        assert_eq!(same_origin.redactions, 2);
     }
 
     #[test]
@@ -1231,6 +1589,57 @@ mod tests {
         let mut half = Image { width: 32, height: 32, rgba: vec![0; 32 * 32 * 4] };
         half.rgba[..32 * 16 * 4].fill(255);
         assert!((block_similarity(&black, &half, 16, 24) - 0.5).abs() < 1e-9, "top two of four tiles differ");
+    }
+
+    #[test]
+    fn sixteen_bit_png_decodes_within_eight_bit_working_set_budget() {
+        // 256×256 RGBA8 = 256 KiB, RGBA16 = 512 KiB. A 320 KiB budget fits the 8-bit RGBA output
+        // but is smaller than the intermediate 16-bit buffer (#2836).
+        let png16 = encode_rgba16_solid(256, 256, [0xc8c8, 0x2828, 0x1e1e, 0xffff]);
+        let rgba8_bytes = 256u64 * 256 * 4;
+        let budget = rgba8_bytes + (64 << 10);
+        let img = decode_png_within(&png16, budget).unwrap();
+        assert_eq!((img.width, img.height, img.rgba.len()), (256, 256, rgba8_bytes as usize));
+        assert_eq!(&img.rgba[..4], &[200, 40, 30, 255]);
+        match decode_png_within(&png16, rgba8_bytes - 1) {
+            Err(err) => assert_eq!(err.code, ErrorCode::OverLimit),
+            Ok(_) => panic!("expected OverLimit when 8-bit RGBA exceeds budget"),
+        }
+    }
+
+    #[test]
+    fn codec_limit_exceeded_maps_to_over_limit() {
+        // `decode_png_within` doubles the 16-bit decode budget so it does not hit the decoder
+        // limit itself; call `decode_rgba8` with a tight budget (below the 512 KiB 16-bit buffer)
+        // directly to exercise `codec_error` on PNG.
+        let png16 = encode_rgba16_solid(256, 256, [0xc8c8, 0x2828, 0x1e1e, 0xffff]);
+        let tight = 256u64 * 256 * 4 + (64 << 10);
+        match decode_rgba8(craft_image_codecs::Format::Png, &png16, tight, tight).map_err(|e| codec_error("could not decode the PNG", e)) {
+            Err(err) => assert_eq!(err.code, ErrorCode::OverLimit),
+            Ok(_) => panic!("expected OverLimit when PNG decoder exceeds max_alloc"),
+        }
+
+        // Non-PNG pictures through decode_picture also report codec limit refusals as OverLimit.
+        let pic = image::RgbaImage::from_fn(16, 8, |_, _| image::Rgba([200, 40, 40, 255]));
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pic).into_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+        match decode_picture_within(&jpeg.into_inner(), 100) {
+            Err(err) => assert_eq!(err.code, ErrorCode::OverLimit),
+            Ok(_) => panic!("expected OverLimit when JPEG decoder exceeds max_alloc"),
+        }
+    }
+
+    fn encode_rgba16_solid(w: u32, h: u32, px: [u16; 4]) -> Vec<u8> {
+        let data: Vec<u8> = (0..(w as usize * h as usize)).flat_map(|_| px.into_iter().flat_map(u16::to_be_bytes)).collect();
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&data).unwrap();
+        }
+        out
     }
 
     fn encode_solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
