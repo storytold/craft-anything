@@ -245,8 +245,12 @@ fn ask_private_server(
         let answer = match query_once(config, &at_server, directory, stop, Some((&password, left))) {
             Ok(out) => Ok(parse_models(&out.stdout)?),
             Err(e) if still_starting(&e) || e.code == ErrorCode::TimedOut => Err(e),
-            // A list already seen while waiting for it to settle beats a later failure; a stop doesn't.
-            Err(e) if e.code != ErrorCode::Cancelled && last.is_some() => return Ok(last.map(|(models, _)| models)),
+            // A list already seen while waiting for it to settle beats a later failure, but not a stop
+            // (which can surface as the killed query's own failure).
+            Err(_) if last.is_some() => {
+                stop.check()?;
+                return Ok(last.map(|(models, _)| models));
+            }
             Err(e) => return Err(e),
         };
         let out_of_time = std::time::Instant::now() >= until;
