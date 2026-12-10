@@ -4,6 +4,8 @@
 //! trait and calling [`KindRegistry::register`].
 
 pub mod a11y_floor;
+mod android;
+pub mod android_check;
 mod app;
 pub mod carry_over;
 mod game;
@@ -16,6 +18,7 @@ pub mod self_test;
 pub mod website;
 mod website_language;
 
+pub use android::{AndroidAppKind, DEVICE_BRIEF, android_homes};
 pub use app::{AppKind, RUNS_BRIEF};
 pub use game::{CreditsCheck, GameKind};
 pub use mechanics::MechanicsCheck;
@@ -258,6 +261,12 @@ impl CheckCx<'_> {
         !self.worker.engine.session().clean_room()
     }
 
+    /// Where the JDK and Android SDK are, for a Gradle build (none when either is missing).
+    pub fn android_homes(&self) -> Option<super::check::AndroidHomes> {
+        let settings = self.worker.engine.session().settings.clone();
+        android_homes(&settings)
+    }
+
     /// The Godot installed on this computer, which opens a Godot project.
     pub fn godot(&self) -> Option<PathBuf> {
         let store = self.worker.engine.session().settings.engine_store_dir();
@@ -383,8 +392,10 @@ impl Check for BuildCheck {
         CheckResult::BUILD
     }
     fn run(&self, cx: &mut CheckCx) -> Result<CheckResult, ToolError> {
+        let homes = cx.android_homes();
+        let env = homes.as_ref().map(super::check::AndroidHomes::env).unwrap_or_default();
         let (passed, note) =
-            build_check(&cx.ws.app_dir(), cx.ws.app_place(), &cx.ws.manifest.stack, cx.ws.manifest.toolchain.as_deref(), cx.editor(), &cx.stop(), &[])?;
+            build_check(&cx.ws.app_dir(), cx.ws.app_place(), &cx.ws.manifest.stack, cx.ws.manifest.toolchain.as_deref(), cx.editor(), &cx.stop(), &env)?;
         // #736: a failed build of an empty app/ says first that nothing was written.
         let note = if !passed && app_is_empty(cx.ws) { format!("{} {note}", no_files_yet(cx.ws)) } else { note };
         Ok(CheckResult::new(self.id(), cx.round, passed, note))
@@ -410,9 +421,9 @@ impl Default for KindRegistry {
 }
 
 impl KindRegistry {
-    /// Website, game and app.
+    /// Website, game, an app on a phone or TV, and app (the fallback).
     pub fn built_in() -> KindRegistry {
-        KindRegistry { kinds: vec![Arc::new(WebsiteKind), Arc::new(GameKind), Arc::new(AppKind)] }
+        KindRegistry { kinds: vec![Arc::new(WebsiteKind), Arc::new(GameKind), Arc::new(AndroidAppKind), Arc::new(AppKind)] }
     }
 
     /// Add a kind, or replace the one with the same id.
