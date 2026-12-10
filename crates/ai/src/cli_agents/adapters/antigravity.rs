@@ -3,8 +3,9 @@
 //! Why ACP and not `agy -p`: `agy -p` (`--output-format stream-json -p`) violates Google's
 //! consumer Terms of Service when wrapped inside third-party agent loops (#929), and has no
 //! channel for Craft Anything's MCP server or per-action approval prompts. Over ACP (`agy acp`),
-//! messages travel in the session, our MCP server is passed in `session/new`, and tool approvals
-//! arrive via `session/request_permission`.
+//! messages travel in the session, our MCP server is passed in `session/new`, `mode` is pinned to
+//! `"default"` so edits and commands ask via `session/request_permission`, and any `cli_model`
+//! override is applied through `session/set_config_option`.
 
 use super::*;
 
@@ -31,7 +32,7 @@ impl AgentAdapter for Antigravity {
     }
 
     fn answers_questions(&self) -> bool {
-        true
+        false
     }
 
     fn required_flags(&self) -> (&'static [&'static str], &'static [&'static str]) {
@@ -50,12 +51,22 @@ impl AgentAdapter for Antigravity {
         Vec::new()
     }
 
+    fn acp_session_config(&self, options: &BackendOptions) -> Vec<(String, String)> {
+        // Pin ACP mode to "default" so edits and commands go through `session/request_permission`
+        // even if the user's saved Antigravity settings default to `accept-edits` or `auto`.
+        let mut config = vec![("mode".to_string(), "default".to_string())];
+        if let Some(model) = options.cli_model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            config.push(("model".to_string(), model.to_string()));
+        }
+        config
+    }
+
     fn validate_options(&self, options: &BackendOptions) -> Result<(), ToolError> {
         if options.args.is_empty() {
             Ok(())
         } else {
             Err(ToolError::invalid("Extra Antigravity arguments could bypass Craft Anything's approval checks.")
-                .with_remediation("Remove this backend's extra arguments. Set its program through the backend options instead."))
+                .with_remediation("Remove this backend's extra arguments. Set its program and model through the backend options instead."))
         }
     }
 
@@ -70,7 +81,10 @@ impl AgentAdapter for Antigravity {
     }
 
     fn sign_in_fix(&self) -> Option<String> {
-        Some("Sign in with `agy login` in a terminal, then try again. Antigravity keeps the sign-in; Craft Anything never sees it.".into())
+        Some(
+            "Sign in with `agy login` (or `agy acp --login` on older ACP releases) in a terminal, then try again. Antigravity keeps the sign-in; Craft Anything never sees it."
+                .into(),
+        )
     }
 }
 
@@ -84,9 +98,19 @@ mod tests {
         let adapter = registry.for_agent("antigravity");
         assert!(adapter.ids().contains(&"antigravity"));
         assert!(registry.for_agent("agy").ids().contains(&"antigravity"));
-        assert!(adapter.requires_acp() && !adapter.plain_fallback() && adapter.resumes());
+        assert!(adapter.requires_acp() && !adapter.plain_fallback() && !adapter.answers_questions() && adapter.resumes());
         assert_eq!(adapter.required_flags(), (&["--help"][..], &["acp"][..]));
         assert!(!adapter.acp_mcp_stdio_type());
+    }
+
+    #[test]
+    fn antigravity_pins_default_mode_and_applies_cli_model_in_session_config() {
+        assert_eq!(Antigravity.acp_session_config(&BackendOptions::default()), vec![("mode".to_string(), "default".to_string())]);
+        let with_model = BackendOptions { cli_model: Some("gemini-4-hydrogen".into()), ..Default::default() };
+        assert_eq!(
+            Antigravity.acp_session_config(&with_model),
+            vec![("mode".to_string(), "default".to_string()), ("model".to_string(), "gemini-4-hydrogen".to_string())]
+        );
     }
 
     #[test]
