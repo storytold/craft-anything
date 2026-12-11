@@ -132,6 +132,13 @@ impl Deadline {
         if r.is_zero() { Err(timeout_err()) } else { Ok(r) }
     }
 
+    /// A deadline that ends when this one does or after `limit`, whichever is first. Cancelling this
+    /// one cancels it too.
+    pub fn within(&self, limit: Duration) -> Deadline {
+        let at = Instant::now().checked_add(limit).map_or(self.at, |t| t.min(self.at));
+        Deadline { at, cancel: self.cancel.clone() }
+    }
+
     pub fn expired(&self) -> bool {
         self.cancel.is_cancelled() || self.at.saturating_duration_since(Instant::now()).is_zero()
     }
