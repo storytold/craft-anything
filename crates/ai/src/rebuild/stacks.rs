@@ -406,7 +406,10 @@ mod tests {
         let tools = craft_anything_engine::toolchains::catalogue();
         for s in catalogue() {
             assert!(s.toolchains.iter().all(|t| tools.iter().any(|c| c.name == *t)), "{} names a toolchain not in toolchains.toml", s.name);
-            assert_eq!(s.program.is_some(), s.toolchains == ["Rust"], "{}: every Rust stack, and only those, needs cargo", s.name);
+            // An Android app with a Rust core is built by Gradle, not by cargo's toolchain, and
+            // still needs cargo for the core.
+            let gradle_built_rust = s.name == "Rust core + Kotlin/Compose (Android)";
+            assert_eq!(s.program.is_some(), s.toolchains == ["Rust"] || gradle_built_rust, "{}: every Rust stack, and only those, needs cargo", s.name);
         }
         assert!(parse("[[stack]]\nname = 3").is_err(), "a broken table is an error, not a panic");
         for l in &table().library {
@@ -717,6 +720,12 @@ mod tests {
         assert_eq!(asked_for(&words("A tool in Python.")).map(|s| s.name.as_str()), Some("Python"));
         assert_eq!(asked_for(&words("a page with react")).map(|s| s.name.as_str()), Some("React + TypeScript (Vite)"));
         assert_eq!(asked_for(&words("a notes app")), None);
+        assert_eq!(asked_for(&words("Recreate it with a Rust core and a Kotlin shim")).map(|s| s.name.as_str()), Some("Rust core + Kotlin/Compose (Android)"));
+        assert_eq!(
+            asked_for(&words("the same app in Kotlin")).map(|s| s.name.as_str()),
+            Some("Kotlin + Jetpack Compose (Android)"),
+            "plain Kotlin stays the Kotlin row"
+        );
         assert_eq!(resolve("godot").map(|s| s.name.as_str()), Some("Godot"));
         assert_eq!(resolve(" unreal ").map(|s| s.name.as_str()), Some("Unreal Engine"));
         assert_eq!(resolve("rust + EGUI (eframe)").map(|s| s.name.as_str()), Some("Rust + egui (eframe)"));
