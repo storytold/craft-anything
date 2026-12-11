@@ -70,6 +70,18 @@ pub fn open_questions(ws: &Workspace) -> Vec<craft_anything_evidence::Unknown> {
     open
 }
 
+/// The Ready line's word on the builder's open questions ("2 questions about the original are
+/// still open"), or none when it has none. A project built from a request alone has no original,
+/// so its questions are only said to be open.
+pub fn questions_left(ws: &Workspace) -> Option<String> {
+    let about = if ws.manifest.target == TargetRef::None { "" } else { " about the original" };
+    match open_questions(ws).len() {
+        0 => None,
+        1 => Some(format!("1 question{about} is still open.")),
+        n => Some(format!("{n} questions{about} are still open.")),
+    }
+}
+
 /// One plain line on how a round of checks went: how alike when compared, else how many checks
 /// pass, and how many of their claims hold ("about 93% like the original, 5 of 5 claims hold";
 /// "all 4 checks pass, 5 of 5 claims hold").
@@ -218,6 +230,23 @@ mod tests {
 
     fn report(checks: &[CheckResult], good_enough: f64, open: &[craft_anything_evidence::Unknown]) -> String {
         super::report(checks, good_enough, open, |_| true)
+    }
+
+    /// PC Pulse, built from a request alone, ended "2 questions about the original are still open".
+    #[test]
+    fn open_questions_are_about_the_original_only_when_there_is_one() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, target) in [("new", TargetRef::None), ("site", TargetRef::Website { url: "https://example.com".into() })] {
+            let ws = Workspace::create(d.path(), name, "Make it", target).unwrap();
+            assert_eq!(questions_left(&ws), None, "no questions, nothing said");
+            let project = craft_anything_engine::project::Project::create(&ws.investigation_dir(), name, Default::default()).unwrap();
+            for q in ["What does the save file hold?", "Which units?"] {
+                project.store_unknown(&craft_anything_evidence::Unknown::new(q, "storage", craft_anything_evidence::Severity::default())).unwrap();
+            }
+            let line = questions_left(&ws).unwrap();
+            assert!(line.starts_with("2 questions"), "{line}");
+            assert_eq!(line.contains("original"), ws.manifest.target != TargetRef::None, "{name}: {line}");
+        }
     }
 
     #[test]

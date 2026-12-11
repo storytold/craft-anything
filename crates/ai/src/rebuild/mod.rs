@@ -1366,10 +1366,8 @@ impl Worker {
         let last_round: Vec<CheckResult> = last.map(|l| ws.manifest.checks.iter().filter(|c| c.round == l.round).cloned().collect()).unwrap_or_default();
         let mut summary = if last_round.is_empty() { "Ready.".to_string() } else { format!("Ready: {}.", self_check::summary(&last_round, opts.good_enough)) };
         // What the builder couldn't find out is said, not hidden.
-        match self_check::open_questions(ws).len() {
-            0 => {}
-            1 => summary.push_str(" 1 question about the original is still open."),
-            n => summary.push_str(&format!(" {n} questions about the original are still open.")),
+        if let Some(line) = self_check::questions_left(ws) {
+            summary.push_str(&format!(" {line}"));
         }
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });

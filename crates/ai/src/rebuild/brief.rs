@@ -11,25 +11,39 @@ Rules:
 - Rebuild the layout, styling and behaviour yourself from the evidence. Don't copy logos, photos, brand names or long passages of text unless the person confirms they own the original or have permission (ask once with core_person_ask if it matters); otherwise use neutral placeholders: simple shapes or gradients for images, short sample copy for text.
 - Use the core_person_ask tool (craft-anything MCP server) only for choices that really change the result. Give 2-4 short choices. Never ask about technical details you can decide yourself.
 - Build what the person asked for. If part of it won't fit this version (for example online co-op, a whole game mode or another platform), ask with core_person_ask before leaving it out, with the smaller version as one of the choices; never drop it silently.
-- Never start dev servers, watchers or anything that doesn't exit (npm run dev, npm start, vite, cargo watch). Craft Anything serves and checks the build itself.
-- Finish with 3-5 plain sentences for the person: what you built, what differs from the original or is still unknown, and one idea for what to ask next. No code and no file paths in that summary.";
+- Never start dev servers, watchers or anything that doesn't exit (npm run dev, npm start, vite, cargo watch). Craft Anything serves and checks the build itself.";
+
+/// The last rule: the builder's closing summary for the person. With no original (a build from the
+/// request alone) it says what differs from what they asked for.
+fn closing_rule(from_scratch: bool) -> String {
+    let differs = if from_scratch { "what differs from their request" } else { "what differs from the original" };
+    format!(
+        "- Finish with 3-5 plain sentences for the person: what you built, {differs} or is still unknown, and one idea for what to ask next. No code and no file paths in that summary."
+    )
+}
 
 /// How the builder works, for every kind: it leads, the tools answer with evidence, it tests its
 /// build against the original itself, and nothing unknown is passed off as known.
 /// How to work. The follow-up questions the tools may answer depend on the mode: in Clean room
-/// nothing inside the original is looked at.
-pub(super) fn steps(deep: bool) -> String {
+/// nothing inside the original is looked at. With no original (`from_scratch`), the build is
+/// tested with rebuild_check, not against one.
+pub(super) fn steps(deep: bool, from_scratch: bool) -> String {
     let follow_up = if deep {
         "capture another width or an opened state into a new folder under checks/, inspect a page or a bundle, look up a program's strings or functions by their exact names, read a game's settings or files."
     } else {
         "capture another width or an opened state of a website into a new folder under checks/, or ask the person with core_person_ask. Clean room: nothing inside the original is looked at, so never open, read, list, fetch, run or decompile its files, its folder, its pages' code or its program, with any tool."
+    };
+    let test = if from_scratch {
+        "Test it with rebuild_check: it runs the same checks Craft Anything runs after your turn and lists what fails and what couldn't be checked."
+    } else {
+        "Test it against the original with rebuild_check: it runs the same checks Craft Anything runs after your turn and lists what differs and what couldn't be compared."
     };
     format!(
         "How to work: you lead the investigation and the craft-anything tools answer your questions with evidence.
 1) Study the evidence, overview first (the README and summaries before the details). Where it leaves a gap that matters to the result, ask a focused follow-up with the craft-anything tools instead of guessing: {follow_up} Don't repeat a call that already answered. Record each question the evidence doesn't answer yet with core_unknown_add (the question, what would settle it as probes, and how much it matters as severity), and when a later look answers it, close it with core_unknown_edit (status resolved, the resolution and the evidence ids that settle it); until then say in it what you did instead (an estimate, a placeholder or a question for the person). Missing evidence is never proof, so mark what you estimated.
 2) Make a short checklist with your native checklist or plan tool (TodoWrite when available). If you have no native checklist tool, use Craft Anything's build_checklist tool. Use 3-7 steps in plain words the person can follow (no file names or jargon). If the tool supports activeForm, use a short phrase such as \"Drawing the map\"; the person watches the checklist live, so keep it updated as you go.
 3) Build it in app/ and fix errors until the build succeeds.
-4) Test it against the original with rebuild_check: it runs the same checks Craft Anything runs after your turn and lists what differs and what couldn't be compared. Fix the results it says another builder turn can resolve, then build and check again. When it says another builder turn cannot resolve a comparison, stop retrying that comparison, keep it unverified and state the limit in your reply.
+4) {test} Fix the results it says another builder turn can resolve, then build and check again. When it says another builder turn cannot resolve a comparison, stop retrying that comparison, keep it unverified and state the limit in your reply.
 5) Before you reply, go through your checklist and core_unknowns_show once more: settle what one more look can settle, and say what's left in your summary."
     )
 }
@@ -151,16 +165,26 @@ pub(super) fn brief(kind: &dyn TargetKind, cx: &BriefCx, extra: Option<&str>) ->
         TargetRef::Website { .. } if super::kinds::website::captured_signed_in(ws) => format!("{capture}\n\n{SIGNED_IN_NOTE}"),
         _ => capture,
     };
-    let goal = if m.own_project() { "what their request asks of the project in this folder" } else { kind.goal() };
+    // Nothing to rebuild: the person asked for something new.
+    let from_scratch = m.target == TargetRef::None;
+    let goal = if m.own_project() {
+        "what their request asks of the project in this folder"
+    } else if from_scratch {
+        kind.goal_from_scratch()
+    } else {
+        kind.goal()
+    };
     let mut s = format!(
-        "You are the builder inside Craft Anything, rebuilding software for a person who doesn't code.\n\n\
+        "You are the builder inside Craft Anything, {} software for a person who doesn't code.\n\n\
          Their request: \"{}\"\nTarget: {target}\nYour working folder is the project workspace ({}).\n\n{capture}\n\n\
-         What to build: {}.\n\nHow to build it, unless their request says otherwise: {}\n\n{}\n\n{RULES}",
+         What to build: {}.\n\nHow to build it, unless their request says otherwise: {}\n\n{}\n\n{RULES}\n{}",
+        if from_scratch { "building" } else { "rebuilding" },
         m.request,
         ws.root.display(),
         goal,
         stack_and_library_steps(m, cx.editor),
-        steps(cx.deep),
+        steps(cx.deep, from_scratch),
+        closing_rule(from_scratch),
     );
     for section in kind.brief_sections(cx) {
         s.push_str(&format!("\n\n{section}"));
@@ -294,8 +318,9 @@ pub(super) const NO_ORIGINALS_NOTE: &str = "This build uses none of the original
 /// models and pictures replace the original's art (in Deep mode its sounds, music, fonts,
 /// animations and maps are still used).
 pub(super) fn game_steps(deep: bool, ghidra: bool, has_target: bool, generated: bool, sees: bool) -> String {
-    let mut s = String::from(
-        "Making it play like the original:\n\
+    let mut s = String::from(if has_target { "Making it play like the original:" } else { "Making it play the way the person asked:" });
+    s.push_str(
+        "\n\
          - Start app/MECHANICS.md: every number that shapes how it plays. Movement (walk and run speed, acceleration, friction, air control, jump height, gravity, crouch), camera (field of view, mouse sensitivity), each weapon (damage, fire rate, magazine, reload time, spread, recoil, range), health and armour, respawn, scoring, modes, timers, and how computer players behave. Next to each value say where it came from (a file in the game's folder, a function address or evidence id) or mark it \"estimated\". Build from that sheet and keep it up to date.\n\
          - Match the controls and key bindings, the on-screen information and where it sits, and the rules of each mode.",
     );

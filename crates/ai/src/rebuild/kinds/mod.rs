@@ -119,6 +119,10 @@ pub trait TargetKind: Send + Sync {
     }
     /// "What to build" in the brief.
     fn goal(&self) -> &'static str;
+    /// "What to build" when there is no original to match: built from the request alone.
+    fn goal_from_scratch(&self) -> &'static str {
+        self.goal()
+    }
     /// Extra brief sections after the shared steps and rules.
     fn brief_sections(&self, _cx: &BriefCx) -> Vec<String> {
         Vec::new()

@@ -116,8 +116,8 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "rebuild_check",
             title: "Check my build",
-            summary: "For the builder: test the project's current build against the original now, with the same checks Craft Anything runs after each turn (a website's likeness at each width with the padding, colour, font and layout differences; an app's or game's picture against the original's; whether it builds; the mechanics sheet; credits). The project's running build answers it, so the builder can fix what it lists and check again before replying. Not counted as a round. project defaults to the project this tool server works for.",
-            beginner: "Lets the builder test its work against the original while it builds.",
+            summary: "For the builder: test the project's current build now, with the same checks Craft Anything runs after each turn (whether it builds; when there is an original, a website's likeness at each width with the padding, colour, font and layout differences, an app's or game's picture against the original's, and the mechanics sheet; credits). The project's running build answers it, so the builder can fix what it lists and check again before replying. Not counted as a round. project defaults to the project this tool server works for.",
+            beginner: "Lets the builder test its work while it builds.",
             toolset: Toolset::Core,
             effects: Effects::WRITES_FILESYSTEM,
             requires: Requires::Nothing,
@@ -560,7 +560,7 @@ fn rebuild_check(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     }
     let asks = Inbox::new(self_check::asks_dir(&ws.root));
     let id = asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None)?;
-    ctx.report(None, "Checking the build against the original…");
+    ctx.report(None, if ws.manifest.target == TargetRef::None { "Checking the build…" } else { "Checking the build against the original…" });
     let cancel = ctx.cancel.clone();
     let answer = asks.wait(&id, Duration::from_secs(p.wait_minutes.saturating_mul(60)), &|| cancel.is_cancelled());
     // The run marks a request it has taken: without the mark, no run took it.

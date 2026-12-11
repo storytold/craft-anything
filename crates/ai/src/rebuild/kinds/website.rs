@@ -237,6 +237,10 @@ impl TargetKind for WebsiteKind {
         "a website that looks and behaves like the original"
     }
 
+    fn goal_from_scratch(&self) -> &'static str {
+        "a website that looks and behaves the way the person asked"
+    }
+
     fn self_screenshots(&self) -> bool {
         false
     }

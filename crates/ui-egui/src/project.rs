@@ -15,7 +15,7 @@ use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, R
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
 use craft_anything_engine::outputs::CargoEnv;
 use craft_anything_engine::tools::project_tools::{BUILD_BUDGET_TOOL, COMMAND_LIMIT_TOOL, USAGE_RESET_TOOL};
-use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace, suggest_name};
+use craft_anything_engine::workspace::{CheckResult, ExistingFiles, Status, TargetRef, Workspace, suggest_name_in};
 use egui::{Color32, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
 
@@ -146,15 +146,17 @@ impl CraftApp {
         if self.creating.is_some() {
             return;
         }
-        // The person's own project keeps its folder's name; anything else is named for what's made.
-        let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine);
-        let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
+        // The person's own project keeps its folder's name; anything else is named for what's made
+        // (by the title of a spec among the material it starts from, read on the worker below).
+        let own = draft.folder.as_deref().and_then(Path::file_name).filter(|_| draft.mine).map(|n| n.to_string_lossy().into_owned());
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
         let build_budget = self.settings.build.spending_limit();
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
             let attached = draft.folder.as_deref().is_some_and(rebuild::project::has_project);
+            let start_from = draft.folder.as_deref().filter(|_| !attached && draft.existing == Some(ExistingFiles::StartFrom));
+            let name = own.unwrap_or_else(|| suggest_name_in(&request, &target, start_from));
             // A new project starts with the stack, asset budget, build spending limit and builder
             // from Make, in its first save; a folder that already held one keeps what the person
             // set there.

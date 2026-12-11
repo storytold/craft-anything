@@ -140,6 +140,10 @@ impl TargetKind for GameKind {
         "a playable game that plays like the original: the same rules, controls, numbers and feel"
     }
 
+    fn goal_from_scratch(&self) -> &'static str {
+        "a playable game that plays the way the person asked: its rules, controls, numbers and feel"
+    }
+
     /// Assemble the game's study, screenshot, self-test and optional generated-asset instructions.
     /// Existing projects keep their own checks; website targets omit native-code study requirements.
     fn brief_sections(&self, cx: &BriefCx) -> Vec<String> {

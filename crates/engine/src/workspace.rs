@@ -1073,7 +1073,8 @@ fn first_chars(s: &str, n: usize) -> &str {
     s
 }
 
-/// A short name from a request and target: the site's host, the file's stem, or the first words.
+/// A short name from a request and target: the site's host, the file's stem, or what the request
+/// asks for.
 pub fn suggest_name(request: &str, target: &TargetRef) -> String {
     match target {
         TargetRef::Website { url } => {
@@ -1081,10 +1082,120 @@ pub fn suggest_name(request: &str, target: &TargetRef) -> String {
             host.trim_start_matches("www.").to_string()
         }
         TargetRef::Local { path } => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        // The first five words, and at most 40 characters: Thai and Japanese have no spaces
-        // between words, so a whole request would otherwise be one "word".
-        TargetRef::None => first_chars(&request.split_whitespace().take(5).collect::<Vec<_>>().join(" "), 40).to_string(),
+        TargetRef::None => name_from_request(request),
     }
+}
+
+/// [`suggest_name`], unless a project built from the request alone starts from material in
+/// `start_from` that has a spec (`SPEC.md`) with a title: then that title.
+pub fn suggest_name_in(request: &str, target: &TargetRef, start_from: Option<&Path>) -> String {
+    start_from.filter(|_| *target == TargetRef::None).and_then(spec_title_in).unwrap_or_else(|| suggest_name(request, target))
+}
+
+/// The name a spec gives what it describes: its first line, when that is a `# <Name>` heading.
+pub fn spec_title(md: &str) -> Option<String> {
+    let first = md.trim_start_matches('\u{feff}').lines().map(str::trim).find(|l| !l.is_empty())?;
+    let title = first.strip_prefix('#').filter(|t| t.starts_with([' ', '\t']))?.trim();
+    // A closing run of #s after a space is the heading's markup ("# Pulse ##"); "# Learn C#" keeps its #.
+    let open = title.trim_end_matches('#');
+    let title = if open.is_empty() || open.ends_with([' ', '\t']) { open.trim() } else { title };
+    (!title.is_empty()).then(|| first_chars(title, 40).to_string())
+}
+
+/// The title of the spec (`SPEC.md`, else the same name in another case) among `folder`'s own
+/// files, if it has one.
+pub fn spec_title_in(folder: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut specs: Vec<_> = std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case("SPEC.md")) && e.file_type().is_ok_and(|t| t.is_file()))
+        .collect();
+    specs.sort_by_key(|e| e.file_name() != "SPEC.md");
+    // The title is the first line: the start is enough, however long (or binary) the file is.
+    let mut head = Vec::new();
+    std::fs::File::open(specs.first()?.path()).ok()?.take(4096).read_to_end(&mut head).ok()?;
+    spec_title(&String::from_utf8_lossy(&head))
+}
+
+/// What a request often starts with before it says what to make ("Please", "I want to"), dropped
+/// from its name; then a verb ("build", "make"). English only.
+const LEAD_INS: &[&str] =
+    &["please", "can you", "could you", "would you", "i want to", "i'd like to", "i would like to", "i need", "i want", "help me", "let's"];
+const MAKE_VERBS: &[&str] = &["build", "make", "create", "write", "develop", "code"];
+/// Dropped after a lead-in or verb ("Make me a game"), never on their own: Portuguese "A loja"
+/// and Spanish "Me gustaría" keep their first word.
+const ARTICLES: &[&str] = &["a", "an", "the", "my", "me"];
+
+/// Words after which a request goes on to say how or with what ("in Rust", "that shows"): the
+/// name stops before them, once it has two words. English only, so only after an English
+/// lead-in or verb: German "Baue ein Spiel in Rust" keeps its "in".
+const NAME_ENDS: &[&str] =
+    &["in", "with", "that", "which", "for", "using", "exactly", "from", "to", "like", "as", "on", "where", "so", "based", "written", "built", "made"];
+
+/// What ends a clause or sentence, cut from the end of a name.
+const PUNCTUATION: [char; 6] = ['.', ',', ':', ';', '!', '?'];
+
+/// Abbreviations whose full stop doesn't end a sentence ("Mr. Potato Head game").
+const ABBREVIATIONS: &[&str] = &["mr", "mrs", "ms", "dr", "st", "vs", "jr", "sr", "no", "vol"];
+
+/// A name from a request alone: what it asks for, without its lead-in ("I want to build a PC
+/// monitor that…" → "PC monitor"), at most five words and 40 characters.
+fn name_from_request(request: &str) -> String {
+    let bare = |w: &str| w.replace('\u{2019}', "'").trim_matches(|c: char| !c.is_alphanumeric() && c != '\'').to_lowercase();
+    let words: Vec<&str> = request.split_whitespace().collect();
+    // How many words the phrase `p` covers when the request goes on with it at `at`; never the
+    // last word, so something is left to name.
+    let covers = |at: usize, p: &str| {
+        let n = p.split(' ').count();
+        (at + n < words.len() && p.split(' ').zip(&words[at..]).all(|(l, w)| bare(w) == l)).then_some(n)
+    };
+    let mut at = 0;
+    while let Some(n) = LEAD_INS.iter().find_map(|l| covers(at, l)) {
+        at += n;
+    }
+    if let Some(n) = MAKE_VERBS.iter().find_map(|l| covers(at, l)) {
+        at += n;
+    }
+    if at > 0 {
+        while let Some(n) = ARTICLES.iter().find_map(|l| covers(at, l)) {
+            at += n;
+        }
+    }
+    let english = at > 0;
+    let rest = &words[at..];
+    let mut name: Vec<&str> = Vec::new();
+    for (i, w) in rest.iter().enumerate().take(5) {
+        if english && name.len() >= 2 && NAME_ENDS.contains(&bare(w).as_str()) {
+            break;
+        }
+        let word = w.trim_end_matches(PUNCTUATION);
+        // A clause ends at ",:;!?"; a full stop ends a sentence when a capital follows ("Build PC
+        // Pulse RS. It shows…"), not after an abbreviation ("U.S. tax", "Mr. Potato").
+        let sentence = w.ends_with('.')
+            && !word.contains('.')
+            && !ABBREVIATIONS.contains(&bare(word).as_str())
+            && rest.get(i + 1).is_some_and(|n| n.chars().next().is_some_and(char::is_uppercase));
+        let ends = w.ends_with([',', ':', ';', '!', '?']) || sentence;
+        if !word.is_empty() {
+            name.push(if ends { word } else { w });
+        }
+        if ends && !name.is_empty() {
+            break;
+        }
+    }
+    if let Some(last) = name.last_mut() {
+        *last = last.trim_end_matches(PUNCTUATION);
+    }
+    // Nothing a name can be made of (only punctuation): the request's first words as they are.
+    if name.is_empty() {
+        name = words.iter().take(5).copied().collect();
+    }
+    // At most 40 characters: Thai and Japanese have no spaces between words, so a whole request
+    // would otherwise be one "word".
+    let name = first_chars(&name.join(" "), 40).to_string();
+    let mut chars = name.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 impl Workspace {
@@ -2762,7 +2873,21 @@ mod tests {
         assert_eq!(slug("***"), "project");
         assert!(slug(&"a".repeat(100)).len() <= 40);
         assert_eq!(suggest_name("x", &TargetRef::Website { url: "https://www.example.com/a?b".into() }), "example.com");
-        assert_eq!(suggest_name("Make a snake game in Rust please", &TargetRef::None), "Make a snake game in");
+        // A request is named for what it asks for, not its lead-in or how it's built (PC Pulse
+        // was "I want to build a"; 7.0's spec build was "Build PC Pulse RS exactly").
+        assert_eq!(suggest_name("Make a snake game in Rust please", &TargetRef::None), "Snake game");
+        assert_eq!(suggest_name("I want to build a PC monitoring app that shows CPU", &TargetRef::None), "PC monitoring app");
+        assert_eq!(suggest_name("Build PC Pulse RS exactly as SPEC.md says", &TargetRef::None), "PC Pulse RS");
+        assert_eq!(suggest_name("Please make a todo list. It has tags", &TargetRef::None), "Todo list");
+        assert_eq!(suggest_name("Make", &TargetRef::None), "Make", "a lead-in alone is kept");
+        assert_eq!(suggest_name("Baue ein Spiel mit drei Leben und Punkten", &TargetRef::None), "Baue ein Spiel mit drei", "other languages: the first words");
+        assert_eq!(suggest_name("Baue ein Spiel in Rust", &TargetRef::None), "Baue ein Spiel in Rust", "German \"in\" isn't an English name end");
+        assert_eq!(suggest_name("Build a build tool", &TargetRef::None), "Build tool", "one verb is dropped, not every one");
+        assert_eq!(suggest_name("Me gustaría una app", &TargetRef::None), "Me gustaría una app", "no English lead-in, nothing dropped");
+        assert_eq!(suggest_name("Make a U.S. tax calculator", &TargetRef::None), "U.S. tax calculator", "an abbreviation isn't a sentence");
+        assert_eq!(suggest_name("I\u{2019}d like to build a snake game", &TargetRef::None), "Snake game");
+        assert_eq!(suggest_name("???", &TargetRef::None), "???", "punctuation alone is kept, never an empty name");
+        assert_eq!(suggest_name("Make a game , snake", &TargetRef::None), "Game");
         // Thai keeps its words, tone marks and all, instead of becoming "project".
         assert_eq!(slug("เว็บร้านกาแฟ ของฉัน"), "เว็บร้านกาแฟ-ของฉัน");
         assert_eq!(slug("Café Ünïcode"), "café-ünïcode");
@@ -2781,6 +2906,25 @@ mod tests {
         // A decomposed Japanese voiced mark stays with its letter at the 40-character cut.
         let name = suggest_name(&format!("{}か\u{3099}", "a".repeat(39)), &TargetRef::None);
         assert!(name.ends_with('\u{3099}'), "{name}");
+    }
+
+    #[test]
+    fn a_spec_names_the_project_it_starts() {
+        let d = tempfile::tempdir().unwrap();
+        let request = "I want to build the app my spec describes";
+        let plain = suggest_name(request, &TargetRef::None);
+        assert_eq!(suggest_name_in(request, &TargetRef::None, Some(d.path())), plain, "no spec: named from the request");
+        std::fs::write(d.path().join("spec.md"), "\u{feff}\n# PC Pulse RS #\n\n## Goal\nWatch the PC.\n").unwrap();
+        assert_eq!(suggest_name_in(request, &TargetRef::None, Some(d.path())), "PC Pulse RS");
+        assert_eq!(suggest_name_in(request, &TargetRef::None, None), plain, "only a start-from folder's spec counts");
+        // Only a title on the first line names it: not a section, not a heading further down.
+        for md in ["## Goal\n# Late", "Notes first\n# Late", "#Tag", "#   \n"] {
+            assert_eq!(spec_title(md), None, "{md:?}");
+        }
+        assert_eq!(spec_title("# Learn C#\r\n## Goal").as_deref(), Some("Learn C#"), "a # in the name is kept");
+        // A website or program rebuilt from such a folder keeps its own name.
+        let site = TargetRef::Website { url: "https://example.com".into() };
+        assert_eq!(suggest_name_in(request, &site, Some(d.path())), "example.com");
     }
 
     #[test]

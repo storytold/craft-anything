@@ -2004,7 +2004,7 @@ fn a_check_reads_a_stand_in_from_the_start_and_says_what_it_refused() {
 #[test]
 fn builder_instructions_allow_an_unverified_comparison_to_remain_open() {
     for deep in [false, true] {
-        let steps = super::brief::steps(deep);
+        let steps = super::brief::steps(deep, false);
         assert!(!steps.contains("until it says it would pass"), "{steps}");
         assert!(steps.contains("another builder turn cannot resolve"), "{steps}");
     }
@@ -4572,7 +4572,18 @@ fn every_kind_leads_tests_its_own_build_and_keeps_its_unknowns() {
         assert!(b.contains("you lead the investigation") && b.contains("Don't repeat a call that already answered"), "{k}: {b}");
         assert!(b.contains("core_unknown_add") && b.contains("core_unknown_edit") && b.contains("Missing evidence is never proof"), "{k}");
         assert!(b.contains("go through your checklist and core_unknowns_show"), "{k}");
-        assert!(b.contains("Test it against the original with rebuild_check") && b.contains("Before you reply, go through your checklist"), "{k}");
+        assert!(b.contains("with rebuild_check") && b.contains("Before you reply, go through your checklist"), "{k}");
+        // A build from the request alone has no original: it isn't called a rebuild, tested
+        // against one, or summed up by how it differs from one (PC Pulse: "questions about the original").
+        let rebuild_words = ["rebuilding software", "Test it against the original", "what differs from the original", "like the original"];
+        let from_scratch = ws.manifest.target == TargetRef::None;
+        for w in rebuild_words {
+            assert_eq!(b.contains(w), !from_scratch, "{k}: {w}");
+        }
+        // Nor told to match an original's features (an app's rebuild goal).
+        if from_scratch {
+            assert!(!b.contains("the same core features"), "{k}: {b}");
+        }
         if k == "website" {
             assert!(b.contains("Work from these pictures and measurements.\n\nMatch it exactly"), "one clean paragraph break: {b}");
             let deep = brief(&ws, k, true, false, None, false, None);
