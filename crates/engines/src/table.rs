@@ -533,7 +533,7 @@ pub const ENGINES: &[ExternalEngine] = &[
             "vivaldi",
             "vivaldi-stable",
         ],
-        exes_windows: &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe"],
+        exes_windows: &["chrome.exe", "msedge.exe", "brave.exe"],
         known_paths: CHROMIUM_PATHS,
         package_paths: NO_PKG_PATHS,
         known_roots: NO_ROOTS,
