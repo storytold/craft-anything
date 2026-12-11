@@ -172,8 +172,74 @@ fn last_lines(out: &str, n: usize) -> String {
     lines.join("\n")
 }
 
+/// Where a JDK and the Android SDK are, for Gradle (`JAVA_HOME`, `ANDROID_HOME`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AndroidHomes {
+    pub java_home: PathBuf,
+    pub android_home: PathBuf,
+}
+
+impl AndroidHomes {
+    /// From the engines as found on this computer: `javac` sits in `<JAVA_HOME>/bin`, `sdkmanager`
+    /// in `<ANDROID_HOME>/cmdline-tools/<version>/bin`.
+    pub fn from_tools(javac: &Path, sdkmanager: &Path) -> Option<AndroidHomes> {
+        let java_home = javac.ancestors().nth(2)?.to_path_buf();
+        let android_home = sdkmanager.ancestors().nth(4)?.to_path_buf();
+        Some(AndroidHomes { java_home, android_home })
+    }
+
+    /// What Gradle needs set to find them (`JAVA_HOME`, `ANDROID_HOME`), for a
+    /// build step's `env`: only the ones the environment doesn't already say.
+    pub fn env(&self) -> Vec<(&'static str, &OsStr)> {
+        let unset = |name: &str| std::env::var_os(name).is_none();
+        let mut env = Vec::new();
+        if unset("JAVA_HOME") {
+            env.push(("JAVA_HOME", self.java_home.as_os_str()));
+        }
+        if unset("ANDROID_HOME") {
+            env.push(("ANDROID_HOME", self.android_home.as_os_str()));
+        }
+        env
+    }
+}
+
+/// The newest debug APK a Gradle build left under `app` (`**/build/outputs/apk/debug/*.apk`, a
+/// bounded walk), for the device check.
+pub fn debug_apk(app: &Path) -> Option<PathBuf> {
+    const SKIP: [&str; 6] = [".gradle", ".kotlin", ".git", "node_modules", "target", "intermediates"];
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    let mut stack = vec![(app.to_path_buf(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                return best.map(|(_, p)| p);
+            }
+            let p = e.path();
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if p.is_dir() {
+                if depth < 8 && !SKIP.contains(&name) {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let in_debug_output = p.parent().is_some_and(|d| d.ends_with("outputs/apk/debug") || d.ends_with("outputs\\apk\\debug"));
+            if in_debug_output && name.ends_with(".apk") {
+                let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                if best.as_ref().is_none_or(|(t, _)| modified > *t) {
+                    best = Some((modified, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// For non-website builds: run the project's build (its engine's own, for Unity, Unreal and
-/// Godot) and report whether it succeeded, with a note (the first error lines when it didn't).
+/// Godot, Gradle's for an Android app) and report whether it succeeded, with a note (the first
+/// error lines when it didn't). A Gradle build finds its JDK and SDK through `env`
+/// ([`AndroidHomes::env`]).
 /// `place` says where `app` is, for messages (`Workspace::app_place`); `toolchain` is the one a move
 /// to `stack` was confirmed with (`Manifest::toolchain`).
 pub(super) fn build_check(
@@ -246,6 +312,18 @@ pub(super) fn build_check(
                 let bad = out.lines().any(|l| l.contains("SCRIPT ERROR") || l.contains("Parse Error") || l.trim_start().starts_with("ERROR:"));
                 (ok && !bad, out)
             })
+        }
+        // A Gradle project (an Android app): its wrapper builds the debug APK the device check
+        // installs. The JDK and SDK found as engines reach it through `env` ([`AndroidHomes::env`]).
+        _ if app.join("settings.gradle.kts").is_file() || app.join("settings.gradle").is_file() => {
+            let wrapper = app.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" });
+            if !wrapper.is_file() {
+                return Ok((false, format!("No Gradle wrapper (gradlew) in {place} yet: add it, then build with ./gradlew assembleDebug.")));
+            }
+            let (prog, mut args): (PathBuf, Vec<String>) =
+                if cfg!(windows) { (wrapper, vec![]) } else { (PathBuf::from("sh"), vec![wrapper.display().to_string()]) };
+            args.extend(["assembleDebug", "--console=plain", "--no-daemon", "-q"].map(String::from));
+            run(&prog, &args, 30).map(|(ok, out)| (ok && debug_apk(app).is_some(), out))
         }
         _ if app.join("Cargo.toml").is_file() && builds_with("Rust") => run(Path::new("cargo"), &["build".into(), "--quiet".into()], 2 * 60),
         _ if app.join("package.json").is_file() && builds_with("Node.js") => {
@@ -706,6 +784,31 @@ func TestAnswer(t *testing.T) {
         std::fs::create_dir(built.path().join("dist")).unwrap();
         std::fs::write(built.path().join("dist").join("index.html"), "<h1>Hello</h1>").unwrap();
         assert_eq!(build_check(built.path(), "app/", "Builder's choice", None, None, &stop, &[]).unwrap(), passed);
+    }
+
+    /// A Gradle project is built by its wrapper and passes only with a debug APK to show for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_gradle_project_builds_with_its_wrapper_and_must_leave_a_debug_apk() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path();
+        let stop = CheckStop::default();
+        std::fs::write(app.join("settings.gradle.kts"), "include(\":tv\")\n").unwrap();
+        assert!(build_check(app, "app/", "Kotlin + Jetpack Compose (Android)", None, None, &stop, &[]).unwrap().1.contains("No Gradle wrapper"));
+        // A wrapper that builds nothing: the build "succeeds" but there is no APK.
+        std::fs::write(app.join("gradlew"), "#!/bin/sh\nexit 0\n").unwrap();
+        let (ok, note) = build_check(app, "app/", "Kotlin + Jetpack Compose (Android)", None, None, &stop, &[]).unwrap();
+        assert!(!ok, "{note}");
+        // One that writes the APK where Gradle does.
+        std::fs::write(app.join("gradlew"), "#!/bin/sh\nmkdir -p tv/build/outputs/apk/debug && echo apk > tv/build/outputs/apk/debug/tv-debug.apk\n").unwrap();
+        let homes = AndroidHomes::from_tools(Path::new("/opt/jdk/bin/javac"), Path::new("/opt/sdk/cmdline-tools/latest/bin/sdkmanager")).unwrap();
+        assert_eq!((homes.java_home.as_path(), homes.android_home.as_path()), (Path::new("/opt/jdk"), Path::new("/opt/sdk")));
+        assert_eq!(build_check(app, "app/", "Kotlin + Jetpack Compose (Android)", None, None, &stop, &homes.env()).unwrap(), (true, "Build succeeded.".into()));
+        assert!(debug_apk(app).unwrap().ends_with("tv-debug.apk"));
+        // One that fails says so with its output.
+        std::fs::write(app.join("gradlew"), "#!/bin/sh\necho 'e: Unresolved reference: Foo' >&2\nexit 1\n").unwrap();
+        let (ok, note) = build_check(app, "app/", "Kotlin + Jetpack Compose (Android)", None, None, &stop, &[]).unwrap();
+        assert!(!ok && note.contains("Unresolved reference"), "{note}");
     }
 
     /// #2178: unavailable-tool errors (`EngineMissing`, `NoPermission`, `found_but_not_started`)
