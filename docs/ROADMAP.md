@@ -2117,6 +2117,10 @@ Owner: open · Status: in progress
       first (`export_png` panics without it), then exit, and say that `root_ui()` widgets aren't in
       that picture
       — claimed: justinjohn0306, branch bugfix/r2.7-macroquad-screenshot
+- [x] On Linux a Unity build's check never passed: the steps ask for `Build/Game.x86_64`, but
+      `is_program` only took files with no extension, so the player was never found (#2898).
+      A program with the exec bit may now end in `.x86_64` too
+      — claimed: justinjohn0306, branch bugfix/r2.7-linux-unity-player
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress
