@@ -2905,6 +2905,12 @@ Gaps found while using the app for real projects.
       window state (last project, unsent Make request and chat text) to the per-user `app.ron`,
       shared with the installed app and every other copy (#2893). Save it in that config dir
       — claimed: justinjohn0306, branch bugfix/r2.9-portable-ui-state
+- [x] Rust setup says what to do when rustup is on the computer without a selected toolchain
+      (Homebrew's rustup ships only `rustup`; `cargo` appears after `rustup default`), instead of
+      pointing at rustup.rs, whose installer refuses to run over an existing install (#2252): the
+      engine inventory finds rustup, the Rust setup step, status line and modal say to run
+      `rustup default stable`, and so does a new build's missing-cargo stop
+      — claimed: kaovilai, branch bugfix/rustup-toolchain-message
 
 ### R2.10 Pinned builds
 Owner: maintainers · Status: in progress
