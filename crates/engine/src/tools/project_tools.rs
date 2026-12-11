@@ -104,6 +104,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: project_open_folder,
         },
         ToolSpec {
+            id: crate::git::STATUS_TOOL,
+            title: "Show a project's git state",
+            summary: "When a project's app folder is a git working copy: its branch, the commit checked out, how many files are staged, changed, untracked or conflicted, and how far the branch is ahead of or behind its upstream as this computer last fetched it. Read-only and offline: it runs `git status` (with no optional locks and no fsmonitor) and never fetches. Says so when git isn't installed or the folder isn't a working copy.",
+            beginner: "Shows whether the project's files are saved in git.",
+            toolset: Toolset::Projects,
+            effects: Effects::READ_ONLY.union(Effects::LAUNCHES_PROCESS),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<GitParams>,
+            run: project_git_status,
+        },
+        ToolSpec {
             id: "project_rename",
             title: "Rename a project",
             summary: "Give a project a new name (its folder stays where it is).",
@@ -946,6 +957,44 @@ fn project_open_folder(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     Ok(ToolOutput::Value(json!({"opened": dir.display().to_string()})))
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GitParams {
+    /// The project's folder.
+    pub project: PathBuf,
+}
+
+fn project_git_status(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: GitParams = parse_params(params)?;
+    let ws = open(&p.project)?;
+    let app = ws.app_dir();
+    let s = crate::git::status(&app, &ctx.cancel)?;
+    Ok(ToolOutput::Value(git_json(&app, &s)))
+}
+
+/// What `project_git_status` returns for the app folder `app`.
+fn git_json(app: &std::path::Path, s: &crate::git::GitStatus) -> Value {
+    json!({
+        "app_folder": app.display().to_string(),
+        "root": s.root.display().to_string(),
+        "branch": s.branch,
+        "detached": s.branch.is_none(),
+        "commit": s.commit,
+        "upstream": s.upstream,
+        "ahead": s.ahead,
+        "behind": s.behind,
+        "staged": s.staged,
+        "unstaged": s.unstaged,
+        "untracked": s.untracked,
+        "conflicted": s.conflicted,
+        "changed": s.changed,
+        "clean": s.clean(),
+        "counts_capped": s.counts_capped,
+        "fetched": false,
+        "note": "Ahead and behind compare with the upstream as this computer last fetched it; nothing was fetched.",
+    })
+}
+
 /// The folder `project_open_folder` opens: the project, its app, or a pinned build's copy.
 fn folder_to_open(ws: &Workspace, app: bool, pin: Option<u32>) -> Result<PathBuf, ToolError> {
     Ok(match (pin, app) {
@@ -1268,6 +1317,35 @@ mod tests {
         assert!(err.remediation.unwrap_or_default().contains("project_preview"));
         // Playing runs the builder's code: refused without consent.
         assert!(e.call("project_play", json!({"project": ws.root}), CallOptions::new(Caller::Mcp)).is_err());
+    }
+
+    /// #1789: the tool reads the app folder's git state, offline, in Clean room too, and says
+    /// when the app folder isn't a working copy.
+    #[test]
+    fn a_projects_git_state_is_read_from_its_app_folder() {
+        use crate::git::test_repo::{committed, git_or_skip};
+        let Some(git) = git_or_skip("a_projects_git_state_is_read_from_its_app_folder") else { return };
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut session = crate::testing::session();
+        session.settings.deep_mode = false;
+        let e = Engine::new(session);
+        assert!(e.session().clean_room(), "the test session is in Clean room");
+        let call = || e.call(crate::git::STATUS_TOOL, json!({"project": ws.root}), CallOptions::new(Caller::Mcp)).map(|o| o.to_json()["result"].clone());
+        if crate::git::status(&ws.root, &crate::tool::CancelToken::default()).is_ok() {
+            println!("SKIPPED a_projects_git_state_is_read_from_its_app_folder: the temp folder is inside a git working copy");
+            return;
+        }
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        let err = call().unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+        committed(&git, &ws.app_dir());
+        std::fs::write(ws.app_dir().join("todo.txt"), "x").unwrap();
+        let r = call().unwrap();
+        assert_eq!(r["branch"], "main");
+        assert_eq!((r["untracked"].clone(), r["changed"].clone(), r["clean"].clone()), (json!(1), json!(1), json!(false)));
+        assert_eq!((r["ahead"].clone(), r["fetched"].clone()), (Value::Null, json!(false)));
+        assert!(e.call(crate::git::STATUS_TOOL, json!({"project": d.path().join("nope")}), CallOptions::new(Caller::Mcp)).is_err());
     }
 
     #[test]
