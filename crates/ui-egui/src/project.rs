@@ -3111,6 +3111,54 @@ mod tests {
         }
     }
 
+    /// A project being created starts its build when its job ends, so an update doesn't install
+    /// (and close the app) until then.
+    #[test]
+    fn an_update_waits_for_a_project_being_created() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        assert!(app.safe_to_install());
+        app.creating = Some(1);
+        assert!(!app.safe_to_install(), "the creation isn't finished");
+    }
+
+    /// A build's question asks for attention while the window is hidden, when only `App::logic`
+    /// runs, but not while the window is in front.
+    #[test]
+    fn a_question_asks_for_attention_while_the_window_is_hidden() {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut asked = |app: &mut CraftApp, focused: bool| {
+            app.attention = true;
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(focused);
+            let output = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut frame));
+            output.viewport_commands.values().flatten().any(|c| matches!(c, egui::ViewportCommand::RequestUserAttention(_)))
+        };
+        assert!(asked(&mut app, false), "a hidden window asks for attention");
+        assert!(!asked(&mut app, true), "a window in front doesn't");
+    }
+
+    /// While the window is hidden, eframe runs only `App::logic`: a queued build still starts
+    /// when the one before it ends.
+    #[test]
+    fn a_queued_build_starts_while_the_window_is_hidden() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let b = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, a.clone(), RunOptions::default()).unwrap();
+        app.runs.start(&app.hub, b.clone(), RunOptions::default()).unwrap();
+        assert!(!runs.started().contains(&b.root), "Beta waits for Alpha");
+        runs.finish(&a.root);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| eframe::App::logic(&mut app, ctx, &mut frame));
+        assert!(runs.started().contains(&b.root), "Beta starts with no ui pass");
+        app.runs.stop_all();
+    }
+
     #[test]
     fn pausing_a_queued_follow_up_does_not_restore_it_when_reopened() {
         for previous_run in [false, true] {
