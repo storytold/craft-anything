@@ -19,6 +19,16 @@ use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace
 use egui::{Color32, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
 
+/// A run that reported its end, until it is seen to have stopped.
+pub(crate) struct Ending {
+    root: PathBuf,
+    ok: bool,
+    paused: bool,
+    /// Which run this was, to tell whether another has taken its place.
+    run: Option<std::time::Instant>,
+    set_aside: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct ConversationJobs {
     reading: Option<ConversationRead>,
@@ -642,10 +652,9 @@ impl CraftApp {
                 }
             }
         }
-        if events.is_empty() {
+        if events.is_empty() && self.ending.is_empty() {
             return;
         }
-        let mut finished = Vec::new();
         for (index, (root, e)) in events.iter().enumerate() {
             if open.as_ref() == Some(root) {
                 if index >= already_displayed && refreshed.as_ref() != Some(root) {
@@ -663,6 +672,7 @@ impl CraftApp {
             if matches!(e, RunEvent::Ask(_)) {
                 self.asking.insert(root.clone());
                 self.attention = true;
+                self.notices.push(trf("{name}: the builder has a question for you.", &[("name", &folder_name(root))]));
             }
             // A usage save beside the run doesn't belong to a feed item; a real run event means
             // the project has a run of its own, so a previous local start refusal is no longer
@@ -672,10 +682,16 @@ impl CraftApp {
             }
             let clock = self.usage.entry(root.clone()).or_default();
             match e {
-                RunEvent::Finished { .. } => {
+                RunEvent::Finished { ok, paused, .. } => {
+                    self.ending.push(Ending {
+                        root: root.clone(),
+                        ok: *ok,
+                        paused: *paused,
+                        run: self.runs.get(root).map(RebuildRun::started),
+                        set_aside: index < already_displayed,
+                    });
                     self.asking.remove(root);
                     clock.saved_again(root, false);
-                    finished.push(root.clone());
                 }
                 RunEvent::Agent(AgentEvent::TurnDone { input_tokens, output_tokens, tokens_unknown, cost_usd, cost_is_estimate, .. }) => {
                     clock.saved_again(root, true);
@@ -716,11 +732,29 @@ impl CraftApp {
         if events.iter().any(|(root, _)| open.as_ref() == Some(root)) {
             self.refresh_side_panel();
         }
+        // A run reports its end a moment before it is seen to have stopped, and until then the
+        // next one can't start: what follows the end waits for that.
+        let mut finished = Vec::new();
+        for end in std::mem::take(&mut self.ending) {
+            // An end set aside is of a run that had stopped: one working there now took its place.
+            let working = self.runs.is_running(&end.root);
+            let replaced = self.runs.get(&end.root).map(RebuildRun::started) != end.run || (end.set_aside && working);
+            if working && !replaced {
+                self.ending.push(end);
+            } else {
+                finished.push((end, replaced));
+            }
+        }
         if finished.is_empty() {
             return;
         }
         self.refresh_projects();
-        for root in finished {
+        for (Ending { root, .. }, replaced) in &finished {
+            // The drafts and notes there now are the newer run's.
+            if *replaced {
+                continue;
+            }
+            let root = root.clone();
             // Every note of a finished run was read or goes next: none can be taken back now.
             self.drafts.retain(|_, d| d.root != root);
             // Notes the builder didn't get to (it finished, or "Send now" stopped it) go next.
@@ -751,6 +785,19 @@ impl CraftApp {
                 if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
                 }
+            }
+        }
+        // Said only once nothing more is coming: a note left for the builder starts another run.
+        for (Ending { root, ok, paused, run, .. }, replaced) in finished {
+            // Not one the person paused: they're here.
+            let again = self.runs.get(&root).map(RebuildRun::started) != run;
+            if !paused && !replaced && !again && self.runs.position(&root).is_none() {
+                let name = folder_name(&root);
+                self.notices.push(if ok {
+                    trf("{name}: the work is done.", &[("name", &name)])
+                } else {
+                    trf("{name}: the build stopped and needs you.", &[("name", &name)])
+                });
             }
         }
     }
@@ -1505,6 +1552,11 @@ fn current_step(app: &CraftApp, ws: &Workspace) -> Option<(Step, bool)> {
 }
 
 // ---- screen -----------------------------------------------------------------------------------
+
+/// A project's folder name, to say which one a notification is about.
+fn folder_name(root: &std::path::Path) -> String {
+    root.file_name().map_or_else(|| "Craft Anything".into(), |n| n.to_string_lossy().into_owned())
+}
 
 /// The side panel's width, and the room the screen needs to keep it beside the feed.
 const SIDE_W: f32 = 300.0;
@@ -3365,6 +3417,109 @@ mod tests {
             }
             app.runs.stop_all();
         }
+    }
+
+    #[test]
+    fn work_that_goes_on_with_a_note_is_not_announced_as_done() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        settle_conversation(&mut app);
+        app.runs.get(&ws.root).unwrap().add_note("Add search".into(), "Add search".into(), Vec::new());
+        runs.finish(&ws.root);
+        app.poll_run();
+        assert!(app.runs.is_running(&ws.root), "the note starts the next run");
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
+        runs.finish(&ws.root);
+        app.poll_run();
+        assert_eq!(app.notices.len(), 1, "{:?}", app.notices);
+        app.runs.stop_all();
+    }
+
+    #[test]
+    fn a_run_seen_finishing_before_it_stops_is_still_announced() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.finishing(&ws.root);
+        app.poll_run();
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
+        runs.stopped(&ws.root);
+        app.poll_run();
+        assert_eq!(app.notices.len(), 1, "{:?}", app.notices);
+        app.runs.stop_all();
+    }
+
+    #[test]
+    fn an_end_of_a_replaced_run_leaves_the_new_runs_notes() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.finishing(&ws.root);
+        app.poll_run();
+        runs.stopped(&ws.root);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        app.runs.get(&ws.root).unwrap().add_note("Add search".into(), "Add search".into(), Vec::new());
+        app.poll_run();
+        assert_eq!(app.runs.get(&ws.root).unwrap().take_notes().len(), 1);
+        app.runs.stop_all();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_update_waits_for_what_follows_a_runs_end() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.finishing(&ws.root);
+        app.poll_run();
+        runs.stopped(&ws.root);
+        assert!(!app.safe_to_install(), "a note left for the builder hasn't gone yet");
+    }
+
+    #[test]
+    fn a_note_waits_for_a_run_seen_finishing_to_stop() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.open_workspace(ws.clone());
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        settle_conversation(&mut app);
+        app.runs.get(&ws.root).unwrap().add_note("Add search".into(), "Add search".into(), Vec::new());
+        runs.finishing(&ws.root);
+        app.poll_run();
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
+        runs.stopped(&ws.root);
+        app.poll_run();
+        assert!(app.runs.is_running(&ws.root), "the note starts the next run");
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
+        app.runs.stop_all();
+    }
+
+    /// Reopening the conversation sets a finished run's last events aside for the next poll.
+    #[test]
+    fn a_run_replaced_before_its_end_is_taken_in_is_not_announced() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Alpha", "Make Alpha", TargetRef::None).unwrap();
+        let runs = rebuild::StandIns::new();
+        let mut app = app_with_runs(&runs);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        runs.finish(&ws.root);
+        app.read_conversation(&ws);
+        app.runs.start(&app.hub, ws.clone(), RunOptions::default()).unwrap();
+        app.poll_run();
+        assert!(app.notices.is_empty(), "{:?}", app.notices);
+        app.runs.stop_all();
     }
 
     #[test]
