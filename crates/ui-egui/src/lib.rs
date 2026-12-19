@@ -164,6 +164,7 @@ pub struct BackendSnapshot {
 
 /// What a worker hands back to the UI thread.
 pub enum Done {
+    Repository(std::sync::Arc<craft_anything_ai::rebuild::repository::Snapshot>),
     Tool {
         tool: String,
         params: Value,
@@ -318,7 +319,7 @@ pub enum Done {
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
-        request: String,
+        draft: Box<state::MakeDraft>,
         backend: String,
         /// Why the pictures couldn't be copied, if they couldn't.
         pictures: Option<String>,
@@ -1163,10 +1164,23 @@ impl CraftApp {
     pub fn set_deep(&mut self, on: bool) {
         if self.settings.deep_mode != on {
             self.settings.deep_mode = on;
+            if !on {
+                if let Some(repo) = &mut self.state.make.repository {
+                    repo.accepted = false;
+                    repo.snapshot = None;
+                    repo.job = None;
+                }
+                // A deferred Start owns its own copy of the permission and snapshot.
+                for pending in [&mut self.start_after_roles, &mut self.start_after_pictures] {
+                    if pending.as_ref().is_some_and(|draft| draft.repository.is_some()) {
+                        *pending = None;
+                    }
+                }
+            }
             self.settings_changed();
             self.log(false, if on { "Deep mode on" } else { "Clean room on" });
             // Deep mode wants Ghidra: offer to get it now rather than quietly going without.
-            if on && self.ghidra_missing() && self.ghidra.job.is_none() {
+            if on && self.state.make.repository.is_none() && self.ghidra_missing() && self.ghidra.job.is_none() {
                 self.state.modal = Some(state::Modal::Ghidra);
             }
         }
@@ -2138,6 +2152,11 @@ impl CraftApp {
             self.roles_floor = self.jobs.next_id();
         }
         self.chat_jobs.retain(|id| *id != job);
+        let current_repository = self.state.make.repository.as_mut().filter(|r| r.job == Some(job));
+        let repository_job = current_repository.is_some();
+        if let Some(repo) = current_repository {
+            repo.job = None;
+        }
         let done = match done.result {
             Ok(d) => d,
             Err(e) => {
@@ -2228,9 +2247,17 @@ impl CraftApp {
                     }
                 }
             }
+            Done::Repository(snapshot) => {
+                if repository_job
+                    && self.settings.deep_mode
+                    && let Some(repo) = &mut self.state.make.repository
+                {
+                    repo.snapshot = Some(snapshot);
+                }
+            }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::Created { ws, draft, backend, pictures, attached, feed } => self.created(*ws, &draft, backend, pictures, attached, feed),
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
