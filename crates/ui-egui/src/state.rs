@@ -538,6 +538,9 @@ pub struct UiState {
     /// The Raw tab's kinds of entry the person turned off.
     #[serde(default)]
     pub raw_hidden: std::collections::BTreeSet<craft_anything_ai::raw::RawFilter>,
+    /// The Raw tab also shows each turn's request (#3328). Off until ticked: they are long.
+    #[serde(default)]
+    pub raw_requests: bool,
     /// The agent whose raw stream is showing; `None`: the newest.
     #[serde(skip)]
     pub raw_agent: Option<String>,
@@ -750,6 +753,7 @@ impl Default for UiState {
             game: GameFiles::default(),
             show_raw: false,
             raw_hidden: Default::default(),
+            raw_requests: false,
             raw_agent: None,
         }
     }

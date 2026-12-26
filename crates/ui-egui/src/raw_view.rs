@@ -102,10 +102,17 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         }
+        ui.checkbox(&mut app.state.raw_requests, tr("Requests"));
     });
     let Some(log) = app.raw.get(&current) else { return };
-    let hidden = &app.state.raw_hidden;
-    let shown: Vec<&RawEntry> = log.entries().filter(|e| !hidden.contains(&e.kind.filter())).collect();
+    let (hidden, requests) = (&app.state.raw_hidden, app.state.raw_requests);
+    let shown: Vec<&RawEntry> = log
+        .entries()
+        .filter(|e| match e.kind.filter() {
+            RawFilter::Requests => requests,
+            other => !hidden.contains(&other),
+        })
+        .collect();
     let skip = shown.len().saturating_sub(SHOWN_ENTRIES);
     let mut about = trf("{n} entries, {kb} KB kept", &[("n", &log.entries().len().to_string()), ("kb", &(log.bytes() / 1024).to_string())]);
     if log.dropped() > 0 {
@@ -117,6 +124,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         about.push_str(&trf("showing the newest {n}", &[("n", &SHOWN_ENTRIES.to_string())]));
     }
     ui.label(RichText::new(about).color(t.text_faint).size(theme::CAPTION));
+    if requests && !log.entries().any(|e| e.kind == RawKind::Request) {
+        ui.label(RichText::new(tr("No request recorded. Coding agent programs don't show what they send.")).color(t.text_faint).size(theme::CAPTION));
+    }
     ui.add_space(theme::space::XS);
     egui::ScrollArea::vertical().id_salt(("raw", &current)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         if shown.is_empty() {
@@ -130,7 +140,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
 
 fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
     let colour = match e.kind {
-        RawKind::Sent => t.accent,
+        RawKind::Sent | RawKind::Request => t.accent,
         RawKind::Received => t.success,
         RawKind::ToolCall | RawKind::ToolResult => t.text,
         RawKind::Summary => t.warning,

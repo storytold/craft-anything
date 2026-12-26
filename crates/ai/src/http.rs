@@ -319,6 +319,14 @@ pub fn post_json(
     }
 }
 
+/// Hand the raw stream what a request sent, unless it never reached the service.
+pub(crate) fn report_request<T>(sent: &Result<T, ToolError>, body: &Value, on_delta: &mut dyn FnMut(Delta)) {
+    let unsent = sent.as_ref().err().and_then(|e| e.details.as_ref()).and_then(|d| d.get(UNSENT_KEY)).and_then(Value::as_bool);
+    if unsent != Some(true) {
+        on_delta(Delta::Request(crate::raw::request_text(body)));
+    }
+}
+
 fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value, call: &mut Call) -> Result<Box<dyn Read + Send>, ToolError> {
     let mut req = agent.post(url).header("content-type", "application/json");
     for (k, v) in headers {

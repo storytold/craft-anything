@@ -782,10 +782,14 @@ impl AgentLoop {
         let tag = self.tag().new_request(RequestType::Summary).held_for(std::mem::take(&mut self.held));
         let req = TurnRequest { system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: crate::anthropic::MAX_TOKENS, tag };
         let (stop, events) = (self.stop.clone(), self.events.clone());
-        let say = &mut |d| {
-            if let Delta::Status(text) = d {
+        let say = &mut |d| match d {
+            Delta::Status(text) => {
                 let _ = events.send(AgentEvent::Status { text });
             }
+            Delta::Request(text) => {
+                let _ = events.send(AgentEvent::Raw { kind: crate::raw::RawKind::Request, call_id: None, text });
+            }
+            Delta::Text(_) | Delta::Thinking(_) => {}
         };
         let summary = self.chain.get_mut(self.current).map(|slot| slot.model.turn(&req, say, &stop));
         let mut accounted = None;
@@ -916,6 +920,9 @@ impl AgentLoop {
                     }
                     Delta::Status(text) => {
                         let _ = events.send(AgentEvent::Status { text });
+                    }
+                    Delta::Request(text) => {
+                        let _ = events.send(AgentEvent::Raw { kind: crate::raw::RawKind::Request, call_id: None, text });
                     }
                     Delta::Thinking(_) => {}
                 },

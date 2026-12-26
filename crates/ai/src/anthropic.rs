@@ -412,8 +412,11 @@ impl ChatModel for Anthropic {
         stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
-        let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req), count)?;
-        http::read_reply(body, call, StreamState::default(), &self.model, on_delta, stop)
+        let body = self.body(req);
+        let sent = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &body, count);
+        http::report_request(&sent, &body, on_delta);
+        let (reply, call) = sent?;
+        http::read_reply(reply, call, StreamState::default(), &self.model, on_delta, stop)
     }
 
     fn model(&self) -> String {

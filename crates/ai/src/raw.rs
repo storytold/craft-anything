@@ -20,16 +20,23 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::time::Instant;
 
-/// Longest text kept in one entry (bytes). Longer text is cut, and the entry says so.
+/// Longest text kept in one entry (bytes), a request aside. Longer text is cut, and the entry says so.
 pub const ENTRY_BYTES: usize = 64 * 1024;
-/// Most text kept for one agent (bytes). The oldest entries go first.
+/// Most text kept for one agent (bytes), requests aside. The oldest entries go first.
 pub const AGENT_BYTES: usize = 2 * 1024 * 1024;
+/// Longest request kept in one entry (bytes): the system prompt, the tool list and the history.
+pub const REQUEST_BYTES: usize = 2 * 1024 * 1024;
+/// Most request text kept for one agent (bytes), beside [`AGENT_BYTES`]. The oldest requests go
+/// first, and the newest one always stays.
+pub const REQUESTS_BYTES: usize = 4 * 1024 * 1024;
 /// Most entries kept for one agent.
 pub const AGENT_ENTRIES: usize = 4000;
 /// Most agents kept at once. The one updated longest ago goes first.
 pub const AGENTS: usize = 8;
 /// How far back a tool's result looks for its call (entries).
 const CALL_LOOKBACK: usize = 256;
+/// What stands for a picture in a request's text.
+const PICTURE: &str = "(picture left out)";
 
 /// What an entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -37,6 +44,8 @@ const CALL_LOOKBACK: usize = 256;
 pub enum RawKind {
     /// A message the agent was sent.
     Sent,
+    /// What one turn sent the service: the request's body, without its pictures.
+    Request,
     /// Text the agent sent back.
     Received,
     /// A tool call the agent made, with its input as JSON.
@@ -57,6 +66,7 @@ pub enum RawFilter {
     Messages,
     ToolCalls,
     Results,
+    Requests,
 }
 
 impl RawKind {
@@ -64,6 +74,7 @@ impl RawKind {
         match self {
             RawKind::ToolCall => RawFilter::ToolCalls,
             RawKind::ToolResult => RawFilter::Results,
+            RawKind::Request => RawFilter::Requests,
             RawKind::Sent | RawKind::Received | RawKind::Summary | RawKind::Note | RawKind::Error => RawFilter::Messages,
         }
     }
@@ -72,6 +83,7 @@ impl RawKind {
     pub fn label(self) -> &'static str {
         match self {
             RawKind::Sent => "Sent",
+            RawKind::Request => "Request",
             RawKind::Received => "Received",
             RawKind::ToolCall => "Tool call",
             RawKind::ToolResult => "Tool result",
@@ -82,7 +94,8 @@ impl RawKind {
     }
 }
 
-/// One entry of an agent's raw record. Its text is already redacted and within [`ENTRY_BYTES`].
+/// One entry of an agent's raw record. Its text is already redacted and within [`ENTRY_BYTES`]
+/// ([`REQUEST_BYTES`] for a request).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RawEntry {
     /// Numbers entries in the order they were recorded, from 0, per agent.
@@ -98,7 +111,7 @@ pub struct RawEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<bool>,
     pub text: String,
-    /// The text was longer than [`ENTRY_BYTES`] and only its start is kept.
+    /// The text was longer than its cap and only its start is kept.
     #[serde(default)]
     pub cut: bool,
 }
@@ -134,6 +147,31 @@ pub fn scrub_json(input: &Value) -> String {
     serde_json::to_string_pretty(&scrub_value(&journal::redacted(input))).unwrap_or_default()
 }
 
+/// What the raw stream shows of a request's body: readable JSON with secret-named fields and
+/// credential-looking text hidden, in the history's tool arguments and results too, and pictures
+/// left out. The headers, where the API key goes, are never part of it.
+pub fn request_text(body: &Value) -> String {
+    let mut out = serde_json::to_string_pretty(&request_value(&journal::redacted(body))).unwrap_or_default();
+    // The entry cuts it to size; this only bounds what waits to be recorded.
+    cut_to(&mut out, REQUEST_BYTES.saturating_mul(2));
+    out
+}
+
+/// `v` with each string scrubbed (as JSON where it is JSON) and each picture's data left out.
+fn request_value(v: &Value) -> Value {
+    match v {
+        Value::String(s) if s.starts_with("data:") && s.contains(";base64,") => Value::String(PICTURE.into()),
+        Value::String(s) => Value::String(scrub(s)),
+        Value::Array(a) => Value::Array(a.iter().map(request_value).collect()),
+        Value::Object(m) => {
+            let base64 = m.get("type").and_then(Value::as_str) == Some("base64");
+            let field = |k: &str, val: &Value| if base64 && k == "data" { Value::String(PICTURE.into()) } else { request_value(val) };
+            Value::Object(m.iter().map(|(k, val)| (k.clone(), field(k, val))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 /// `text` cut to at most `max` bytes at a character boundary; true when it was cut.
 fn cut_to(text: &mut String, max: usize) -> bool {
     if text.len() <= max {
@@ -147,14 +185,14 @@ fn cut_to(text: &mut String, max: usize) -> bool {
     true
 }
 
-/// Redacted and within [`ENTRY_BYTES`]. Text far over the limit is cut before it's scrubbed, so
+/// Redacted and within `max` bytes. Text far over the limit is cut before it's scrubbed, so
 /// scrubbing stays cheap; the final cut is well inside what was scrubbed, so a secret split by the
 /// first cut never survives the second.
-fn kept(text: &str) -> (String, bool) {
+fn kept(text: &str, max: usize) -> (String, bool) {
     let mut raw = text.to_string();
-    let pre_cut = cut_to(&mut raw, ENTRY_BYTES.saturating_mul(2));
+    let pre_cut = cut_to(&mut raw, max.saturating_mul(2));
     let mut out = scrub(&raw);
-    let cut = cut_to(&mut out, ENTRY_BYTES) || pre_cut;
+    let cut = cut_to(&mut out, max) || pre_cut;
     (out, cut)
 }
 
@@ -165,6 +203,8 @@ pub struct RawLog {
     began: Instant,
     entries: VecDeque<RawEntry>,
     bytes: usize,
+    /// How much of `bytes` is requests.
+    request_bytes: usize,
     dropped: u64,
     next_seq: u64,
     /// The reply being streamed: its entry's number and its text as received (unredacted, never
@@ -174,7 +214,7 @@ pub struct RawLog {
 
 impl RawLog {
     pub fn new(agent: &str) -> Self {
-        Self { agent: agent.to_string(), began: Instant::now(), entries: VecDeque::new(), bytes: 0, dropped: 0, next_seq: 0, reply: None }
+        Self { agent: agent.to_string(), began: Instant::now(), entries: VecDeque::new(), bytes: 0, request_bytes: 0, dropped: 0, next_seq: 0, reply: None }
     }
 
     pub fn agent(&self) -> &str {
@@ -301,7 +341,7 @@ impl RawLog {
     /// Scrub the streamed reply into its entry.
     fn settle_reply(&mut self) {
         let Some((seq, buf, pre_cut)) = self.reply.as_ref() else { return };
-        let (text, cut) = kept(buf);
+        let (text, cut) = kept(buf, ENTRY_BYTES);
         let cut = cut || *pre_cut;
         let seq = *seq;
         if let Some(entry) = self.entries.iter_mut().rev().find(|x| x.seq == seq) {
@@ -318,7 +358,11 @@ impl RawLog {
 
     /// Add an entry; returns its number.
     fn push(&mut self, kind: RawKind, tool: Option<String>, call_id: Option<String>, text: &str) -> u64 {
-        let (text, cut) = kept(text);
+        let request = kind == RawKind::Request;
+        let (text, cut) = kept(text, if request { REQUEST_BYTES } else { ENTRY_BYTES });
+        if request {
+            self.request_bytes = self.request_bytes.saturating_add(text.len());
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let at_ms = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -329,14 +373,28 @@ impl RawLog {
     }
 
     /// Let the oldest entries go until the record is within its caps. The newest always stays.
+    /// Requests have a byte cap of their own, so a long history doesn't push out the rest.
     fn trim(&mut self) {
-        while self.entries.len() > 1 && (self.bytes > AGENT_BYTES || self.entries.len() > AGENT_ENTRIES) {
-            let Some(old) = self.entries.pop_front() else { break };
-            self.bytes = self.bytes.saturating_sub(old.text.len());
-            self.dropped = self.dropped.saturating_add(1);
-            if self.open() == Some(old.seq) {
-                self.reply = None;
-            }
+        while self.entries.len() > 1 && (self.bytes.saturating_sub(self.request_bytes) > AGENT_BYTES || self.entries.len() > AGENT_ENTRIES) {
+            self.let_go(0);
+        }
+        while self.request_bytes > REQUESTS_BYTES
+            && let Some(i) = self.entries.iter().position(|e| e.kind == RawKind::Request)
+            && self.entries.iter().skip(i.saturating_add(1)).any(|e| e.kind == RawKind::Request)
+        {
+            self.let_go(i);
+        }
+    }
+
+    fn let_go(&mut self, i: usize) {
+        let Some(old) = self.entries.remove(i) else { return };
+        self.bytes = self.bytes.saturating_sub(old.text.len());
+        if old.kind == RawKind::Request {
+            self.request_bytes = self.request_bytes.saturating_sub(old.text.len());
+        }
+        self.dropped = self.dropped.saturating_add(1);
+        if self.open() == Some(old.seq) {
+            self.reply = None;
         }
     }
 }
@@ -519,6 +577,33 @@ mod tests {
         }
         assert_eq!(small.entries().len(), AGENT_ENTRIES);
         assert_eq!(small.dropped(), 10);
+    }
+
+    #[test]
+    fn long_requests_push_out_older_requests_and_not_the_rest() {
+        let mut log = RawLog::new("Claude");
+        log.record_sent("What does main do?");
+        let big = "y ".repeat(REQUEST_BYTES / 4);
+        let n = REQUESTS_BYTES / big.len() * 3;
+        for i in 0..n {
+            log.record(&[AgentEvent::Raw { kind: RawKind::Request, call_id: None, text: format!("{i} {big}") }]);
+        }
+        assert!(log.dropped() > 0);
+        assert!(log.entries().any(|e| e.kind == RawKind::Sent), "the message stays");
+        assert!(log.entries().last().is_some_and(|e| e.text.starts_with(&format!("{} ", n - 1))), "the newest request stays");
+        assert!(!log.entries().any(|e| e.text.starts_with("0 ")), "the oldest request went");
+        assert!(log.bytes() < n * big.len());
+    }
+
+    #[test]
+    fn a_requests_text_leaves_its_pictures_out() {
+        let text = request_text(&json!({"messages": [{"content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJDREVG"}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "R0hJSktM"}}
+        ]}]}));
+        assert!(!text.contains("QUJDREVG") && !text.contains("R0hJSktM"), "{text}");
+        assert!(text.contains("what is this"), "{text}");
     }
 
     #[test]

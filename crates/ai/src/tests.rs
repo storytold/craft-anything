@@ -2700,3 +2700,51 @@ fn a_bound_that_overflows_the_context_is_dropped_for_that_request_only() {
     assert_eq!(sent_bound(&seen[1].body), None);
     assert_eq!(sent_bound(&seen[2].body), Some(20_000), "the affordable cap is sent");
 }
+
+/// Each turn's request is kept in the raw stream as sent, with the secrets that really went to
+/// the service hidden: the key in the headers, one typed in a message, and one in the history.
+#[test]
+fn the_raw_stream_keeps_each_turns_request_with_secrets_hidden() {
+    const HEADER_KEY: &str = "sk-test-headerKEY0123456789abcdefghij";
+    const TEXT_KEY: &str = "sk-test-typedKEY0123456789abcdefghijk";
+    const HISTORY_SECRET: &str = "history-secret-value";
+    let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function",
+        "function":{"name":"core_session_show","arguments":format!("{{\"api_key\":\"{HISTORY_SECRET}\"}}")}}]},"finish_reason":"tool_calls"}]});
+    let answer = json!({"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]});
+    let (url, seen) = mock(vec![(200, "text/event-stream", chat_sse(&[call])), (200, "text/event-stream", chat_sse(&[answer]))]);
+    let (h, _dir) = hub();
+    h.add_backend(
+        BackendConfig { name: "Local".into(), kind: BackendKind::OpenaiCompatible, model: "m1".into(), base_url: Some(url), ssh_host: None, enabled: true },
+        Some(HEADER_KEY.into()),
+    )
+    .unwrap();
+    let mut conversation = h.start(Some("Local"), false).unwrap();
+    conversation.send(&format!("my key is {TEXT_KEY}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut events = Vec::new();
+    while conversation.is_busy() && Instant::now() < deadline {
+        events.extend(conversation.poll());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    events.extend(conversation.poll());
+
+    let mut log = crate::raw::RawLog::new("Local");
+    log.record(&events);
+    let requests: Vec<String> = log.entries().filter(|e| serde_json::to_value(e).unwrap()["kind"] == "request").map(|e| e.text.clone()).collect();
+
+    let seen = seen.lock().unwrap();
+    let posts: Vec<&Seen> = seen.iter().filter(|s| s.path.ends_with("/chat/completions")).collect();
+    assert_eq!(posts.len(), 2, "{events:?}");
+    assert!(posts.iter().any(|s| s.header("authorization").is_some_and(|v| v.contains(HEADER_KEY))), "the key was sent");
+    assert!(posts.iter().any(|s| s.body.to_string().contains(HISTORY_SECRET)), "the history carried its secret");
+
+    assert_eq!(requests.len(), posts.len(), "one request per turn: {events:?}");
+    let first = requests.first().unwrap();
+    assert!(first.contains("\"system\"") && first.contains("core_session_show"), "system prompt and tool list: {first}");
+    assert!(requests.last().unwrap().contains("\"tool\""), "the history");
+    for r in &requests {
+        for secret in [HEADER_KEY, TEXT_KEY, HISTORY_SECRET] {
+            assert!(!r.contains(secret), "{secret} reached the raw stream: {r}");
+        }
+    }
+}

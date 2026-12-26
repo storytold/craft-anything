@@ -307,6 +307,9 @@ pub enum Delta {
     Thinking(String),
     /// A line for the feed about the request itself, not the model's words (a wait for its rate limit).
     Status(String),
+    /// What the request just sent held, for the raw stream, already redacted
+    /// ([`crate::raw::request_text`]).
+    Request(String),
 }
 
 /// Cooperative cancellation for a conversation.

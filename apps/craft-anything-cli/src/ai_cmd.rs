@@ -4,7 +4,7 @@ use crate::error::{KeyError, UsageError};
 use crate::output::Format;
 use crate::{Cli, Io, fail, make_engine_in, usage};
 use clap::{Args, Subcommand};
-use craft_anything_ai::raw::RawLog;
+use craft_anything_ai::raw::{RawKind, RawLog};
 use craft_anything_ai::{AgentEvent, AiHub, BackendConfig, BackendEntry, BackendKind, BackendOptions, Effort};
 use craft_anything_evidence::ToolError;
 use serde_json::{Value, json};
@@ -23,8 +23,8 @@ pub struct ChatArgs {
     /// Plain-words answers.
     #[arg(long)]
     pub beginner: bool,
-    /// Print the raw stream instead of the answer: one JSON line per message, tool call, tool
-    /// result, summary or note, in order, with secrets hidden and long texts cut.
+    /// Print the raw stream instead of the answer: one JSON line per message, request, tool call,
+    /// tool result, summary or note, in order, with secrets hidden and long texts cut.
     #[arg(long)]
     pub raw: bool,
 }
@@ -212,7 +212,8 @@ pub fn chat(io: &mut Io<'_>, cli: &Cli, a: &ChatArgs) -> i32 {
                 }
                 continue;
             }
-            if jsonl {
+            // A turn's request is long: it belongs to `--raw`, not to the events.
+            if jsonl && !matches!(ev, AgentEvent::Raw { kind: RawKind::Request, .. }) {
                 io.line(&serde_json::to_string(&ev).unwrap_or_default());
             }
             match &ev {
@@ -274,18 +275,21 @@ struct RawOut {
     log: RawLog,
     /// The first entry not printed yet.
     next: u64,
+    /// Whether any turn's request was recorded.
+    requests: bool,
 }
 
 impl RawOut {
     fn new(io: &mut Io<'_>, agent: &str, question: &str) -> Self {
         let mut log = RawLog::new(agent);
         log.record_sent(question);
-        let mut r = Self { log, next: 0 };
+        let mut r = Self { log, next: 0, requests: false };
         r.print(io, false);
         r
     }
 
     fn record(&mut self, io: &mut Io<'_>, events: &[AgentEvent]) {
+        self.requests |= events.iter().any(|e| matches!(e, AgentEvent::Raw { kind: RawKind::Request, .. }));
         self.log.record(events);
         self.print(io, false);
     }
@@ -293,6 +297,9 @@ impl RawOut {
     /// Print what's left, the reply still open included.
     fn finish(&mut self, io: &mut Io<'_>) {
         self.print(io, true);
+        if !self.requests {
+            errln!(io, "no request was recorded: nothing reached an AI service, or the AI is a coding agent program, which doesn't show what it sends");
+        }
     }
 
     fn print(&mut self, io: &mut Io<'_>, all: bool) {
