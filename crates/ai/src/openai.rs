@@ -453,6 +453,10 @@ impl OpenAi {
             {
                 continue;
             }
+            // TrustedRouter's list also holds embedding, image and other models, each marked as not for chat.
+            if m.pointer("/trustedrouter/supports_chat").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
             let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) else { continue };
             catalog.rapid_mlx |= m.get("owned_by").and_then(Value::as_str) == Some("rapid-mlx");
             if !catalog.ids.iter().any(|seen| seen == id) {
