@@ -1311,6 +1311,8 @@ filter answers by its own mode.
 
 **A command read as Bash and run by cmd.** Auto mode's read exception (#2484) parsed a command's quotes as Bash does, but `build_command_run` asked under the name `Bash` and ran the command with `cmd /C` on Windows, and ACP agents' commands were asked about as `Bash` whatever shell ran them. cmd.exe takes `'` as text, so `cat 'x & del ..\craft.json & rem '`, one quoted word to the parser, deleted the manifest (found in review of #2535). A command is judged in the shell that runs it: ask under the name of that shell (`CommandShell`), treat a shell you don't know as cmd, and test the cmd path on Linux through the typed value, not `cfg(windows)`.
 
+**A shell command passed to cmd as an ordinary argument.** Rust escapes a `"` in it as `\"`, which cmd doesn't understand: a quoted relative path meant one at the root of the drive, so `rmdir "x"` in a project removed `C:\x` and reported success (#3359). Run a command line with `Process::shell`, which hands it over as written, and test it with quotes on Windows.
+
 **Lower-casing a command, then comparing its paths.** Auto mode lower-cased a shell command to
 match keywords, then checked its paths against the project folder with that same text; Windows
 compares paths without case, so only a Mac showed it: deleting `/Users/…/app/Build` in the
