@@ -249,7 +249,8 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
 
 /// The builds' limits, stored as the Settings defaults (Settings → Builds has the same two rows).
 /// The spending limit counts only builds billed to an API key, so it is offered only for such a
-/// builder; for another the step says its builds aren't counted, never that a limit holds them.
+/// builder, or a coding agent that may use one (then checked between its turns, as the step says);
+/// for another the step says its builds aren't counted, never that a limit holds them.
 fn limits(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     header(ui, "Limits on builds", "They keep a builder's work in bounds. Change them any time in Settings → Builds.");
@@ -268,17 +269,12 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
                     changed |= crate::settings_ui::number(ui, &mut b.command_limit_minutes, craft_anything_engine::settings::COMMAND_LIMIT_MINUTES, "", &minutes);
                 },
             );
-            if let Some(name) = builder.as_ref().filter(|c| !craft_anything_ai::cli_agents::grants::shell_limit(c).by_us()).map(|c| &c.name) {
-                limit_note(
-                    ui,
-                    crate::i18n::trf(
-                        "Craft Anything doesn't run {builder}'s commands or set their time limit, so this limit doesn't reach them. A command that runs long is named in the build's feed.",
-                        &[("builder", name)],
-                    ),
-                );
+            if let Some(note) = builder.as_ref().and_then(crate::project::command_limit_note) {
+                limit_note(ui, note);
             }
+            let billing = builder.as_ref().map(craft_anything_ai::billing_of);
             match builder.as_ref() {
-                Some(c) if craft_anything_ai::billing_of(c) == craft_anything_ai::Billing::ApiKey => {
+                Some(c) if matches!(billing, Some(craft_anything_ai::Billing::ApiKey | craft_anything_ai::Billing::AgentSignIn)) => {
                     crate::settings_ui::row(
                         ui,
                         "Spending limit for new projects",
@@ -297,6 +293,16 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
                             }
                         },
                     );
+                    // A coding agent counts only when it uses a key, and is checked between its turns (R5.3).
+                    if billing == Some(craft_anything_ai::Billing::AgentSignIn) {
+                        limit_note(
+                            ui,
+                            crate::i18n::trf(
+                                "{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.",
+                                &[("builder", &c.name)],
+                            ),
+                        );
+                    }
                 }
                 Some(c) => limit_note(
                     ui,
@@ -360,7 +366,8 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
                 app.choose_backend(Some(name.clone()));
             }
         } else if !d.needs_key && widgets::primary(&mut row, "Use this").clicked() {
-            app.add_backend(d.suggestion.clone(), None);
+            let config = crate::settings_ui::card_config(app, d);
+            app.add_backend(config, None);
         }
 
         let left = row.available_rect_before_wrap();
@@ -373,8 +380,9 @@ fn brain_card(app: &mut CraftApp, ui: &mut Ui, d: &Detected) {
         #[cfg(test)]
         lead.ctx().data_mut(|data| data.insert_temp(provider_icon_rect_id(&name), icon));
         lead.vertical(|ui| {
+            let reason = crate::detect_tabs::reason_words(d);
             ui.add(egui::Label::new(theme::heading(&name, theme::CARD)).truncate());
-            ui.add(egui::Label::new(RichText::new(&d.reason).color(t.text_dim).size(theme::SMALL)).truncate()).on_hover_text(d.reason.as_str());
+            ui.add(egui::Label::new(RichText::new(&reason).color(t.text_dim).size(theme::SMALL)).truncate()).on_hover_text(reason);
         });
         // Hosted API providers accept a pasted key even when the environment already has one, so a
         // different key can be stored without editing environment variables (#1358).
@@ -514,6 +522,7 @@ mod tests {
             },
             reason: reason.clone(),
             needs_key: false,
+            reason_parts: None,
         };
         let mut app = crate::demo::app(crate::demo::engine(Mode::Beginner, true));
         app.state.first_run = step;
@@ -572,8 +581,8 @@ mod tests {
     }
 
     /// Only builds billed to an API key count against a spending limit, so Limits offers one only
-    /// for such a builder, says the others' builds aren't counted, and follows a builder changed
-    /// after the step was visited.
+    /// for such a builder or a coding agent that may use one (saying one of its turns may go over),
+    /// says the others' builds aren't counted, and follows a builder changed after the step was visited.
     #[test]
     fn limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key() {
         let mut h = guide(FirstRunStep::Limits, egui::vec2(900.0, 900.0), 1.0);
@@ -587,7 +596,7 @@ mod tests {
         };
         let local = Some("http://127.0.0.1:11434/v1");
         for (config, keyed) in [
-            (builder(BackendKind::AgentCli, None), false),
+            (builder(BackendKind::AgentCli, None), true),
             (builder(BackendKind::Anthropic, None), true),
             (builder(BackendKind::OpenaiCompatible, local), false),
         ] {
@@ -601,6 +610,8 @@ mod tests {
             let not_counted = h.query_by_label_contains("aren't counted against a spending limit").is_some();
             assert_eq!(offered, keyed, "{kind:?}");
             assert_eq!(not_counted, !keyed, "{kind:?}: a builder with no spending limit is told so, never shown one");
+            let may_go_over = h.query_by_label_contains("one turn may go over").is_some();
+            assert_eq!(may_go_over, kind == BackendKind::AgentCli, "{kind:?}: only an agent checked between its turns says so");
         }
     }
 
@@ -651,6 +662,7 @@ mod tests {
             suggestion: BackendConfig { name: name.to_owned(), kind, model: "fixture-model".to_owned(), base_url: None, ssh_host: None, enabled: true },
             reason: synthetic_reason(),
             needs_key,
+            reason_parts: None,
         };
         for (size, scale) in [(egui::vec2(2048.0, 1300.0), 1.0), (egui::vec2(520.0, 720.0), 1.5)] {
             let mut h = guide(FirstRunStep::Brain, size, scale);
