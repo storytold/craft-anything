@@ -149,7 +149,8 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{:>8.2}", e.at_ms as f64 / 1000.0)).font(theme::mono(theme::TINY)).color(t.text_faint));
-        ui.label(RichText::new(tr(e.kind.label())).font(theme::medium(theme::CAPTION)).color(colour));
+        let label = if e.kind == RawKind::Request { tr("Request") } else { tr(e.kind.label()) };
+        ui.label(RichText::new(label).font(theme::medium(theme::CAPTION)).color(colour));
         if let Some(tool) = &e.tool {
             ui.label(RichText::new(tool).font(theme::mono(theme::TINY)).color(t.text_dim));
         }
