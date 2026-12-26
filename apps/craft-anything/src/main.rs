@@ -261,6 +261,7 @@ fn main() -> eframe::Result {
                 // `setup_context` installs the font stack.
                 let mut app = CraftApp::new(engine, hub);
                 CraftApp::setup_context(&cc.egui_ctx);
+                app.system_notices = true;
                 #[cfg(windows)]
                 if let renderer::Pick::Chain { set_aside: Some(s), .. } = pick {
                     use craft_anything_ui_egui::RendererSetAside as Said;
@@ -273,6 +274,7 @@ fn main() -> eframe::Result {
                 }
                 if !is_nightly {
                     app.show_update_outcome_on_start();
+                    app.check_for_updates_on_start();
                 }
                 // The window is built hidden and its first frame is drawn afterwards, where a graphics
                 // driver may still crash: the mark stays until frames have been shown (#74).
@@ -666,7 +668,7 @@ mod graphics_tests {
     fn a_panic_after_the_window_showed_is_resumed() {
         let resumed = std::panic::catch_unwind(|| {
             let run: std::thread::Result<eframe::Result> = Err(Box::new("a bug in a frame"));
-            let _ = start_result(run, true);
+            start_result(run, true).expect("a panic after the window showed must not come back as a result");
         });
         let payload = resumed.expect_err("the panic must be resumed");
         assert_eq!(panic_text(payload.as_ref()), "a bug in a frame");
