@@ -173,6 +173,9 @@ fn text_boundary(text: &str) -> (usize, &'static str) {
         }
         start = at + 1;
         let name = label.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '\\'))).next().unwrap_or_default();
+        // A serialized line break can start a new label even in a cut JSON string. At
+        // any escape depth, the last backslash in the run is the one before n, r or t.
+        let name = name.rmatch_indices('\\').find_map(|(at, _)| name[at + 1..].strip_prefix(['n', 'r', 't'])).unwrap_or(name);
         let decoded;
         let name = if name.contains('\\') {
             decoded = serde_json::from_str::<String>(&format!("\"{name}\"")).unwrap_or_else(|_| name.to_owned());
@@ -301,34 +304,39 @@ pub fn scrub_json(input: &Value) -> String {
 
 /// What the raw stream shows of a request's body. The headers are never part of it.
 pub fn request_text(body: &Value) -> String {
-    let mut out = scrub_json(body);
-    // The entry cuts it to size; this only bounds what waits to be recorded.
-    cut_to(&mut out, REQUEST_BYTES.saturating_mul(2));
-    out
+    // Bound the event copy too, after redacting the complete body.
+    keep_redacted(scrub_json(body), REQUEST_BYTES * 2).0
 }
 
-/// `text` cut to at most `max` bytes at a character boundary; true when it was cut.
-fn cut_to(text: &mut String, max: usize) -> bool {
+/// A prefix of redacted text, with complete characters and redaction markers.
+pub fn redacted_preview(text: &str, max: usize) -> (&str, bool) {
     if text.len() <= max {
-        return false;
+        return (text, false);
     }
     let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    text.truncate(end);
-    true
+    let bytes = text.as_bytes();
+    for marker in ["[hidden]", "(redacted)", PICTURE] {
+        let marker = marker.as_bytes();
+        if let Some(left) = (1..marker.len()).find(|&left| bytes[..end].ends_with(&marker[..left]) && bytes[end..].starts_with(&marker[left..])) {
+            end -= left;
+        }
+    }
+    (&text[..end], true)
 }
 
-/// Redacted and within `max` bytes. Text far over the limit is cut before it's scrubbed, so
-/// scrubbing stays cheap; the final cut is well inside what was scrubbed, so a secret split by the
-/// first cut never survives the second.
-fn kept(text: &str, max: usize) -> (String, bool) {
-    let mut raw = text.to_string();
-    let pre_cut = cut_to(&mut raw, max.saturating_mul(2));
-    let mut out = scrub(&raw);
-    let cut = cut_to(&mut out, max) || pre_cut;
-    (out, cut)
+fn keep_redacted(text: String, max: usize) -> (String, bool) {
+    let (prefix, cut) = redacted_preview(&text, max);
+    if cut { (prefix.to_owned(), true) } else { (text, false) }
+}
+
+/// Redact the entire entry before applying the display limit.
+fn kept(text: &str) -> (String, bool) {
+    let (out, cut) = keep_redacted(scrub(text), ENTRY_BYTES);
+    // Keep the cut notice for oversized source entries even if redaction shrank them.
+    (out, cut || text.len() > ENTRY_BYTES * 2)
 }
 
 /// One agent's raw record.
@@ -347,7 +355,7 @@ pub struct RawLog {
     next_seq: u64,
     /// The reply being streamed: its entry's number and its text as received (unredacted, never
     /// shown or kept beyond this), scrubbed into the entry once per batch of events.
-    reply: Option<(u64, String, bool)>,
+    reply: Option<(u64, String)>,
 }
 
 impl RawLog {
@@ -392,7 +400,7 @@ impl RawLog {
 
     /// The number of the reply still being streamed, whose text may still grow.
     pub fn open(&self) -> Option<u64> {
-        self.reply.as_ref().map(|(seq, ..)| *seq)
+        self.reply.as_ref().map(|(seq, _)| *seq)
     }
 
     /// A message the agent was sent.
@@ -409,11 +417,10 @@ impl RawLog {
                 AgentEvent::TextDelta { text } => {
                     if self.reply.is_none() {
                         let seq = self.push(RawKind::Received, None, None, "");
-                        self.reply = Some((seq, String::new(), false));
+                        self.reply = Some((seq, String::new()));
                     }
-                    if let Some((_, buf, cut)) = self.reply.as_mut() {
+                    if let Some((_, buf)) = self.reply.as_mut() {
                         buf.push_str(text);
-                        *cut |= cut_to(buf, ENTRY_BYTES.saturating_mul(2));
                     }
                     reply_grew = true;
                 }
@@ -442,17 +449,17 @@ impl RawLog {
                 self.push(RawKind::Note, None, None, text);
             }
             AgentEvent::PlanUpdated { steps } => {
-                self.push_scrubbed(RawKind::Note, None, None, scrub_json(&serde_json::json!({"checklist": steps})), false);
+                self.push_scrubbed(RawKind::Note, None, None, scrub_json(&serde_json::json!({"checklist": steps})));
             }
             AgentEvent::ToolStarted { call_id, tool, input } => {
                 let text = scrub_json(input);
-                self.push_scrubbed(RawKind::ToolCall, Some(tool.clone()), Some(call_id.clone()), text, false);
+                self.push_scrubbed(RawKind::ToolCall, Some(tool.clone()), Some(call_id.clone()), text);
             }
             AgentEvent::Raw { kind, call_id, text } => {
                 let tool = call_id.as_ref().and_then(|id| self.call_tool(id));
                 if *kind == RawKind::Request {
                     // The provider prepared this diagnostic copy before emitting the event.
-                    self.push_scrubbed(*kind, tool, call_id.clone(), text.clone(), false);
+                    self.push_scrubbed(*kind, tool, call_id.clone(), text.clone());
                 } else {
                     self.push(*kind, tool, call_id.clone(), text);
                 }
@@ -499,9 +506,8 @@ impl RawLog {
 
     /// Scrub the streamed reply into its entry.
     fn settle_reply(&mut self) {
-        let Some((seq, buf, pre_cut)) = self.reply.as_ref() else { return };
-        let (text, cut) = kept(buf, ENTRY_BYTES);
-        let cut = cut || *pre_cut;
+        let Some((seq, buf)) = self.reply.as_ref() else { return };
+        let (text, cut) = kept(buf);
         let seq = *seq;
         if let Some(entry) = self.entries.iter_mut().rev().find(|x| x.seq == seq) {
             self.bytes = self.bytes.saturating_sub(entry.text.len()).saturating_add(text.len());
@@ -517,13 +523,16 @@ impl RawLog {
 
     /// Add an entry; returns its number.
     fn push(&mut self, kind: RawKind, tool: Option<String>, call_id: Option<String>, text: &str) -> u64 {
-        let (text, cut) = kept(text, ENTRY_BYTES);
-        self.push_scrubbed(kind, tool, call_id, text, cut)
+        self.push_entry(kind, tool, call_id, kept(text))
     }
 
-    fn push_scrubbed(&mut self, kind: RawKind, tool: Option<String>, call_id: Option<String>, mut text: String, cut: bool) -> u64 {
+    fn push_scrubbed(&mut self, kind: RawKind, tool: Option<String>, call_id: Option<String>, text: String) -> u64 {
+        let max = if kind == RawKind::Request { REQUEST_BYTES } else { ENTRY_BYTES };
+        self.push_entry(kind, tool, call_id, keep_redacted(text, max))
+    }
+
+    fn push_entry(&mut self, kind: RawKind, tool: Option<String>, call_id: Option<String>, (text, cut): (String, bool)) -> u64 {
         let request = kind == RawKind::Request;
-        let cut = cut_to(&mut text, if request { REQUEST_BYTES } else { ENTRY_BYTES }) || cut;
         if request {
             self.request_bytes += text.len();
             self.request_count += 1;
@@ -923,6 +932,51 @@ mod tests {
         for marker in ["QUJDREVG", "R0hJSktM", "U1RVVldY", "DATA:", "synthetic-picture"] {
             assert!(!text.contains(marker), "{text}");
         }
+    }
+
+    #[test]
+    fn raw_entries_redact_before_cutting() {
+        let secret = "AKIAFAKEFAKE12345678";
+        let (first, second) = secret.split_at(15);
+        let picture = format!("data:image/png;base64,{} ", "A".repeat(ENTRY_BYTES * 2 - "data:image/png;base64, ".len() - first.len()));
+        let mut log = RawLog::new("local");
+        log.record_sent(&format!("{picture}{secret} after"));
+        log.record(&[delta(&picture), delta(first)]);
+        log.record(&[delta(second), delta(" after")]);
+        for entry in log.entries() {
+            assert_eq!(entry.text, format!("{PICTURE} [hidden] after"), "{:?}", entry.kind);
+        }
+    }
+
+    #[test]
+    fn raw_previews_keep_redaction_markers_whole() {
+        for marker in ["[hidden]", "(redacted)", PICTURE] {
+            let text = format!("é {marker} tail");
+            for cap in "é ".len() + 1.."é ".len() + marker.len() {
+                assert_eq!(redacted_preview(&text, cap), ("é ", true));
+            }
+            assert_eq!(redacted_preview(&text, "é ".len() + marker.len()).0, format!("é {marker}"));
+        }
+    }
+
+    #[test]
+    fn compacted_tool_text_recognizes_escaped_assignment_lines() {
+        use craft_anything_engine::ToolOutput;
+        let marker = "synthetic-assignment-value";
+        for (break_char, name) in [('\n', "password"), ('\r', "TOKEN"), ('\t', "secret")] {
+            let mut result = format!("port=1234{break_char}{name}={marker}\n{}", "filler line\n".repeat(2000));
+            for _ in 0..4 {
+                let (content, _, _) = crate::agent::compact(&ToolOutput::Value(json!({"text": result})));
+                assert!(content.contains("[truncated:") && content.contains(marker));
+                let request = request_text(&json!({"messages": [{"role": "tool", "content": content}]}));
+                assert!(!request.contains(marker) && request.contains("port=1234"), "{request:.256}");
+                let shown = scrub(&content);
+                assert!(!shown.contains(marker) && shown.contains("port=1234"), "{shown:.256}");
+                result = json!({"text": result}).to_string();
+            }
+        }
+        let ordinary = r"paths: C:\notes=ready C:\report=done C:\task=pending";
+        assert_eq!(scrub(ordinary), ordinary);
     }
 
     #[test]

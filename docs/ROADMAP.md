@@ -3016,7 +3016,8 @@ Gaps found while using the app for real projects.
       the built-in API loop provides compacted results and context summaries. Part of #547.
 - [x] The raw stream keeps a capped, redacted view of each built-in API request (system prompt,
       tool list, history with tool results compacted as the model sees them). The Requests filter
-      shows these bodies (`chat --raw --requests` in the CLI). Token counts cover the whole turn.
+      shows these bodies (`chat --raw --requests` in the CLI). The diagnostic copy hides recognized
+      credentials and supported picture data before applying the display caps. Token counts cover the whole turn.
       Part of #547.
       — #3328, claimed: lcasarin-maker, branch feature/r2.9-raw-stream-requests
 - [ ] A build's other agents (checker, extractor, questions about the build) and compare mode's two

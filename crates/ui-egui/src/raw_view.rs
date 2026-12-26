@@ -6,7 +6,7 @@ use crate::i18n::{tr, trf};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, icons, widgets};
 use craft_anything_ai::AgentEvent;
-use craft_anything_ai::raw::{RawEntry, RawFilter, RawKind, RawLog, RawStreams};
+use craft_anything_ai::raw::{RawEntry, RawFilter, RawKind, RawLog, RawStreams, redacted_preview};
 use craft_anything_ai::rebuild::RunEvent;
 use egui::{RichText, Ui};
 use std::path::{Path, PathBuf};
@@ -57,17 +57,6 @@ pub fn record_runs(raw: &mut RawStreams, events: &[(PathBuf, RunEvent)]) {
         }
     }
     flush(raw, batch_root, &mut batch);
-}
-
-fn short(text: &str, max: usize) -> (&str, bool) {
-    if text.len() <= max {
-        return (text, false);
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text.get(..end).unwrap_or_default(), true)
 }
 
 pub fn show(app: &mut CraftApp, ui: &mut Ui) {
@@ -176,7 +165,7 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
             ui.ctx().copy_text(e.text.clone());
         }
     });
-    let (text, more) = short(&e.text, SHOWN_BYTES);
+    let (text, more) = redacted_preview(&e.text, SHOWN_BYTES);
     if !text.is_empty() {
         ui.add(egui::Label::new(RichText::new(text).font(theme::mono(theme::TINY)).color(t.text_dim)).wrap());
     }
@@ -239,8 +228,8 @@ mod tests {
     #[test]
     fn a_long_entry_is_drawn_short_at_a_character_boundary() {
         let text = "é".repeat(SHOWN_BYTES);
-        let (s, more) = short(&text, SHOWN_BYTES);
+        let (s, more) = redacted_preview(&text, SHOWN_BYTES);
         assert!(more && s.len() <= SHOWN_BYTES && !s.is_empty());
-        assert_eq!(short("abc", 10), ("abc", false));
+        assert_eq!(redacted_preview("abc", 10), ("abc", false));
     }
 }
