@@ -108,6 +108,10 @@ pub struct Session {
     /// reads this process's environment. Tests give one ([`crate::testing::session`]) so they
     /// don't depend on this computer's Cargo home or `CARGO_TARGET_DIR`.
     pub cargo_env: Option<crate::outputs::CargoEnv>,
+    /// Set by `Engine::call` for the duration of a `project_play` call when Android device play
+    /// has been authorized (`Consent::Granted`, `ask_before_running == false`, or saved
+    /// `project_play:android` approval), preventing a TOCTOU switch from desktop to Android.
+    pub(crate) android_play_authorized: bool,
 }
 
 impl Session {

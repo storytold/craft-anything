@@ -1059,7 +1059,8 @@ impl AgentLoop {
         if let Err(e) = &r
             && e.code == ErrorCode::ConsentRequired
         {
-            r = match self.ask_consent(call_id, name, &e.message) {
+            let consent_tool = e.details.as_ref().and_then(|d| d.get("tool")).and_then(Value::as_str).unwrap_or(name);
+            r = match self.ask_consent(call_id, consent_tool, &e.message) {
                 Some(Ok(())) => self.host.call(name, input, true, cancel),
                 Some(Err(None)) => Err(ToolError::new(ErrorCode::ConsentRequired, "The user said no to running this tool.")
                     .with_remediation("Find another way that doesn't run code or change a device, or explain why it's needed.")),

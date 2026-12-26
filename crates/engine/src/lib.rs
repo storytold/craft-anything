@@ -6,6 +6,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod ai_requests;
+pub mod android_device;
 pub mod clean_room;
 
 /// Tools an agent app may be told to approve on its own side (Codex's `approval_mode`), because
@@ -20,10 +21,12 @@ pub const ASSETS_SPENDING_TOOLS: [&str; 2] = ["assets_image_generate", "assets_m
 pub mod failure_log;
 pub mod feed;
 pub mod inbox;
+pub mod jdk;
 pub mod journal;
 pub mod mechanics;
 pub mod outputs;
 pub mod pins;
+pub mod play;
 pub mod plugins;
 pub mod project;
 pub mod questions;
@@ -131,6 +134,9 @@ pub struct Engine {
     /// outside every session's lock, so a key saved or removed through any of them reaches the rest
     /// at their next tool call, and nobody waits for a busy session to say so (#943 review).
     asset_keys: AssetKeysCell,
+    /// Headless Android emulators started by this engine or any run engine created via
+    /// [`Engine::for_a_run`], so Play in the desktop app sees emulators started by rebuild runs.
+    headless_emulators: std::sync::Arc<tools::emulator_tools::HeadlessEmulators>,
 }
 
 type AssetKeysCell = std::sync::Arc<KeysCell>;
@@ -148,7 +154,9 @@ struct KeysCell {
 pub struct EngineRef(pub std::sync::Weak<Engine>);
 
 impl Engine {
-    pub fn new(session: Session) -> Self {
+    pub fn new(mut session: Session) -> Self {
+        let headless_emulators = std::sync::Arc::new(tools::emulator_tools::HeadlessEmulators::default());
+        session.ext.insert(headless_emulators.clone());
         Engine {
             registry: Registry::with_all_tools(),
             session: Mutex::new(session),
@@ -156,6 +164,7 @@ impl Engine {
             shown_root: Mutex::new(None),
             app: None,
             asset_keys: AssetKeysCell::default(),
+            headless_emulators,
         }
     }
 
@@ -172,9 +181,11 @@ impl Engine {
     pub fn shared_with(session: Session, extra: Vec<ToolSpec>, runtime: Vec<registry::RuntimeTool>) -> std::sync::Arc<Engine> {
         let mut tools = tools::all();
         tools.extend(extra);
+        let headless_emulators = std::sync::Arc::new(tools::emulator_tools::HeadlessEmulators::default());
         std::sync::Arc::new_cyclic(|me| {
             let mut session = session;
             session.ext.insert(std::sync::Arc::new(EngineRef(me.clone())));
+            session.ext.insert(headless_emulators.clone());
             Engine {
                 registry: Registry::new(tools).with_runtime(runtime),
                 session: Mutex::new(session),
@@ -182,6 +193,7 @@ impl Engine {
                 shown_root: Mutex::new(None),
                 app: None,
                 asset_keys: AssetKeysCell::default(),
+                headless_emulators,
             }
         })
     }
@@ -193,10 +205,11 @@ impl Engine {
     /// saved settings) and catches up at its first tool call that finds this one free.
     pub fn for_a_run(self: &std::sync::Arc<Self>, busy: impl FnOnce() -> Session) -> std::sync::Arc<Engine> {
         let session = self.try_session().map(|s| s.for_a_run()).unwrap_or_else(busy);
-        let (registry, asset_keys) = (self.registry.clone(), self.asset_keys.clone());
+        let (registry, asset_keys, headless_emulators) = (self.registry.clone(), self.asset_keys.clone(), self.headless_emulators.clone());
         std::sync::Arc::new_cyclic(|me| {
             let mut session = session;
             session.ext.insert(std::sync::Arc::new(EngineRef(me.clone())));
+            session.ext.insert(headless_emulators.clone());
             Engine {
                 registry,
                 session: Mutex::new(session),
@@ -204,6 +217,7 @@ impl Engine {
                 shown_root: Mutex::new(None),
                 app: Some(std::sync::Arc::downgrade(self)),
                 asset_keys,
+                headless_emulators,
             }
         })
     }
@@ -421,25 +435,31 @@ impl Engine {
             }
             return Err(err);
         }
-        if spec.effects.needs_consent() && opts.consent != Consent::Granted {
-            // Approvals last seen aren't approvals now: the person may have turned asking back on.
-            let allowed = followed && (!session.settings.ask_before_running || session.project.as_ref().is_some_and(|p| p.is_allowed(spec.id)));
-            if !allowed {
-                return Err(ToolError::new(ErrorCode::ConsentRequired, format!("{} runs code or changes a device, so it needs your OK first.", spec.title))
-                    .with_remediation("Approve it when asked, or allow it for this project in Settings.")
-                    .with_details(serde_json::json!({"tool": spec.id})));
-            }
-        }
         // A model sometimes writes a number or a boolean as text (`"limit": "200"`): where the
         // tool's schema says the value is one, it's read as one rather than refused. A builder
         // used to retry the refused call until the run was out of room (#1825).
         let params = tool::params_as_schema(&self.registry.input_schema(&spec), params);
+        let android_play_authorized = opts.consent == Consent::Granted
+            || (followed && (!session.settings.ask_before_running || session.project.as_ref().is_some_and(|p| p.is_allowed(play::ANDROID_CONSENT_KEY))));
+        if spec.effects.needs_consent() && opts.consent != Consent::Granted {
+            let consent_key = if spec.id == "project_play" { play::consent_key(&params, &session) } else { spec.id };
+            // Approvals last seen aren't approvals now: the person may have turned asking back on.
+            let allowed = followed && (!session.settings.ask_before_running || session.project.as_ref().is_some_and(|p| p.is_allowed(consent_key)));
+            if !allowed {
+                return Err(ToolError::new(ErrorCode::ConsentRequired, format!("{} runs code or changes a device, so it needs your OK first.", spec.title))
+                    .with_remediation("Approve it when asked, or allow it for this project in Settings.")
+                    .with_details(serde_json::json!({"tool": consent_key})));
+            }
+        }
         let run = spec.run;
         let invoke = |session: &mut Session| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            session.android_play_authorized = spec.id == "project_play" && android_play_authorized;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut ctx = Ctx { tool: spec.id, session, cancel: opts.cancel.clone(), progress: opts.progress, caller: opts.caller };
                 run(&mut ctx, params)
-            }))
+            }));
+            session.android_play_authorized = false;
+            res
         };
         if spec.id == tools::site_sign_in::SIGN_IN_TOOL {
             // Sign-in needs launch settings, not exclusive access to the person's live session.
@@ -518,6 +538,8 @@ mod tests {
         session.settings.engines.tools.chromium = Some(std::env::current_exe().unwrap());
         let mut specs = tools::all();
         specs.iter_mut().find(|s| s.id == tools::site_sign_in::SIGN_IN_TOOL).unwrap().run = run;
+        let headless_emulators = std::sync::Arc::new(tools::emulator_tools::HeadlessEmulators::default());
+        session.ext.insert(headless_emulators.clone());
         std::sync::Arc::new(Engine {
             registry: Registry::new(specs),
             session: Mutex::new(session),
@@ -525,6 +547,7 @@ mod tests {
             shown_root: Mutex::new(None),
             app: None,
             asset_keys: AssetKeysCell::default(),
+            headless_emulators,
         })
     }
 

@@ -165,11 +165,16 @@ fn open_project(project: &Path) -> Result<Workspace, ToolError> {
 }
 
 /// The Godot a Godot project opens in.
-pub(crate) fn godot(ctx: &Ctx<'_>) -> Option<PathBuf> {
-    let store = ctx.session.settings.engine_store_dir();
+pub(crate) fn godot_from_settings(settings: &crate::settings::Settings) -> Option<PathBuf> {
+    let store = settings.engine_store_dir();
     craft_anything_engines::game::inventory(&craft_anything_engines::game::Places::here(store))
         .best(craft_anything_engines::game::Builder::Godot)
         .map(|i| i.program.clone())
+}
+
+/// The Godot a Godot project opens in.
+pub(crate) fn godot(ctx: &Ctx<'_>) -> Option<PathBuf> {
+    godot_from_settings(&ctx.session.settings)
 }
 
 /// This session's run list (made on first use).

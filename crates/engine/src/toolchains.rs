@@ -39,6 +39,14 @@ pub struct Toolchain {
     /// Use a single installed PEP 621 console script after checking the fixed entrypoints.
     #[serde(default)]
     pub python_console_script: bool,
+    /// package.json dependencies that must also be there (with `found_by`) for a folder to be
+    /// this toolchain: any one of them. React Native's Android folder is also a Gradle project,
+    /// and a web app may keep an `android/` folder of its own, so the files alone don't say.
+    #[serde(default)]
+    pub uses: Vec<String>,
+    /// The name of the JDK range (`jdk.toml`) its programs run under, when they need one.
+    #[serde(default)]
+    pub jdk: Option<String>,
     /// The language's own code files (`src/*.rs`, `*.go`), same patterns as `found_by`: a port that
     /// keeps an existing manifest shows in these.
     #[serde(default)]
@@ -134,14 +142,45 @@ fn scan_entries(dir: &Path, scan: Scan, candidate: impl Fn(std::fs::DirEntry) ->
 }
 
 impl Toolchain {
-    /// Whether one of the files that name it is in `dir`.
+    /// What its programs are started with besides the caller's environment: `JAVA_HOME` set to a
+    /// JDK the build works under, when the toolchain needs one. Fails, saying which JDKs work,
+    /// when none can be found.
+    pub fn environment(&self) -> Result<Vec<(String, String)>, craft_anything_evidence::ToolError> {
+        self.environment_from(&crate::jdk::Sources::host(), None)
+    }
+
+    /// Like [`Self::environment`], but also inspects `dir` (such as its Gradle wrapper version)
+    /// when narrowing the compatible JDK range.
+    pub fn environment_for(&self, dir: &Path) -> Result<Vec<(String, String)>, craft_anything_evidence::ToolError> {
+        self.environment_from(&crate::jdk::Sources::host(), Some(dir))
+    }
+
+    fn environment_from(&self, sources: &crate::jdk::Sources, dir: Option<&Path>) -> Result<Vec<(String, String)>, craft_anything_evidence::ToolError> {
+        let Some(name) = self.jdk.as_deref() else { return Ok(Vec::new()) };
+        let Some(range) = (match dir {
+            Some(d) => crate::jdk::range_for_dir(name, d),
+            None => crate::jdk::range(name),
+        }) else {
+            return Ok(Vec::new());
+        };
+        let jdk = crate::jdk::choose(range, sources)?;
+        Ok(vec![("JAVA_HOME".to_string(), jdk.home.display().to_string())])
+    }
+
+    /// Whether one of the files that name it is in `dir` (and any required `package.json`
+    /// dependency is present).
     pub fn is_in(&self, dir: &Path) -> bool {
         self.marker_in(dir).is_some()
     }
 
-    /// The first of the files that name it in `dir` (`go.mod`, `Notes.csproj`).
+    /// The first of the files that name it in `dir` (`go.mod`, `Notes.csproj`), when any required
+    /// `package.json` dependency is also present.
     pub fn marker_in(&self, dir: &Path) -> Option<PathBuf> {
-        self.found_by.iter().filter_map(|pattern| matching_files(dir, pattern, Scan::First)).flatten().next()
+        let marker = self.found_by.iter().filter_map(|pattern| matching_files(dir, pattern, Scan::First)).flatten().next()?;
+        if !self.uses.is_empty() && !self.uses.iter().any(|d| crate::outputs::npm_dependencies(dir).contains(d)) {
+            return None;
+        }
+        Some(marker)
     }
 
     /// Whether `dir` is a script-only project of it.
@@ -175,6 +214,18 @@ impl Toolchain {
         files.filter_map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok()).max()
     }
 
+    /// Build command for `app`. Matches `self.build` except for mixed root-JVM + child-Android
+    /// Gradle projects, where root `:assemble` is appended after `assembleDebug` so the Android
+    /// APK builds first and the root desktop JAR (`build/libs/*.jar`) is rebuilt without running
+    /// `:app:assembleRelease`.
+    pub fn build_command(&self, app: &Path) -> Vec<String> {
+        let mut cmd = self.build.clone();
+        if self.name == "Android (Gradle)" && has_root_gradle_jar_project(app) {
+            cmd.push(":assemble".into());
+        }
+        cmd
+    }
+
     /// Resolve a command, preferring the project's own interpreter/build wrapper on this OS.
     pub fn command(&self, app: &Path, command: &[String]) -> Option<(PathBuf, Vec<String>)> {
         self.command_for(app, command, cfg!(windows))
@@ -201,6 +252,9 @@ impl Toolchain {
             let mut files = matching_files(app, &recipe.file, Scan::Launch).unwrap_or_default();
             if recipe.runnable_jar {
                 files.retain(|f| runnable_jar(f));
+            }
+            if recipe.file.ends_with(".csproj") {
+                files.retain(|f| csproj_targets_desktop(f));
             }
             // `python -m` reads a dot as a subpackage and refuses a hidden folder's leading one.
             if recipe.command.iter().any(|a| a == "{module}") {
@@ -278,6 +332,135 @@ fn runnable_jar(jar: &Path) -> bool {
     attribute(&manifest, "Main-Class").is_some_and(|class| !class.is_empty())
 }
 
+/// Whether `app` is a mixed Gradle project whose root project builds a desktop JAR alongside a
+/// child Android module (root `build.gradle(.kts)` plus root JVM sources or an existing runnable
+/// JAR in `build/libs/`).
+fn has_root_gradle_jar_project(app: &Path) -> bool {
+    let has_root_gradle = app.join("build.gradle").is_file() || app.join("build.gradle.kts").is_file();
+    if !has_root_gradle {
+        return false;
+    }
+    app.join("src/main/java").is_dir()
+        || app.join("src/main/kotlin").is_dir()
+        || matching_files(app, "build/libs/*.jar", Scan::Launch).is_some_and(|fs| fs.iter().any(|f| runnable_jar(f)))
+}
+
+/// Whether a `.csproj` file can be launched on this computer with `dotnet run`.
+///
+/// Mobile-only .NET/MAUI projects (declaring only unconditional, literal Android/iOS/tvOS/Tizen
+/// target frameworks) cannot be started on the host with `dotnet run`, so excluding them lets Play
+/// route their built APK to Android instead. Projects with no concrete `<TargetFramework(s)>` tags,
+/// or with conditional/unresolved MSBuild `$(...)` TFM elements, keep desktop launch eligibility.
+fn csproj_targets_desktop(path: &Path) -> bool {
+    let Ok(bytes) = crate::tools::artifact_tools::read_capped(path, 256 * 1024) else {
+        return true;
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return true;
+    };
+    let (tfms, dynamic_or_conditional) = extract_csproj_tfms(raw);
+    if dynamic_or_conditional || tfms.is_empty() {
+        return true;
+    }
+    tfms.iter().any(|t| !is_mobile_only_tfm(t))
+}
+
+fn is_mobile_only_tfm(tfm: &str) -> bool {
+    let t = tfm.trim().to_ascii_lowercase();
+    t.contains("-android") || t.contains("-ios") || t.contains("-tvos") || t.contains("-tizen") || t.starts_with("monoandroid") || t.starts_with("xamarin")
+}
+
+/// Strip `<!-- ... -->` XML comments and collect literal tokens from every `<TargetFramework>`
+/// and `<TargetFrameworks>` element. The boolean flag is `true` when any `<PropertyGroup>` or
+/// `<TargetFramework(s)>` element carries a `Condition` attribute or an unresolved `$(...)` token.
+fn extract_csproj_tfms(xml: &str) -> (Vec<String>, bool) {
+    let mut cleaned = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let lower = cleaned.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut tfms = Vec::new();
+    let mut dynamic_or_conditional = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = lower[i..].find('<') else { break };
+        let tag_start = i + rel;
+        let after_lt = &lower[tag_start + 1..];
+        let tag_name = if let Some(after) = after_lt.strip_prefix("targetframeworks") {
+            after.as_bytes().first().is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')).then_some("targetframeworks")
+        } else if let Some(after) = after_lt.strip_prefix("targetframework") {
+            after.as_bytes().first().is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')).then_some("targetframework")
+        } else if let Some(after) = after_lt.strip_prefix("propertygroup") {
+            after.as_bytes().first().is_some_and(|b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')).then_some("propertygroup")
+        } else {
+            None
+        };
+        let Some(tag_name) = tag_name else {
+            i = tag_start + 1;
+            continue;
+        };
+        let mut j = tag_start + 1 + tag_name.len();
+        let mut quote: Option<u8> = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        if j >= bytes.len() {
+            break;
+        }
+        let open_attrs = &lower[tag_start + 1 + tag_name.len()..j];
+        if open_attrs.contains("condition=") || open_attrs.contains("condition ") {
+            dynamic_or_conditional = true;
+        }
+        if tag_name == "propertygroup" {
+            i = j + 1;
+            continue;
+        }
+        let self_closing = cleaned[tag_start + 1..j].trim_end().ends_with('/');
+        let body_start = j + 1;
+        if self_closing {
+            i = body_start;
+            continue;
+        }
+        let close_needle = format!("</{tag_name}");
+        let Some(close_rel) = lower[body_start..].find(&close_needle) else {
+            i = body_start;
+            continue;
+        };
+        let body_end = body_start + close_rel;
+        for token in cleaned[body_start..body_end].split(';') {
+            let trimmed = token.trim();
+            if trimmed.contains("$(") {
+                dynamic_or_conditional = true;
+            } else if !trimmed.is_empty() && !trimmed.contains('$') {
+                tfms.push(trimmed.to_string());
+            }
+        }
+        i = body_end + close_needle.len();
+    }
+    (tfms, dynamic_or_conditional)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,13 +469,157 @@ mod tests {
     #[test]
     fn the_shared_catalogue_is_complete() {
         let parsed: Table = toml::from_str(include_str!("toolchains.toml")).unwrap();
-        assert_eq!(parsed.toolchain.len(), 8);
+        assert_eq!(parsed.toolchain.len(), 11);
         for tool in catalogue() {
             assert!(!tool.found_by.is_empty() && !tool.build.is_empty() && !tool.test.is_empty(), "{tool:?}");
             for recipe in &tool.launch {
                 assert!(!recipe.file.is_empty() && !recipe.command.is_empty(), "{recipe:?}");
             }
         }
+    }
+
+    /// An Android app module is built as a debug APK, ahead of plain Gradle.
+    #[test]
+    fn an_android_module_builds_a_debug_apk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("build.gradle.kts"), "").unwrap();
+        assert_eq!(found_in(dir.path()).map(|t| t.name.as_str()), Some("Gradle"));
+        std::fs::create_dir_all(dir.path().join("app/src/main")).unwrap();
+        std::fs::write(dir.path().join("app/src/main/AndroidManifest.xml"), "<manifest/>").unwrap();
+        let t = found_in(dir.path()).unwrap();
+        assert_eq!((t.name.as_str(), t.build.last().map(String::as_str)), ("Android (Gradle)", Some("assembleDebug")));
+        assert_eq!(t.build_command(dir.path()), vec!["gradle", "-q", "assembleDebug"], "Android-only Gradle builds only assembleDebug");
+        // A multi-module Gradle project with both an Android manifest and a runnable desktop jar
+        // keeps its `java -jar` launch recipe and rebuilds the root JAR after `assembleDebug`.
+        let libs = dir.path().join("build/libs");
+        std::fs::create_dir_all(&libs).unwrap();
+        let runnable =
+            craft_anything_testkit::electron::zip_stored(&[("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\nMain-Class: com.example.DesktopMain\r\n\r\n")]);
+        std::fs::write(libs.join("desktop.jar"), &runnable).unwrap();
+        assert_eq!(
+            t.build_command(dir.path()),
+            vec!["gradle", "-q", "assembleDebug", ":assemble"],
+            "mixed Gradle project builds Android APK first and root desktop JAR too"
+        );
+        let jar_arg = Path::new("build/libs").join("desktop.jar").display().to_string();
+        assert_eq!(crate::outputs::launch(dir.path(), None), Some((PathBuf::from("java"), vec!["-jar".into(), jar_arg])));
+        // Even before the first JAR is built, root JVM sources trigger `:assemble` after `assembleDebug`.
+        std::fs::remove_dir_all(&libs).unwrap();
+        std::fs::create_dir_all(dir.path().join("src/main/java")).unwrap();
+        assert_eq!(t.build_command(dir.path()), vec!["gradle", "-q", "assembleDebug", ":assemble"]);
+        // A Flutter project, which also holds android/app/src/main/AndroidManifest.xml, builds with Flutter.
+        std::fs::write(dir.path().join("pubspec.yaml"), "name: x").unwrap();
+        assert_eq!(found_in(dir.path()).map(|t| t.name.as_str()), Some("Flutter"));
+    }
+
+    #[test]
+    fn mobile_only_maui_csproj_does_not_claim_desktop_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let csproj = dir.path().join("Notes.csproj");
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-android</TargetFramework>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert_eq!(crate::outputs::launch(dir.path(), None), None, "Android-only .csproj is not a host dotnet-run app");
+
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net9.0-android35.0;net9.0-ios18.0</TargetFrameworks>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert_eq!(crate::outputs::launch(dir.path(), None), None, "mobile-only multi-target MAUI .csproj is not a host app");
+
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>net9.0-android;net9.0-ios</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('windows'))">$(TargetFrameworks);net9.0-windows10.0.19041.0</TargetFrameworks>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert!(crate::outputs::launch(dir.path(), None).is_some(), "desktop+mobile MAUI keeps host launch");
+
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- <TargetFramework>net9.0</TargetFramework> -->
+    <TargetFramework>net9.0-android</TargetFramework>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert_eq!(crate::outputs::launch(dir.path(), None), None, "commented-out TFM must be ignored");
+
+        // Conditional or unresolved `$(...)` TFM elements stay eligible for desktop launch.
+        std::fs::write(
+            &csproj,
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework Condition="'$(Mobile)' == 'true'">net9.0-android</TargetFramework>
+    <TargetFramework Condition="'$(Mobile)' != 'true'">$(DesktopTfm)</TargetFramework>
+  </PropertyGroup>
+</Project>"#,
+        )
+        .unwrap();
+        assert!(crate::outputs::launch(dir.path(), None).is_some(), "conditional/unresolved TFM must keep desktop launch");
+    }
+
+    /// React Native's Android project is built by Gradle, not by the package.json that names Node.js;
+    /// a web app with an android/ folder of its own is still Node.js.
+    #[test]
+    fn a_react_native_project_is_built_by_gradle() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        std::fs::create_dir_all(app.join("android")).unwrap();
+        std::fs::write(app.join("android/settings.gradle"), "").unwrap();
+        std::fs::write(app.join("package.json"), r#"{"dependencies":{"vite":"7"}}"#).unwrap();
+        assert_eq!(found_in(app).map(|t| t.name.as_str()), Some("Node.js"));
+        std::fs::write(app.join("package.json"), r#"{"devDependencies":{"react-native":"0.88.1"}}"#).unwrap();
+        assert_eq!(found_in(app).map(|t| t.name.as_str()), Some("React Native (Android)"));
+    }
+
+    /// Kotlin Multiplatform's `composeApp/src/androidMain/` manifest names an Android module.
+    #[test]
+    fn a_kotlin_multiplatform_android_module_builds_a_debug_apk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("composeApp/src/androidMain")).unwrap();
+        std::fs::write(dir.path().join("composeApp/src/androidMain/AndroidManifest.xml"), "<manifest/>").unwrap();
+        std::fs::write(dir.path().join("settings.gradle.kts"), "").unwrap();
+        assert_eq!(found_in(dir.path()).map(|t| t.name.as_str()), Some("Android (Gradle)"));
+    }
+
+    /// An Android build is started with a compatible JDK as `JAVA_HOME`, or refused saying which work.
+    #[test]
+    fn an_android_build_gets_a_compatible_jdk() {
+        let jdk = |parent: &Path, name: &str, version: &str| {
+            let home = parent.join(name);
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            std::fs::write(home.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), "").unwrap();
+            std::fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\n")).unwrap();
+            home
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (too_new, ok) = (jdk(dir.path(), "jdk-27", "27.0.1"), jdk(&dir.path().join("studio"), "jbr", "21.0.8"));
+        let sources = crate::jdk::Sources { java_home: Some(too_new), path_java: None, roots: vec![(dir.path().join("studio"), 1)] };
+        let tool = |name: &str| catalogue().iter().find(|t| t.name == name).unwrap();
+        assert_eq!(tool("Android (Gradle)").environment_from(&sources, None).unwrap(), vec![("JAVA_HOME".to_string(), ok.display().to_string())]);
+        assert_eq!(tool("React Native (Android)").environment_from(&sources, None).unwrap().len(), 1);
+        assert!(tool("Node.js").environment_from(&sources, None).unwrap().is_empty(), "no JDK for a tool that doesn't need one");
+        let none = crate::jdk::Sources { roots: vec![], ..sources };
+        let err = tool("Android (Gradle)").environment_from(&none, None).unwrap_err();
+        assert!(err.remediation.unwrap_or_default().contains("JDK 17 to 25"));
     }
 
     /// Shared launch detection preserves argument boundaries and refuses ambiguous projects.
