@@ -626,6 +626,25 @@ fn model_options_loading(ui: &mut Ui, backend: &str) {
     });
 }
 
+/// A save in progress (a model change or the model's options), in place of the Change… link, so a
+/// save waiting behind a long job (an engine download) is never shown as if nothing had happened.
+/// The message is the row's live region (a polite status), stable for as long as the save runs: a
+/// screen reader hears that a change is on its way without focus moving onto it, and hears it
+/// leave when the save lands. One wording for both kinds of save, since the row can't tell them
+/// apart while one is running.
+fn model_saving(ui: &mut Ui, t: &Tokens, backend: &str) {
+    ui.add(crate::widgets::Spinner::new().size(theme::CAPTION).color(t.accent));
+    ui.push_id(("model-saving", backend), |ui| {
+        let text = tr("Saving…");
+        let r = ui.label(RichText::new(&text).color(t.text_faint).size(theme::CAPTION));
+        r.ctx.accesskit_node_builder(r.id, |b| {
+            b.set_role(egui::accesskit::Role::Status);
+            b.set_live(egui::accesskit::Live::Polite);
+            b.set_value(text);
+        });
+    });
+}
+
 /// Draw AI settings and model pickers, preserving drafts during contention and invalidating confirmed context changes.
 /// Connection checks are delegated to the shared worker API.
 fn ai(app: &mut CraftApp, ui: &mut Ui) {
@@ -776,6 +795,11 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         });
                         ui.data_mut(|d| d.insert_temp(id, program));
                     }
+                    // A model change saves through the engine's session, which a long job can hold
+                    // (an engine download): the row shows that save as pending, instead of snapping
+                    // back to the old model as if nothing had happened. The entry goes when the
+                    // job's result is handled, so it can't outlive the save.
+                    let model_pending = app.model_save_jobs.contains_key(&b.name);
                     // Which model it uses, and the ones it can be set to (#123).
                     if live_catalog {
                         let options = app.backend_options.get(&b.name);
@@ -788,20 +812,30 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         ui.label(format!("{}: {thinking}", tr("Thinking depth")));
                         if let Some(picker) = app.agent_model_picker.as_mut().filter(|p| p.context.backend.config.name == b.name) {
                             let previous = picker.model.clone();
-                            let apply = crate::builders::agent_model_picker(ui, picker);
+                            // A save already running for this AI: Apply is off until it lands.
+                            let apply = crate::builders::agent_model_picker(ui, picker, model_pending);
                             if picker.model != previous && craft_anything_ai::cli_agents::adapter_for(&b.model).model_catalog_depends_on_selection() {
                                 pick_agent_model = Some(b.name.clone());
                             } else if apply {
                                 chosen_agent_model = Some((b.name.clone(), picker.model.clone(), picker.thinking));
                             }
+                            if model_pending {
+                                model_saving(ui, &t, &b.name);
+                            }
                             ui.horizontal(|ui| {
-                                if widgets::link(ui, "Reload models").clicked() {
-                                    pick_agent_model = Some(b.name.clone());
-                                }
+                                // Reload waits too: its catalogue would be read against the
+                                // settings the save is about to replace.
+                                ui.add_enabled_ui(!model_pending, |ui| {
+                                    if widgets::link(ui, "Reload models").clicked() {
+                                        pick_agent_model = Some(b.name.clone());
+                                    }
+                                });
                                 if widgets::link(ui, "Cancel").clicked() {
                                     close_picker = true;
                                 }
                             });
+                        } else if model_pending {
+                            model_saving(ui, &t, &b.name);
                         } else if widgets::link(ui, "Change…").clicked() {
                             pick_agent_model = Some(b.name.clone());
                         }
@@ -813,7 +847,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             );
                             match app.model_picker.as_ref().filter(|(n, _)| *n == b.name) {
                                 None => {
-                                    if widgets::caption_link(ui, "Change…").clicked() {
+                                    if model_pending {
+                                        model_saving(ui, &t, &b.name);
+                                    } else if widgets::caption_link(ui, "Change…").clicked() {
                                         pick_model = Some(b.name.clone());
                                     }
                                 }
@@ -879,7 +915,9 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                         if let Some(draft) = app.model_tuning.get_mut(&b.name) {
                             if let Some(choices) = &draft.choices {
                                 let mut changed = false;
-                                ui.add_enabled_ui(!draft.saving, |ui| {
+                                // A pending save holds this row too, whatever the draft's own state:
+                                // a reload while a model save waits must not re-enable the controls.
+                                ui.add_enabled_ui(!draft.saving && !model_pending, |ui| {
                                     controls(ui, |ui| {
                                         let ctx_label = ui.label(tr("Context window"));
                                         let label = draft
@@ -906,9 +944,13 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                                 model_options_loading(ui, &b.name);
                                 if let Some(error) = &draft.error {
                                     ui.add(egui::Label::new(RichText::new(error).color(t.danger)).wrap());
-                                    if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Load model options").clicked() {
-                                        tune_models.push(b.name.clone());
-                                    }
+                                    // The retry waits for a pending save as well: a reload would
+                                    // replace the draft with one that isn't saving.
+                                    ui.add_enabled_ui(!model_pending, |ui| {
+                                        if icons::button(ui, "refresh-cw", theme::ControlSize::Small, false, "Load model options").clicked() {
+                                            tune_models.push(b.name.clone());
+                                        }
+                                    });
                                 } else {
                                     ui.add(crate::widgets::Spinner::new().size(theme::CAPTION).color(t.accent));
                                 }
@@ -2710,7 +2752,7 @@ mod tests {
                 theme::install_fonts(ui.ctx());
                 return;
             }
-            crate::builders::agent_model_picker(ui, &mut picker);
+            crate::builders::agent_model_picker(ui, &mut picker, false);
         });
         harness.get_by_label("Model").click();
         harness.run_steps(3);
@@ -2745,7 +2787,7 @@ mod tests {
                     theme::install_fonts(ui.ctx());
                     return;
                 }
-                crate::builders::agent_model_picker(ui, &mut picker);
+                crate::builders::agent_model_picker(ui, &mut picker, false);
             });
             harness.get_by_label(format!("No chat models are visible in {name}. Check its setup, then reload.").as_str());
             harness.get_by_label(format!("The saved model is no longer visible. Choose another model or the {name} default.").as_str());
