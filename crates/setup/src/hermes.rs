@@ -48,9 +48,12 @@ pub fn hermes_profile(host: &Host, ais: &[HermesAi]) -> HermesProfile {
 
 /// [`hermes_profile`] for given folders. `here` is the profile folder that setup edits and `root`
 /// the default profile's folder. Each AI counts only for the folder that its arguments pick
-/// ([`hermes_home_of`]); both modes pass those arguments.
+/// ([`hermes_home_of`]); both modes pass those arguments. While an AI has a profile name that Hermes
+/// refuses, setup can't tell which profile it is for, so it takes no entry away.
 fn hermes_profile_in(ais: &[HermesAi], here: &Path, root: &Path) -> HermesProfile {
-    let users: Vec<&HermesAi> = ais.iter().filter(|ai| same_folder(&hermes_home_of(&ai.args, here, root), here)).collect();
+    let uses_here = |ai: &&HermesAi| hermes_home_of(&ai.args, here, root).is_some_and(|home| same_folder(&home, here));
+    let users: Vec<&HermesAi> = ais.iter().filter(uses_here).collect();
+    let unclear = ais.iter().any(|ai| hermes_home_of(&ai.args, here, root).is_none());
     let acp = users.iter().find(|u| u.acp).map(|u| u.name.as_str());
     let one_shot = users.iter().find(|u| !u.acp).map(|u| u.name.as_str());
     match (acp, one_shot) {
@@ -61,7 +64,7 @@ fn hermes_profile_in(ais: &[HermesAi], here: &Path, root: &Path) -> HermesProfil
             );
             HermesProfile { session_server: Vec::new(), conflict: Some(conflict) }
         }
-        (Some(_), None) => HermesProfile { session_server: vec!["hermes".into()], conflict: None },
+        (Some(_), None) if !unclear => HermesProfile { session_server: vec!["hermes".into()], conflict: None },
         _ => HermesProfile::default(),
     }
 }
@@ -70,19 +73,28 @@ fn hermes_profile_in(ais: &[HermesAi], here: &Path, root: &Path) -> HermesProfil
 /// `--profile NAME` or `--profile=NAME` is `root/profiles/NAME` (`default` is `root`), and no
 /// profile argument is the folder that the process inherits (`here`). Hermes trims the name and
 /// makes it lowercase first (`hermes_cli.profiles.normalize_profile_name`), so `-p DEFAULT` is `root`.
-fn hermes_home_of(args: &[String], here: &Path, root: &Path) -> PathBuf {
+/// `None` when the name is missing or one that Hermes refuses (`hermes_constants.PROFILE_ID_RE`).
+fn hermes_home_of(args: &[String], here: &Path, root: &Path) -> Option<PathBuf> {
     let mut it = args.iter();
     let picked = loop {
-        let Some(a) = it.next() else { break None };
+        let a = match it.next() {
+            Some(a) => a,
+            None => return Some(here.to_path_buf()),
+        };
         if a == "-p" || a == "--profile" {
-            break it.next().map(String::as_str);
+            break it.next()?.as_str();
         }
         if let Some(v) = a.strip_prefix("--profile=") {
-            break Some(v);
+            break v;
         }
     };
-    let Some(name) = picked.map(|n| n.trim().to_lowercase()) else { return here.to_path_buf() };
-    if name == "default" { root.to_path_buf() } else { root.join("profiles").join(name) }
+    let name = picked.trim().to_lowercase();
+    if name == "default" {
+        return Some(root.to_path_buf());
+    }
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let valid = name.starts_with(plain) && name.len() <= 64 && name.chars().all(|c| plain(c) || c == '_' || c == '-');
+    valid.then(|| root.join("profiles").join(name))
 }
 
 /// The Hermes root that holds the default profile and `profiles/`, as Hermes finds it (v0.23 and
@@ -156,9 +168,9 @@ mod tests {
         let custom = Path::new("/opt/data");
         let root = hermes_root(custom, Path::new(ROOT), true);
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(hermes_home_of(&args(&["-p", "DEFAULT"]), custom, &root), custom);
-        assert_eq!(hermes_home_of(&args(&["--profile= Work "]), custom, &root), custom.join("profiles").join("work"));
-        assert_eq!(hermes_home_of(&args(&["-p", "work"]), custom, &root), custom.join("profiles").join("work"));
+        assert_eq!(hermes_home_of(&args(&["-p", "DEFAULT"]), custom, &root), Some(custom.to_path_buf()));
+        assert_eq!(hermes_home_of(&args(&["--profile= Work "]), custom, &root), Some(custom.join("profiles").join("work")));
+        assert_eq!(hermes_home_of(&args(&["-p", "work"]), custom, &root), Some(custom.join("profiles").join("work")));
         let ai = ais(&[("Live", true, &[]), ("Batch", false, &["-p", "DEFAULT"])]);
         let at_custom = hermes_profile_in(&ai, custom, &root);
         assert!(at_custom.session_server.is_empty() && at_custom.conflict.is_some(), "the one-shot AI uses this profile too");
@@ -174,5 +186,17 @@ mod tests {
         assert_eq!((clash_on_work.session_server, clash_on_work.conflict), (vec!["hermes".to_string()], None), "the default profile loses its entry");
         assert!(at_default(&ais(&[("Batch", false, &[])])).session_server.is_empty());
         assert!(at_default(&ais(&[])).session_server.is_empty());
+    }
+
+    /// Hermes refuses a missing or invalid profile name (#2862 review), so nobody can tell which
+    /// profile that AI is for: setup keeps the entry.
+    #[test]
+    fn an_ai_with_an_invalid_profile_name_keeps_the_entry() {
+        for bad in [&["-p"][..], &["-p", ".."], &["--profile="], &["-p", "my work"], &["--profile", "-x"]] {
+            let decided = at_default(&ais(&[("Live", true, &[]), ("Broken", true, bad)]));
+            assert_eq!((decided.session_server.len(), decided.conflict), (0, None), "{bad:?}");
+            assert!(at_default(&ais(&[("Broken", true, bad)])).session_server.is_empty(), "{bad:?}");
+        }
+        assert_eq!(at_default(&ais(&[("Live", true, &[]), ("Other", true, &["-p", "my-work_2"])])).session_server, ["hermes"]);
     }
 }
