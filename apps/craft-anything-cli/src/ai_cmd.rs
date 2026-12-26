@@ -649,7 +649,8 @@ pub fn hermes_profile(context: &crate::Context) -> craft_anything_setup::HermesP
         Some(dir) => craft_anything_engine::Settings::load_from(&dir.join("config.toml")),
         None => craft_anything_engine::Settings::load(),
     };
-    craft_anything_setup::hermes_profile(&context.host(), &craft_anything_setup::hermes::local_hermes_ais(&settings.ai))
+    let ais = <craft_anything_ai::AiConfig as craft_anything_engine::hermes_ais::HermesAiReader>::local_hermes_ais(&settings.ai);
+    craft_anything_setup::hermes_profile(&context.host(), &ais)
 }
 
 /// AI reachability checks for `doctor` (bounded; each configured backend once).

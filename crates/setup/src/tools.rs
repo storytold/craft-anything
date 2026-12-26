@@ -2,16 +2,17 @@
 //! through `Engine::shared`), so it can be done without the app: what would change, applying it,
 //! the health checks, and removing our entries again. Ids follow docs/tool-ids.md.
 
-use crate::hermes::local_hermes_ais;
 use crate::{DoctorRequest, Host, PlanRequest};
-use craft_anything_engine::Settings;
+use craft_anything_engine::hermes_ais::{HermesAi, HermesAiReader};
 use craft_anything_engine::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_evidence::ToolError;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-pub fn specs() -> Vec<ToolSpec> {
+/// The setup tools. `R` reads the session's Hermes AIs: the `ai` crate's `AiConfig`, so setup sees
+/// them as Craft runs them.
+pub fn specs<R: HermesAiReader>() -> Vec<ToolSpec> {
     let spec = |id, title, summary, beginner, effects, input_schema, run| ToolSpec {
         id,
         title,
@@ -33,7 +34,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Shows what connecting your agent apps would change.",
             Effects::READ_ONLY,
             schema_of::<SetupParams>,
-            setup_plan,
+            setup_plan::<R>,
         ),
         spec(
             "setup_apply",
@@ -42,7 +43,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Connects your agent apps to Craft Anything.",
             changes_apps,
             schema_of::<SetupParams>,
-            setup_apply,
+            setup_apply::<R>,
         ),
         spec(
             "setup_doctor",
@@ -51,7 +52,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Checks that everything is set up right.",
             Effects::LAUNCHES_PROCESS,
             schema_of::<DoctorParams>,
-            setup_doctor,
+            setup_doctor::<R>,
         ),
         spec(
             "setup_uninstall",
@@ -95,11 +96,11 @@ pub struct DoctorParams {
 #[serde(deny_unknown_fields)]
 pub struct NoParams {}
 
-/// The plan for `p` on `host`. The Hermes AIs in `settings` decide the Hermes profile as in the CLI
+/// The plan for `p` on `host`. The Hermes AIs `ais` decide the Hermes profile as in the CLI
 /// (#2840): no static entry for a profile that only ACP AIs use, and a note when ACP and one-shot
 /// AIs share it.
-fn the_plan(host: &Host, settings: &Settings, p: &SetupParams) -> Result<crate::Plan, ToolError> {
-    let hermes = crate::hermes_profile(host, &local_hermes_ais(&settings.ai));
+fn the_plan(host: &Host, ais: &[HermesAi], p: &SetupParams) -> Result<crate::Plan, ToolError> {
+    let hermes = crate::hermes_profile(host, ais);
     let req = PlanRequest {
         clients: p.clients.clone(),
         all_detected: p.all_detected,
@@ -112,21 +113,21 @@ fn the_plan(host: &Host, settings: &Settings, p: &SetupParams) -> Result<crate::
     Ok(plan)
 }
 
-fn setup_plan(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn setup_plan<R: HermesAiReader>(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetupParams = parse_params(params)?;
-    let plan = the_plan(&Host::current(), &ctx.session.settings, &p)?;
+    let plan = the_plan(&Host::current(), &R::local_hermes_ais(&ctx.session.settings.ai), &p)?;
     Ok(ToolOutput::Value(json!({"changes": plan.change_count(), "blocked": plan.blocked, "plan": plan})))
 }
 
-fn setup_apply(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn setup_apply<R: HermesAiReader>(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetupParams = parse_params(params)?;
-    apply_on(&Host::current(), &ctx.session.settings, &p).map(ToolOutput::Value)
+    apply_on(&Host::current(), &R::local_hermes_ais(&ctx.session.settings.ai), &p).map(ToolOutput::Value)
 }
 
 /// `setup_apply` on `host`. The plan's notes go with the report, so the caller sees why setup kept
 /// a Hermes entry.
-fn apply_on(host: &Host, settings: &Settings, p: &SetupParams) -> Result<Value, ToolError> {
-    let plan = the_plan(host, settings, p)?;
+fn apply_on(host: &Host, ais: &[HermesAi], p: &SetupParams) -> Result<Value, ToolError> {
+    let plan = the_plan(host, ais, p)?;
     if plan.blocked {
         return Ok(json!({"status": "blocked", "plan": plan}));
     }
@@ -137,15 +138,15 @@ fn apply_on(host: &Host, settings: &Settings, p: &SetupParams) -> Result<Value, 
     Ok(report)
 }
 
-fn setup_doctor(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+fn setup_doctor<R: HermesAiReader>(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: DoctorParams = parse_params(params)?;
-    let report = doctor_on(&Host::current(), &ctx.session.settings, DoctorRequest { clients: p.clients, ..DoctorRequest::default() });
+    let report = doctor_on(&Host::current(), &R::local_hermes_ais(&ctx.session.settings.ai), DoctorRequest { clients: p.clients, ..DoctorRequest::default() });
     Ok(ToolOutput::Value(serde_json::to_value(report).unwrap_or(Value::Null)))
 }
 
-/// `setup_doctor` on `host`: the Hermes AIs in `settings` decide the Hermes checks as in the CLI.
-fn doctor_on(host: &Host, settings: &Settings, mut req: DoctorRequest) -> crate::DoctorReport {
-    let hermes = crate::hermes_profile(host, &local_hermes_ais(&settings.ai));
+/// `setup_doctor` on `host`: the Hermes AIs `ais` decide the Hermes checks as in the CLI.
+fn doctor_on(host: &Host, ais: &[HermesAi], mut req: DoctorRequest) -> crate::DoctorReport {
+    let hermes = crate::hermes_profile(host, ais);
     req.extra.extend(hermes.check());
     req.session_server = hermes.session_server;
     crate::doctor(host, &req)
@@ -160,11 +161,19 @@ mod tests {
     use super::*;
     use craft_anything_engine::{CallOptions, Caller, Engine};
 
+    /// A session with no Hermes AIs.
+    struct NoAis;
+    impl HermesAiReader for NoAis {
+        fn local_hermes_ais(_ai: &toml::Table) -> Vec<HermesAi> {
+            Vec::new()
+        }
+    }
+
     // These tools read and change real agent apps' configs, so tests never call them for real
     // (docs/pitfalls.md): only registration, consent and input checks.
     #[test]
     fn setup_tools_are_registered_and_changes_ask_first() {
-        let e = Engine::shared(craft_anything_engine::testing::session(), specs());
+        let e = Engine::shared(craft_anything_engine::testing::session(), specs::<NoAis>());
         for id in ["setup_plan", "setup_apply", "setup_doctor", "setup_uninstall"] {
             assert!(e.registry().get(id).is_some(), "{id}");
         }
@@ -187,11 +196,9 @@ mod tests {
         (dir, host)
     }
 
-    /// Settings with Hermes AIs given as (name, ACP on).
-    fn settings(ais: &[(&str, bool)]) -> Settings {
-        let backends: String =
-            ais.iter().map(|(name, acp)| format!("[[backends]]\nname = \"{name}\"\nkind = \"agent_cli\"\nmodel = \"hermes\"\nacp = {acp}\n")).collect();
-        Settings { ai: backends.parse().unwrap(), ..Settings::default() }
+    /// Hermes AIs given as (name, ACP on).
+    fn hermes_ais(ais: &[(&str, bool)]) -> Vec<HermesAi> {
+        ais.iter().map(|(name, acp)| HermesAi { name: name.to_string(), acp: *acp, args: Vec::new() }).collect()
     }
 
     fn hermes_entry(host: &Host) -> bool {
@@ -205,17 +212,17 @@ mod tests {
     fn setup_apply_leaves_no_entry_for_an_acp_only_hermes_profile() {
         let only_hermes = SetupParams { clients: vec!["hermes".into()], all_detected: false, skill: false };
         let (_dir, host) = hermes_home();
-        let report = apply_on(&host, &settings(&[("Live", false)]), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", false)]), &only_hermes).unwrap();
         assert!(hermes_entry(&host), "a one-shot AI keeps the entry: {report}");
 
-        let report = apply_on(&host, &settings(&[("Live", true)]), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", true)]), &only_hermes).unwrap();
         assert_eq!(report["status"], "configured", "{report}");
         assert!(!hermes_entry(&host), "ACP sessions get the server from Craft: {report}");
         let cfg = std::fs::read_to_string(host.home.join(".hermes/config.yaml")).unwrap();
         assert!(cfg.contains("other-server"), "{cfg}");
 
         let (_dir, host) = hermes_home();
-        let report = apply_on(&host, &settings(&[("Live", true), ("Batch", false)]), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", true), ("Batch", false)]), &only_hermes).unwrap();
         assert!(hermes_entry(&host), "{report}");
         let note = report["notes"].as_array().and_then(|n| n.first()).and_then(Value::as_str).unwrap_or_default();
         assert!(note.contains("\"Live\"") && note.contains("\"Batch\""), "{report}");
@@ -229,7 +236,7 @@ mod tests {
         std::fs::write(host.home.join(".hermes/config.yaml"), "mcp_servers: {}\n").unwrap();
         let check = |ais: &[(&str, bool)], name: &str| {
             let req = DoctorRequest { clients: vec!["hermes".into()], self_test: false, engines: false, ..DoctorRequest::default() };
-            doctor_on(&host, &settings(ais), req).checks.into_iter().find(|c| c.name == name).map(|c| c.status)
+            doctor_on(&host, &hermes_ais(ais), req).checks.into_iter().find(|c| c.name == name).map(|c| c.status)
         };
         use crate::CheckStatus;
         assert_eq!(check(&[("Batch", false)], "registration:hermes"), Some(CheckStatus::Fail), "a one-shot AI needs the entry");

@@ -473,7 +473,7 @@ pub fn make_engine_in(context: &Context, project: Option<&Path>, deep_for_run: O
     }
     let plugins = craft_anything_engine::plugins::install(&mut session);
     let mut layer_tools = craft_anything_ai::tools();
-    layer_tools.extend(craft_anything_setup::tools::specs());
+    layer_tools.extend(craft_anything_setup::tools::specs::<craft_anything_ai::AiConfig>());
     Ok(Engine::shared_with(session, layer_tools, plugins))
 }
 

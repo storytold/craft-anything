@@ -155,7 +155,7 @@ fn main() -> eframe::Result {
     let mut session = Session::new(settings);
     let plugins = craft_anything_engine::plugins::install(&mut session);
     let mut layer_tools = craft_anything_ai::tools();
-    layer_tools.extend(craft_anything_setup::tools::specs());
+    layer_tools.extend(craft_anything_setup::tools::specs::<craft_anything_ai::AiConfig>());
     let engine = Engine::shared_with(session, layer_tools, plugins);
     let hub = Arc::new(AiHub::new(engine.clone()));
     // Before the window opens, while no session lock is held (#1225).
