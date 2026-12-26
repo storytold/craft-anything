@@ -99,12 +99,12 @@ pub struct NoParams {}
 /// The plan for `p` on `host`. The Hermes AIs `ais` decide the Hermes profile as in the CLI
 /// (#2840): no static entry for a profile that only ACP AIs use, and a note when ACP and one-shot
 /// AIs share it.
-fn the_plan(host: &Host, ais: &[HermesAi], p: &SetupParams) -> Result<crate::Plan, ToolError> {
+fn the_plan(host: &Host, ais: &[HermesAi], command: Vec<String>, p: &SetupParams) -> Result<crate::Plan, ToolError> {
     let hermes = crate::hermes_profile(host, ais);
     let req = PlanRequest {
         clients: p.clients.clone(),
         all_detected: p.all_detected,
-        command: crate::default_command()?,
+        command,
         include_skill: p.skill,
         session_server: hermes.session_server.clone(),
     };
@@ -115,19 +115,19 @@ fn the_plan(host: &Host, ais: &[HermesAi], p: &SetupParams) -> Result<crate::Pla
 
 fn setup_plan<R: HermesAiReader>(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetupParams = parse_params(params)?;
-    let plan = the_plan(&Host::current(), &R::local_hermes_ais(&ctx.session.settings.ai), &p)?;
+    let plan = the_plan(&Host::current(), &R::local_hermes_ais(&ctx.session.settings.ai), crate::default_command()?, &p)?;
     Ok(ToolOutput::Value(json!({"changes": plan.change_count(), "blocked": plan.blocked, "plan": plan})))
 }
 
 fn setup_apply<R: HermesAiReader>(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetupParams = parse_params(params)?;
-    apply_on(&Host::current(), &R::local_hermes_ais(&ctx.session.settings.ai), &p).map(ToolOutput::Value)
+    apply_on(&Host::current(), &R::local_hermes_ais(&ctx.session.settings.ai), crate::default_command()?, &p).map(ToolOutput::Value)
 }
 
 /// `setup_apply` on `host`. The plan's notes go with the report, so the caller sees why setup kept
 /// a Hermes entry.
-fn apply_on(host: &Host, ais: &[HermesAi], p: &SetupParams) -> Result<Value, ToolError> {
-    let plan = the_plan(host, ais, p)?;
+fn apply_on(host: &Host, ais: &[HermesAi], command: Vec<String>, p: &SetupParams) -> Result<Value, ToolError> {
+    let plan = the_plan(host, ais, command, p)?;
     if plan.blocked {
         return Ok(json!({"status": "blocked", "plan": plan}));
     }
@@ -201,6 +201,11 @@ mod tests {
         ais.iter().map(|(name, acp)| HermesAi { name: name.to_string(), acp: *acp, args: Vec::new() }).collect()
     }
 
+    /// The command to register, so the tests need no built CLI.
+    fn command() -> Vec<String> {
+        vec!["/opt/new/craft-anything-cli".into(), "mcp".into()]
+    }
+
     fn hermes_entry(host: &Host) -> bool {
         std::fs::read_to_string(host.home.join(".hermes/config.yaml")).unwrap().contains("craft-anything:")
     }
@@ -212,17 +217,17 @@ mod tests {
     fn setup_apply_leaves_no_entry_for_an_acp_only_hermes_profile() {
         let only_hermes = SetupParams { clients: vec!["hermes".into()], all_detected: false, skill: false };
         let (_dir, host) = hermes_home();
-        let report = apply_on(&host, &hermes_ais(&[("Live", false)]), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", false)]), command(), &only_hermes).unwrap();
         assert!(hermes_entry(&host), "a one-shot AI keeps the entry: {report}");
 
-        let report = apply_on(&host, &hermes_ais(&[("Live", true)]), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", true)]), command(), &only_hermes).unwrap();
         assert_eq!(report["status"], "configured", "{report}");
         assert!(!hermes_entry(&host), "ACP sessions get the server from Craft: {report}");
         let cfg = std::fs::read_to_string(host.home.join(".hermes/config.yaml")).unwrap();
         assert!(cfg.contains("other-server"), "{cfg}");
 
         let (_dir, host) = hermes_home();
-        let report = apply_on(&host, &hermes_ais(&[("Live", true), ("Batch", false)]), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", true), ("Batch", false)]), command(), &only_hermes).unwrap();
         assert!(hermes_entry(&host), "{report}");
         let note = report["notes"].as_array().and_then(|n| n.first()).and_then(Value::as_str).unwrap_or_default();
         assert!(note.contains("\"Live\"") && note.contains("\"Batch\""), "{report}");
