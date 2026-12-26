@@ -28,6 +28,7 @@
 use crate::model::Effort;
 use crate::{BackendConfig, BackendKind, Role};
 use craft_anything_engine::Settings;
+use craft_anything_engine::hermes_ais::{HermesAi, HermesAiReader};
 use craft_anything_evidence::{ErrorCode, ToolError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -260,6 +261,11 @@ impl BackendEntry {
         self.options.cli_thinking.get_or_insert(depth);
         self.options.cli_model = Some(model.to_string());
     }
+    /// The file name of `command` without `.exe`, whichever system's separators the path uses.
+    fn command_name(&self) -> Option<&str> {
+        self.options.command.as_deref().and_then(|c| c.trim().rsplit(['/', '\\']).next()).map(|f| f.strip_suffix(".exe").unwrap_or(f))
+    }
+
     /// An agent CLI's `model` names the agent (`opencode`), and the model it should use goes in
     /// `cli_model`. People also write the agent's program in `command` and the model in `model`
     /// (`command = "opencode"`, `model = "deepseek/deepseek-flash"`); that ran the plain adapter
@@ -272,9 +278,7 @@ impl BackendEntry {
         if self.config.kind != BackendKind::AgentCli || model.is_empty() || names_an_agent {
             return;
         }
-        // The file name without `.exe`, whichever system's separators the path uses.
-        let program = self.options.command.as_deref().and_then(|c| c.trim().rsplit(['/', '\\']).next()).map(|f| f.strip_suffix(".exe").unwrap_or(f));
-        let Some((id, _, _)) = program.and_then(|p| known.iter().find(|(_, prog, _)| prog.eq_ignore_ascii_case(p))) else { return };
+        let Some((id, _, _)) = self.command_name().and_then(|p| known.iter().find(|(_, prog, _)| prog.eq_ignore_ascii_case(p))) else { return };
         if self.options.cli_model.is_none() {
             self.options.cli_model = Some(model.to_string());
         }
@@ -319,6 +323,24 @@ pub fn role_key(r: Role) -> &'static str {
         Role::Reviewer => "reviewer",
         Role::Builder => "builder",
         Role::Extractor => "extractor",
+    }
+}
+
+/// Setup's view of the Hermes AIs, from the same reading that runs them. An AI with another known
+/// agent in `model` and a `hermes` command isn't Hermes to Craft, so it gets no server over ACP; it
+/// counts as one without ACP, because its command can still use the Hermes profile.
+impl HermesAiReader for AiConfig {
+    fn local_hermes_ais(ai: &toml::Table) -> Vec<HermesAi> {
+        let config = AiConfig::from_table(ai).unwrap_or_default();
+        let local =
+            |b: &BackendEntry| b.config.enabled && b.config.kind == BackendKind::AgentCli && b.config.ssh_host.as_deref().is_none_or(|h| h.trim().is_empty());
+        let runs_hermes = |b: &BackendEntry| b.config.model.trim() == "hermes" || b.command_name().is_some_and(|p| p.eq_ignore_ascii_case("hermes"));
+        config
+            .backends
+            .into_iter()
+            .filter(|b| local(b) && runs_hermes(b))
+            .map(|b| HermesAi { acp: b.config.model == "hermes" && b.options.acp == Some(true), name: b.config.name, args: b.options.args })
+            .collect()
     }
 }
 
@@ -565,5 +587,27 @@ mod tests {
         assert_eq!(one("model = \"claude-code\""), ("claude-code".into(), None));
         // Maki named by its program runs Maki's own adapter, not `maki <prompt>` (its terminal interface).
         assert_eq!(one("model = \"anthropic/claude-sonnet-4-6\"\ncommand = \"maki\""), ("maki".into(), Some("anthropic/claude-sonnet-4-6".into())));
+    }
+
+    /// Setup sees a Hermes AI as Craft runs it (#2862 review): only an enabled one on this computer,
+    /// over ACP only when Craft itself picks Hermes for it.
+    #[test]
+    fn setup_reads_the_hermes_ais_that_craft_runs() {
+        let read = |toml: &str| {
+            let t = toml::from_str(&format!("[[backends]]\nname = \"A\"\nkind = \"agent_cli\"\nacp = true\n{toml}")).unwrap();
+            AiConfig::local_hermes_ais(&t).into_iter().map(|a| a.acp).collect::<Vec<_>>()
+        };
+        assert_eq!(read("model = \"hermes\""), [true]);
+        assert_eq!(read("model = \"hermes\"\nssh_host = \"  \""), [true], "a blank SSH host is this computer");
+        assert_eq!(read("model = \"some/model\"\ncommand = '/usr/local/bin/hermes'"), [true], "the command names the agent");
+        assert_eq!(read("model = \"hermes\"\ncommand = \"/opt/run-hermes.sh\""), [true], "a wrapper keeps the named agent");
+        // Craft runs these as the agent in `model`, so they get no server over ACP.
+        assert_eq!(read("model = \"codex\"\ncommand = \"/usr/local/bin/hermes\""), [false]);
+        assert_eq!(read("model = \"gemini-cli\"\ncommand = 'C:\\bin\\Hermes.exe'"), [false]);
+        let none: [bool; 0] = [];
+        assert_eq!(read("model = \"codex\""), none);
+        assert_eq!(read("model = \"hermes\"\nenabled = false"), none);
+        assert_eq!(read("model = \"hermes\"\nssh_host = \"studio\""), none, "a remote Hermes uses another computer's profile");
+        assert_eq!(read("model = \"hermes\"\nmax_turns = \"many\""), none, "settings that can't be read run no AI");
     }
 }
