@@ -1,7 +1,5 @@
-//! The raw agent stream (#547): what each agent was sent and what it sent back, in order and in
-//! with caps (its messages, its tool calls with their JSON, the tool results it was given, and the
-//! summaries that replaced older context), for someone who wants to see where a run's time and
-//! tokens go without tailing logs.
+//! The raw agent stream (#547) records messages, API requests, tool calls, results, and summaries
+//! in order. It shows where a run's time and tokens go.
 //!
 //! The record is kept in memory only and is never sent anywhere. It is capped (per entry, per
 //! agent, and in the number of agents) and every text is redacted the way the journal redacts:
@@ -17,8 +15,7 @@ use crate::AgentEvent;
 use craft_anything_engine::journal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
-use std::ops::Range;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 /// Longest text kept in one entry (bytes), a request aside. Longer text is cut, and the entry says so.
@@ -119,168 +116,187 @@ pub struct RawEntry {
     pub cut: bool,
 }
 
-/// Scrub the raw text, including JSON fragments in prose or inside encoded strings. A field
-/// name is enough to redact its value, even when the rest of the value has been cut off.
-pub fn scrub(mut text: &str) -> String {
-    if text.starts_with("data:") && text.contains(";base64,") {
+/// Scrub a diagnostic string before it is stored or displayed.
+pub fn scrub(text: &str) -> String {
+    scrub_text(text, 0)
+}
+
+fn scrub_text(text: &str, depth: usize) -> String {
+    // JSON carried inside strings can introduce more levels than serde_json's parser limit.
+    if depth == 32 {
+        return "(redacted)".into();
+    }
+    let start = text.trim_start();
+    let looks_json = start.starts_with(['{', '[', '"']);
+    if looks_json && let Ok(value) = serde_json::from_str(text) {
+        let pretty = text.contains('\n');
+        if depth != 0 || start.starts_with('"') {
+            let legacy = journal::scrubbed_line(text);
+            if legacy != text && legacy != json_text(&Scrubbed { value: &value, depth: None }, pretty) {
+                // The original spelling let the journal hide more than individual strings.
+                return "(redacted)".into();
+            }
+        }
+        return scrubbed_json(&value, depth, pretty);
+    } else if !looks_json
+        && let Some(at) = text.find(['{', '['])
+        && let Ok(value) = serde_json::from_str(&text[at..])
+        && text_boundary(&text[..at]).1.is_empty()
+        && journal::scrubbed_line(text) == text
+    {
+        // A label can precede a complete JSON result.
+        return omit_data_urls(&text[..at]).0 + &scrubbed_json(&value, depth, text.contains('\n'));
+    }
+
+    let (end, replacement) = text_boundary(text);
+    let prefix = &text[..end];
+    let legacy = journal::scrubbed_line(prefix);
+    let (out, pictures) = omit_data_urls(&legacy);
+    // The journal can change part of a URL before it reaches the picture filter.
+    if legacy != prefix && omit_data_urls(prefix).1 > pictures {
         return PICTURE.into();
     }
-    if !text.contains('"') {
-        return journal::scrubbed_line(text);
+    out + replacement
+}
+
+/// An assignment in opaque text hides the rest when its value's extent is unknown.
+fn text_boundary(text: &str) -> (usize, &'static str) {
+    let wrappers = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\');
+    let mut start = 0;
+    let mut data = None;
+    let mut base64 = false;
+    let mut boundary = (text.len(), "");
+    for (at, _) in text.match_indices([':', '=']) {
+        let mut label = text[start..at].trim_end_matches(wrappers);
+        while let Some(prefix) = label.strip_suffix("\\n").or_else(|| label.strip_suffix("\\r")).or_else(|| label.strip_suffix("\\t")) {
+            label = prefix.trim_end_matches(wrappers);
+        }
+        start = at + 1;
+        let name = label.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '\\'))).next().unwrap_or_default();
+        let decoded;
+        let name = if name.contains('\\') {
+            decoded = serde_json::from_str::<String>(&format!("\"{name}\"")).unwrap_or_else(|_| name.to_owned());
+            decoded.as_str()
+        } else {
+            name
+        };
+        let name = name.trim_matches(wrappers).trim_start_matches('-');
+        if !name.is_empty() && secret_field(name.rsplit('.').next().unwrap_or(name)) {
+            if boundary.1.is_empty() {
+                boundary = (start, " [hidden]");
+            }
+            if data.is_none() || base64 {
+                break;
+            }
+        }
+        // A cut image object is opaque. Its type tag is enough to omit the data tail.
+        if name.eq_ignore_ascii_case("data") && text[start..].trim_start().starts_with(['"', '\'', '\\']) {
+            data.get_or_insert(start);
+        } else if name.eq_ignore_ascii_case("type") {
+            let value = text[start..].trim_start_matches(wrappers);
+            base64 |= value.get(..6).is_some_and(|s| s.eq_ignore_ascii_case("base64")) && value[6..].chars().next().is_none_or(|c| !c.is_alphanumeric());
+        }
     }
+    if let Some(at) = data.filter(|at| base64 && *at < boundary.0) {
+        return (at, PICTURE);
+    }
+    boundary
+}
+
+fn secret_field(name: &str) -> bool {
+    let field = Value::Object(serde_json::Map::from_iter([(name.to_string(), Value::Null)]));
+    !journal::redacted(&field)[name].is_null()
+}
+
+/// Copy the text around data URLs, consuming each header and payload from left to right.
+fn omit_data_urls(text: &str) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
-    let mut objects = Vec::<ObjectFields>::new();
-    while let Some(at) = text.find(['"', '{', '}']) {
-        let (plain, tail) = text.split_at(at);
-        text = tail;
-        if let Some(quoted) = text.strip_prefix('"') {
-            let end = quote_end(quoted);
-            let (string, rest) = text.split_at(end.map_or(text.len(), |n| n + 2));
-            text = rest;
-            if let Some(value) = text.trim_start().strip_prefix(':')
-                && let Ok(name) = serde_json::from_str::<String>(string)
+    let mut pictures = 0;
+    let is_marker = |bytes: &[u8]| bytes.eq_ignore_ascii_case(b";base64,");
+    for mut chunk in text.split_inclusive(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '`')) {
+        while let Some(at) = chunk.as_bytes().windows(5).position(|w| w.eq_ignore_ascii_case(b"data:")) {
+            let data = &chunk[at + 5..];
+            let Some(marker) = data.as_bytes().windows(8).position(is_marker) else { break };
+            let payload = &data[marker + 8..];
+            let mut end = payload.bytes().take_while(|b| b.is_ascii_alphanumeric() || b"+/=%_-".contains(b)).count();
+            if payload.as_bytes().get(end) == Some(&b':')
+                && payload.as_bytes()[end.saturating_sub(4)..end].eq_ignore_ascii_case(b"data")
+                && payload.as_bytes()[end + 1..].windows(8).any(is_marker)
             {
-                let value = value.trim_start();
-                let replacement = journal::redacted(&Value::Object(serde_json::Map::from_iter([(name.clone(), Value::Null)])));
-                let key = journal::scrubbed_line(&name);
-                let key = objects.last_mut().map_or_else(|| key.clone(), |object| object.unique_key(&key));
-                out.push_str(&journal::scrubbed_line(plain));
-                out.push_str(&encode_string(&key));
-                out.push_str(&text[..text.len() - value.len()]);
-                text = value;
-                if !replacement[&name].is_null() {
-                    out.push_str(&replacement[&name].to_string());
-                    text = &text[value_end(text)..];
-                } else if let Some(object) = objects.last_mut() {
-                    if name == "type" {
-                        object.base64 |=
-                            text.strip_prefix('"').and_then(quote_end).and_then(|n| serde_json::from_str::<String>(&text[..n + 2]).ok()).as_deref()
-                                == Some("base64");
-                    } else if name == "data"
-                        && let Some(quoted) = text.strip_prefix('"')
-                    {
-                        let end = quote_end(quoted);
-                        let (data, rest) = text.split_at(end.map_or(text.len(), |n| n + 2));
-                        let start = out.len();
-                        out.push_str(&scrub_string(data, end.is_some()));
-                        object.data.push(start..out.len());
-                        text = rest;
+                // Adjacent URLs can share a chunk even when the first payload has no padding.
+                end -= 4;
+            }
+            out.push_str(&chunk[..at]);
+            out.push_str(PICTURE);
+            pictures += 1;
+            chunk = &payload[end..];
+        }
+        out.push_str(chunk);
+    }
+    (out, pictures)
+}
+
+// A missing depth projects just the journal's line rules onto the strings. Serializing
+// the keys directly keeps duplicate scrubbed labels available for that comparison.
+struct Scrubbed<'a> {
+    value: &'a Value,
+    depth: Option<usize>,
+}
+
+impl Serialize for Scrubbed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let with_value = |value| Self { value, depth: self.depth };
+        let text = |s: &str| match self.depth {
+            Some(depth) => scrub_text(s, depth + 1),
+            None => journal::scrubbed_line(s),
+        };
+        match self.value {
+            Value::String(s) => serializer.serialize_str(&text(s)),
+            Value::Array(items) => serializer.collect_seq(items.iter().map(with_value)),
+            Value::Object(fields) => {
+                let picture = self.depth.is_some()
+                    && fields.iter().any(|(name, value)| name.eq_ignore_ascii_case("type") && value.as_str().is_some_and(|s| s.eq_ignore_ascii_case("base64")));
+                let mut suffixes = HashMap::new();
+                let mut used = HashSet::new();
+                let mut map = serializer.serialize_map(Some(fields.len()))?;
+                for (name, value) in fields {
+                    let base = text(name);
+                    let mut key = base.clone();
+                    if self.depth.is_some() && !used.insert(key.clone()) {
+                        let suffix = suffixes.entry(base.clone()).or_insert(2);
+                        loop {
+                            key = format!("{base} ({suffix})");
+                            *suffix += 1;
+                            if used.insert(key.clone()) {
+                                break;
+                            }
+                        }
+                    }
+                    if picture && name.eq_ignore_ascii_case("data") {
+                        map.serialize_entry(&key, PICTURE)?;
+                    } else {
+                        map.serialize_entry(&key, &with_value(value))?;
                     }
                 }
-            } else {
-                let string = scrub_string(string, end.is_some());
-                if objects.is_empty() && !plain.is_empty() {
-                    out.push_str(&journal::scrubbed_line(&format!("{plain}{string}")));
-                } else {
-                    out.push_str(&journal::scrubbed_line(plain));
-                    out.push_str(&string);
-                }
+                map.end()
             }
-            continue;
-        }
-
-        out.push_str(&journal::scrubbed_line(plain));
-        if text.starts_with('{') {
-            objects.push(ObjectFields::default());
-            out.push('{');
-        } else {
-            if let Some(object) = objects.pop() {
-                object.omit_picture(&mut out);
-            }
-            out.push('}');
-        }
-        text = &text[1..];
-    }
-    out.push_str(&journal::scrubbed_line(text));
-    for object in objects.into_iter().rev() {
-        object.omit_picture(&mut out);
-    }
-    out
-}
-
-#[derive(Default)]
-struct ObjectFields {
-    keys: HashSet<String>,
-    base64: bool,
-    data: Vec<Range<usize>>,
-}
-
-impl ObjectFields {
-    fn unique_key(&mut self, key: &str) -> String {
-        let mut candidate = key.to_owned();
-        let mut suffix = 2;
-        while !self.keys.insert(candidate.clone()) {
-            candidate = format!("{key} ({suffix})");
-            suffix += 1;
-        }
-        candidate
-    }
-
-    fn omit_picture(self, out: &mut String) {
-        if self.base64 {
-            let picture = encode_string(PICTURE);
-            for data in self.data.into_iter().rev() {
-                out.replace_range(data, &picture);
-            }
+            value => value.serialize(serializer),
         }
     }
 }
 
-fn encode_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_default()
+fn scrubbed_json(input: &Value, depth: usize, pretty: bool) -> String {
+    json_text(&Scrubbed { value: &journal::redacted(input), depth: Some(depth) }, pretty)
 }
 
-/// Find the closing quote in the text after an opening quote, skipping escapes.
-fn quote_end(text: &str) -> Option<usize> {
-    let mut escaped = false;
-    for (i, byte) in text.bytes().enumerate() {
-        if escaped {
-            escaped = false;
-        } else if byte == b'\\' {
-            escaped = true;
-        } else if byte == b'"' {
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Skip one complete field value. A malformed or cut value consumes the remaining text.
-fn value_end(text: &str) -> usize {
-    let mut values = serde_json::Deserializer::from_str(text).into_iter::<serde::de::IgnoredAny>();
-    if matches!(values.next(), Some(Ok(_))) { values.byte_offset() } else { text.len() }
-}
-
-/// Decode a quoted string before scrubbing its contents, then restore the enclosing escapes.
-/// If a cut interrupted an escape and it cannot be decoded, omit that string.
-fn scrub_string(string: &str, closed: bool) -> String {
-    let content = &string[1..string.len() - usize::from(closed)];
-    let decoded;
-    let plain = if !content.contains('\\') {
-        content
-    } else {
-        let encoded = if closed { string.to_string() } else { format!("{string}\"") };
-        let Ok(text) = serde_json::from_str::<String>(&encoded) else {
-            return encode_string("(redacted)");
-        };
-        decoded = text;
-        &decoded
-    };
-    let scrubbed = scrub(plain);
-    if scrubbed == plain {
-        string.to_string()
-    } else {
-        let mut out = encode_string(&scrubbed);
-        if !closed {
-            out.pop();
-        }
-        out
-    }
+fn json_text(value: &impl Serialize, pretty: bool) -> String {
+    if pretty { serde_json::to_string_pretty(value) } else { serde_json::to_string(value) }.unwrap_or_default()
 }
 
 /// `input` as readable JSON, with secret-named fields and credential-looking text hidden.
 pub fn scrub_json(input: &Value) -> String {
-    scrub(&serde_json::to_string_pretty(input).unwrap_or_default())
+    scrubbed_json(input, 0, true)
 }
 
 /// What the raw stream shows of a request's body. The headers are never part of it.
@@ -426,15 +442,20 @@ impl RawLog {
                 self.push(RawKind::Note, None, None, text);
             }
             AgentEvent::PlanUpdated { steps } => {
-                self.push(RawKind::Note, None, None, &scrub_json(&serde_json::json!({"checklist": steps})));
+                self.push_scrubbed(RawKind::Note, None, None, scrub_json(&serde_json::json!({"checklist": steps})), false);
             }
             AgentEvent::ToolStarted { call_id, tool, input } => {
                 let text = scrub_json(input);
-                self.push(RawKind::ToolCall, Some(tool.clone()), Some(call_id.clone()), &text);
+                self.push_scrubbed(RawKind::ToolCall, Some(tool.clone()), Some(call_id.clone()), text, false);
             }
             AgentEvent::Raw { kind, call_id, text } => {
                 let tool = call_id.as_ref().and_then(|id| self.call_tool(id));
-                self.push(*kind, tool, call_id.clone(), text);
+                if *kind == RawKind::Request {
+                    // The provider prepared this diagnostic copy before emitting the event.
+                    self.push_scrubbed(*kind, tool, call_id.clone(), text.clone(), false);
+                } else {
+                    self.push(*kind, tool, call_id.clone(), text);
+                }
             }
             AgentEvent::ToolFinished { call_id, tool, ok, summary, .. } => {
                 // The full result came first: mark it, rather than adding the summary after it.
@@ -496,8 +517,13 @@ impl RawLog {
 
     /// Add an entry; returns its number.
     fn push(&mut self, kind: RawKind, tool: Option<String>, call_id: Option<String>, text: &str) -> u64 {
+        let (text, cut) = kept(text, ENTRY_BYTES);
+        self.push_scrubbed(kind, tool, call_id, text, cut)
+    }
+
+    fn push_scrubbed(&mut self, kind: RawKind, tool: Option<String>, call_id: Option<String>, mut text: String, cut: bool) -> u64 {
         let request = kind == RawKind::Request;
-        let (text, cut) = kept(text, if request { REQUEST_BYTES } else { ENTRY_BYTES });
+        let cut = cut_to(&mut text, if request { REQUEST_BYTES } else { ENTRY_BYTES }) || cut;
         if request {
             self.request_bytes += text.len();
             self.request_count += 1;
@@ -861,6 +887,42 @@ mod tests {
             assert!(fields.values().any(|v| v == value));
         }
         assert!(!text.contains(first) && !text.contains(second));
+    }
+
+    #[test]
+    fn a_raw_result_hides_assignments_in_incomplete_text() {
+        let mut log = RawLog::new("Claude");
+        for (text, marker) in [
+            (r#"Observation: {foo, password: "synthetic-brace value""#, "synthetic-brace"),
+            (r#"Observation: note "foo token=\"synthetic-escape value\""#, "synthetic-escape"),
+            (r#"Observation: {Authorization: Bearer "synthetic-auth value"}"#, "synthetic-auth"),
+            (r#"Observation: {foo, \"password\"\t: \"synthetic-tab value\""#, "synthetic-tab"),
+            (r#"Observation: {foo, \u0022\u0070assword\u0022: "synthetic-encoded value""#, "synthetic-encoded"),
+        ] {
+            log.record(&[AgentEvent::Raw { kind: RawKind::ToolResult, call_id: None, text: text.into() }]);
+            let entry = log.entries().last().unwrap();
+            assert!(entry.text.starts_with("Observation:"));
+            assert!(!entry.text.contains(marker) && !entry.text.contains("value"), "{}", entry.text);
+        }
+        let prose = "A token and password can be reset.";
+        log.record_sent(prose);
+        assert_eq!(log.entries().last().unwrap().text, prose);
+    }
+
+    #[test]
+    fn a_request_omits_inline_pictures_and_mixed_case_picture_fields() {
+        let nested = json!({
+            "note": "Before DATA:image/png;BASE64,QUJDREVG after data:image/gif;base64,R0hJSktMDATA:image/png;base64,U1RVVldYDATA: end.",
+            "source": {"TYPE": "Base64", "DATA": "synthetic-picture"}
+        });
+        let text = request_text(&json!({"content": nested.to_string()}));
+        let request: Value = serde_json::from_str(&text).unwrap();
+        let content: Value = serde_json::from_str(request["content"].as_str().unwrap()).unwrap();
+        let note = content["note"].as_str().unwrap();
+        assert!(note.starts_with("Before ") && note.contains(" after ") && note.ends_with(" end."), "{note}");
+        for marker in ["QUJDREVG", "R0hJSktM", "U1RVVldY", "DATA:", "synthetic-picture"] {
+            assert!(!text.contains(marker), "{text}");
+        }
     }
 
     #[test]
