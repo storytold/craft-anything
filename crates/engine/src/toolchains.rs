@@ -18,6 +18,25 @@ pub struct Toolchain {
     /// What its output says when no tests ran, which isn't a failure.
     #[serde(default)]
     pub no_tests: Vec<String>,
+    /// How to count the tests a run executed, from its output, when exit 0 can still mean none ran.
+    /// A line counts when it starts with one of these (after leading space); none: no count rule.
+    #[serde(default)]
+    pub count_lines: Vec<String>,
+    /// On a counted line, the number before each of these words is added up (`3 passed`, `1
+    /// failed`; `ignored` is left out, as it didn't run). None given: each counted line is one.
+    #[serde(default)]
+    pub count_words: Vec<String>,
+    /// A counted line that contains one of these ran nothing (`[no tests to run]`).
+    #[serde(default)]
+    pub count_skip: Vec<String>,
+    /// A line of a test run's output that starts with one of these shows a test failing (`test
+    /// result: FAILED`). None given: a failing exit is never read as a failing test.
+    #[serde(default)]
+    pub fail_lines: Vec<String>,
+    /// A line of a test run's error output that starts with one of these says it never got to run
+    /// its tests (the code or the harness didn't build), so a failing exit says nothing about them.
+    #[serde(default)]
+    pub broken_text: Vec<String>,
     /// The package.json script that is its tests. Whether there are any is then read from that
     /// file, as what a script prints can be about one it runs, and `no_tests` are whole scripts
     /// that are only placeholders.
@@ -56,6 +75,29 @@ pub struct LaunchRecipe {
     /// also leave a plain library jar, sources or the original of a repackaged one.
     #[serde(default)]
     pub runnable_jar: bool,
+}
+
+/// Whether a line of `output`, without colours and indentation, starts with one of `prefixes`.
+fn has_line_starting(output: &str, prefixes: &[String]) -> bool {
+    without_ansi(output).lines().map(str::trim_start).any(|l| prefixes.iter().any(|p| l.starts_with(p.as_str())))
+}
+
+/// `text` without the terminal's colour and cursor codes (`ESC [`, parameters, a final character).
+fn without_ansi(text: &str) -> String {
+    let mut parts = text.split("\x1b[");
+    let mut plain = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let rest = part.trim_start_matches(|c| matches!(c, '0'..='?')).trim_start_matches(|c| matches!(c, ' '..='/'));
+        match rest.strip_prefix(|c| matches!(c, '@'..='~')) {
+            Some(after) => plain.push_str(after),
+            // Not a whole code: kept as written.
+            None => {
+                plain.push_str("\x1b[");
+                plain.push_str(part);
+            }
+        }
+    }
+    plain
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -134,6 +176,45 @@ fn scan_entries(dir: &Path, scan: Scan, candidate: impl Fn(std::fs::DirEntry) ->
 }
 
 impl Toolchain {
+    /// The tests `output` says were executed, summed over the whole run (every binary or package,
+    /// not each one), or None when this toolchain has no count rule. Zero means the run executed
+    /// none, even if it exited 0.
+    pub fn tests_executed(&self, output: &str) -> Option<u64> {
+        if self.count_lines.is_empty() {
+            return None;
+        }
+        let mut total = 0u64;
+        for line in output.lines().map(str::trim_start) {
+            if !self.count_lines.iter().any(|p| line.starts_with(p.as_str())) || self.count_skip.iter().any(|s| line.contains(s.as_str())) {
+                continue;
+            }
+            if self.count_words.is_empty() {
+                total = total.saturating_add(1);
+                continue;
+            }
+            let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == ';' || c == ',').filter(|w| !w.is_empty()).collect();
+            for pair in words.windows(2) {
+                if self.count_words.iter().any(|w| w == pair[1])
+                    && let Ok(n) = pair[0].parse::<u64>()
+                {
+                    total = total.saturating_add(n);
+                }
+            }
+        }
+        Some(total)
+    }
+
+    /// Whether `output` shows a test failing, by this toolchain's `fail_lines`.
+    pub fn shows_failing_test(&self, output: &str) -> bool {
+        has_line_starting(output, &self.fail_lines)
+    }
+
+    /// Whether `errors`, the run's standard error, says the tests didn't build or the harness
+    /// didn't start. Test messages are not read here: libtest prints them to standard output.
+    pub fn shows_broken_tests(&self, errors: &str) -> bool {
+        has_line_starting(errors, &self.broken_text)
+    }
+
     /// Whether one of the files that name it is in `dir`.
     pub fn is_in(&self, dir: &Path) -> bool {
         self.marker_in(dir).is_some()
@@ -281,6 +362,22 @@ fn runnable_jar(jar: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_build_diagnostics_are_recognised_with_ansi_colour() {
+        let rust = catalogue().iter().find(|tool| tool.name == "Rust").unwrap();
+        assert!(rust.shows_broken_tests("\x1b[1m\x1b[91merror[E0425]\x1b[0m\x1b[1m: cannot find value\x1b[0m\n"));
+        assert!(rust.shows_broken_tests("\x1b[1m\x1b[91merror\x1b[0m: could not compile `fixture`\n"));
+        assert!(!rust.shows_broken_tests("note: error[E0425] is an example\n"));
+    }
+
+    #[test]
+    fn a_failing_test_is_recognised_with_ansi_colour() {
+        let rust = catalogue().iter().find(|tool| tool.name == "Rust").unwrap();
+        assert!(rust.shows_failing_test("test result: \x1b[1m\x1b[31mFAILED\x1b[0m. 0 passed; 1 failed\n"));
+        assert!(rust.shows_failing_test("\x1b[31mtest result: FAILED\x1b[0m. 0 passed; 1 failed\n"));
+        assert!(!rust.shows_failing_test("test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed\n"));
+    }
 
     /// Every catalogue row still has its original build/test commands and valid launch recipes.
     #[test]
