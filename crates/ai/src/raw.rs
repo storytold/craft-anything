@@ -1,5 +1,5 @@
 //! The raw agent stream (#547): what each agent was sent and what it sent back, in order and in
-//! full (its messages, its tool calls with their JSON, the tool results it was given, and the
+//! with caps (its messages, its tool calls with their JSON, the tool results it was given, and the
 //! summaries that replaced older context), for someone who wants to see where a run's time and
 //! tokens go without tailing logs.
 //!
@@ -17,7 +17,8 @@ use crate::AgentEvent;
 use craft_anything_engine::journal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::ops::Range;
 use std::time::Instant;
 
 /// Longest text kept in one entry (bytes), a request aside. Longer text is cut, and the entry says so.
@@ -29,8 +30,10 @@ pub const REQUEST_BYTES: usize = 2 * 1024 * 1024;
 /// Most request text kept for one agent (bytes), beside [`AGENT_BYTES`]. The oldest requests go
 /// first, and the newest one always stays.
 pub const REQUESTS_BYTES: usize = 4 * 1024 * 1024;
-/// Most entries kept for one agent.
+/// Most non-request entries kept for one agent.
 pub const AGENT_ENTRIES: usize = 4000;
+/// Most requests kept for one agent, beside [`AGENT_ENTRIES`].
+const REQUESTS_ENTRIES: usize = 1024;
 /// Most agents kept at once. The one updated longest ago goes first.
 pub const AGENTS: usize = 8;
 /// How far back a tool's result looks for its call (entries).
@@ -116,61 +119,176 @@ pub struct RawEntry {
     pub cut: bool,
 }
 
-/// Redact `text` the way the journal redacts: what looks like a credential is hidden. Text that
-/// is JSON (a tool's result usually is) is redacted as JSON, so a secret inside a string value is
-/// found even where compact JSON has no space before it.
-pub fn scrub(text: &str) -> String {
-    let start = text.trim_start();
-    if (start.starts_with('{') || start.starts_with('['))
-        && let Ok(v) = serde_json::from_str::<Value>(text)
-    {
-        let v = scrub_value(&journal::redacted(&v));
-        let out = if text.contains('\n') { serde_json::to_string_pretty(&v) } else { serde_json::to_string(&v) };
-        return out.unwrap_or_default();
+/// Scrub the raw text, including JSON fragments in prose or inside encoded strings. A field
+/// name is enough to redact its value, even when the rest of the value has been cut off.
+pub fn scrub(mut text: &str) -> String {
+    if text.starts_with("data:") && text.contains(";base64,") {
+        return PICTURE.into();
     }
-    journal::scrubbed_line(text)
+    if !text.contains('"') {
+        return journal::scrubbed_line(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut objects = Vec::<ObjectFields>::new();
+    while let Some(at) = text.find(['"', '{', '}']) {
+        let (plain, tail) = text.split_at(at);
+        text = tail;
+        if let Some(quoted) = text.strip_prefix('"') {
+            let end = quote_end(quoted);
+            let (string, rest) = text.split_at(end.map_or(text.len(), |n| n + 2));
+            text = rest;
+            if let Some(value) = text.trim_start().strip_prefix(':')
+                && let Ok(name) = serde_json::from_str::<String>(string)
+            {
+                let value = value.trim_start();
+                let replacement = journal::redacted(&Value::Object(serde_json::Map::from_iter([(name.clone(), Value::Null)])));
+                let key = journal::scrubbed_line(&name);
+                let key = objects.last_mut().map_or_else(|| key.clone(), |object| object.unique_key(&key));
+                out.push_str(&journal::scrubbed_line(plain));
+                out.push_str(&encode_string(&key));
+                out.push_str(&text[..text.len() - value.len()]);
+                text = value;
+                if !replacement[&name].is_null() {
+                    out.push_str(&replacement[&name].to_string());
+                    text = &text[value_end(text)..];
+                } else if let Some(object) = objects.last_mut() {
+                    if name == "type" {
+                        object.base64 |=
+                            text.strip_prefix('"').and_then(quote_end).and_then(|n| serde_json::from_str::<String>(&text[..n + 2]).ok()).as_deref()
+                                == Some("base64");
+                    } else if name == "data"
+                        && let Some(quoted) = text.strip_prefix('"')
+                    {
+                        let end = quote_end(quoted);
+                        let (data, rest) = text.split_at(end.map_or(text.len(), |n| n + 2));
+                        let start = out.len();
+                        out.push_str(&scrub_string(data, end.is_some()));
+                        object.data.push(start..out.len());
+                        text = rest;
+                    }
+                }
+            } else {
+                let string = scrub_string(string, end.is_some());
+                if objects.is_empty() && !plain.is_empty() {
+                    out.push_str(&journal::scrubbed_line(&format!("{plain}{string}")));
+                } else {
+                    out.push_str(&journal::scrubbed_line(plain));
+                    out.push_str(&string);
+                }
+            }
+            continue;
+        }
+
+        out.push_str(&journal::scrubbed_line(plain));
+        if text.starts_with('{') {
+            objects.push(ObjectFields::default());
+            out.push('{');
+        } else {
+            if let Some(object) = objects.pop() {
+                object.omit_picture(&mut out);
+            }
+            out.push('}');
+        }
+        text = &text[1..];
+    }
+    out.push_str(&journal::scrubbed_line(text));
+    for object in objects.into_iter().rev() {
+        object.omit_picture(&mut out);
+    }
+    out
 }
 
-/// `v` with every object key and string value scrubbed, a string that is itself JSON as JSON
-/// ([`scrub`] and this call each other). Depth stays small: what `serde_json` parses is bounded
-/// (128 levels), and each level of JSON inside a string doubles its escaping.
-fn scrub_value(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(scrub(s)),
-        Value::Array(a) => Value::Array(a.iter().map(scrub_value).collect()),
-        Value::Object(m) => Value::Object(m.iter().map(|(k, val)| (journal::scrubbed_line(k), scrub_value(val))).collect()),
-        other => other.clone(),
+#[derive(Default)]
+struct ObjectFields {
+    keys: HashSet<String>,
+    base64: bool,
+    data: Vec<Range<usize>>,
+}
+
+impl ObjectFields {
+    fn unique_key(&mut self, key: &str) -> String {
+        let mut candidate = key.to_owned();
+        let mut suffix = 2;
+        while !self.keys.insert(candidate.clone()) {
+            candidate = format!("{key} ({suffix})");
+            suffix += 1;
+        }
+        candidate
+    }
+
+    fn omit_picture(self, out: &mut String) {
+        if self.base64 {
+            let picture = encode_string(PICTURE);
+            for data in self.data.into_iter().rev() {
+                out.replace_range(data, &picture);
+            }
+        }
+    }
+}
+
+fn encode_string(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_default()
+}
+
+/// Find the closing quote in the text after an opening quote, skipping escapes.
+fn quote_end(text: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (i, byte) in text.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Skip one complete field value. A malformed or cut value consumes the remaining text.
+fn value_end(text: &str) -> usize {
+    let mut values = serde_json::Deserializer::from_str(text).into_iter::<serde::de::IgnoredAny>();
+    if matches!(values.next(), Some(Ok(_))) { values.byte_offset() } else { text.len() }
+}
+
+/// Decode a quoted string before scrubbing its contents, then restore the enclosing escapes.
+/// If a cut interrupted an escape and it cannot be decoded, omit that string.
+fn scrub_string(string: &str, closed: bool) -> String {
+    let content = &string[1..string.len() - usize::from(closed)];
+    let decoded;
+    let plain = if !content.contains('\\') {
+        content
+    } else {
+        let encoded = if closed { string.to_string() } else { format!("{string}\"") };
+        let Ok(text) = serde_json::from_str::<String>(&encoded) else {
+            return encode_string("(redacted)");
+        };
+        decoded = text;
+        &decoded
+    };
+    let scrubbed = scrub(plain);
+    if scrubbed == plain {
+        string.to_string()
+    } else {
+        let mut out = encode_string(&scrubbed);
+        if !closed {
+            out.pop();
+        }
+        out
     }
 }
 
 /// `input` as readable JSON, with secret-named fields and credential-looking text hidden.
 pub fn scrub_json(input: &Value) -> String {
-    serde_json::to_string_pretty(&scrub_value(&journal::redacted(input))).unwrap_or_default()
+    scrub(&serde_json::to_string_pretty(input).unwrap_or_default())
 }
 
-/// What the raw stream shows of a request's body: readable JSON with secret-named fields and
-/// credential-looking text hidden, in the history's tool arguments and results too, and pictures
-/// left out. The headers, where the API key goes, are never part of it.
+/// What the raw stream shows of a request's body. The headers are never part of it.
 pub fn request_text(body: &Value) -> String {
-    let mut out = serde_json::to_string_pretty(&request_value(&journal::redacted(body))).unwrap_or_default();
+    let mut out = scrub_json(body);
     // The entry cuts it to size; this only bounds what waits to be recorded.
     cut_to(&mut out, REQUEST_BYTES.saturating_mul(2));
     out
-}
-
-/// `v` with each string scrubbed (as JSON where it is JSON) and each picture's data left out.
-fn request_value(v: &Value) -> Value {
-    match v {
-        Value::String(s) if s.starts_with("data:") && s.contains(";base64,") => Value::String(PICTURE.into()),
-        Value::String(s) => Value::String(scrub(s)),
-        Value::Array(a) => Value::Array(a.iter().map(request_value).collect()),
-        Value::Object(m) => {
-            let base64 = m.get("type").and_then(Value::as_str) == Some("base64");
-            let field = |k: &str, val: &Value| if base64 && k == "data" { Value::String(PICTURE.into()) } else { request_value(val) };
-            Value::Object(m.iter().map(|(k, val)| (journal::scrubbed_line(k), field(k, val))).collect())
-        }
-        other => other.clone(),
-    }
 }
 
 /// `text` cut to at most `max` bytes at a character boundary; true when it was cut.
@@ -206,6 +324,7 @@ pub struct RawLog {
     bytes: usize,
     /// How much of `bytes` is requests.
     request_bytes: usize,
+    request_count: usize,
     dropped: u64,
     /// How many of `dropped` were requests.
     dropped_requests: u64,
@@ -223,6 +342,7 @@ impl RawLog {
             entries: VecDeque::new(),
             bytes: 0,
             request_bytes: 0,
+            request_count: 0,
             dropped: 0,
             dropped_requests: 0,
             next_seq: 0,
@@ -367,7 +487,7 @@ impl RawLog {
             entry.text = text;
             entry.cut = cut;
         }
-        self.trim();
+        self.trim(false);
     }
 
     fn close_reply(&mut self) {
@@ -379,47 +499,36 @@ impl RawLog {
         let request = kind == RawKind::Request;
         let (text, cut) = kept(text, if request { REQUEST_BYTES } else { ENTRY_BYTES });
         if request {
-            self.request_bytes = self.request_bytes.saturating_add(text.len());
+            self.request_bytes += text.len();
+            self.request_count += 1;
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let at_ms = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.bytes = self.bytes.saturating_add(text.len());
         self.entries.push_back(RawEntry { seq, at_ms, kind, tool, call_id, ok: None, text, cut });
-        self.trim();
+        self.trim(request);
         seq
     }
 
-    /// Let entries go until the record is within its caps. What is over a cap is paid by entries
-    /// that count against it, oldest first, and the newest entry always stays. Requests and the
-    /// rest have byte caps of their own; past [`AGENT_ENTRIES`], requests go while they are most
-    /// of the entries. So neither pushes out the other.
-    fn trim(&mut self) {
-        while self.bytes.saturating_sub(self.request_bytes) > AGENT_BYTES && self.let_oldest_go(false) {}
-        while self.request_bytes > REQUESTS_BYTES && self.let_oldest_go(true) {}
-        while self.entries.len() > AGENT_ENTRIES {
-            let requests = self.entries.iter().filter(|e| e.kind == RawKind::Request).count();
-            if !self.let_oldest_go(requests > self.entries.len() / 2) {
-                break;
-            }
+    /// Each class pays for its own caps, oldest first.
+    fn trim(&mut self, request: bool) {
+        while if request {
+            self.request_bytes > REQUESTS_BYTES || self.request_count > REQUESTS_ENTRIES
+        } else {
+            self.bytes - self.request_bytes > AGENT_BYTES || self.entries.len() - self.request_count > AGENT_ENTRIES
+        } {
+            let Some(i) = self.entries.iter().position(|e| (e.kind == RawKind::Request) == request) else { break };
+            self.let_go(i);
         }
-    }
-
-    /// Let go of the oldest request, or of the oldest other entry, unless it is the newest entry.
-    fn let_oldest_go(&mut self, request: bool) -> bool {
-        let older = self.entries.len().saturating_sub(1);
-        let Some(i) = self.entries.iter().take(older).position(|e| (e.kind == RawKind::Request) == request) else {
-            return false;
-        };
-        self.let_go(i);
-        true
     }
 
     fn let_go(&mut self, i: usize) {
         let Some(old) = self.entries.remove(i) else { return };
         self.bytes = self.bytes.saturating_sub(old.text.len());
         if old.kind == RawKind::Request {
-            self.request_bytes = self.request_bytes.saturating_sub(old.text.len());
+            self.request_bytes -= old.text.len();
+            self.request_count -= 1;
             self.dropped_requests = self.dropped_requests.saturating_add(1);
         }
         self.dropped = self.dropped.saturating_add(1);
@@ -679,6 +788,79 @@ mod tests {
         ]}]}));
         assert!(!text.contains("QUJDREVG") && !text.contains("R0hJSktM"), "{text}");
         assert!(text.contains("what is this"), "{text}");
+    }
+
+    #[test]
+    fn compacted_and_wrapped_results_are_scrubbed_in_a_request() {
+        let compact_marker = "synthetic-compact-value";
+        let result = json!({"password": format!("{compact_marker}{}", "q".repeat(ENTRY_BYTES))});
+        let (preview, _, _) = crate::agent::compact(&craft_anything_engine::ToolOutput::Value(result));
+        assert!(preview.contains("[truncated:"));
+        let prose = "The token and password words are ordinary here.";
+        let wrapped = json!(json!({"password": ["synthetic-wrapped-value"], "note": prose}).to_string()).to_string();
+        let prefixed = r#"Observation: {"pass\u0077ord":{"note":"synthetic-prefixed-value"},"note":"keep the observation"}"#;
+        let text = request_text(&json!({"messages": [
+            {"content": format!("Observation: {preview}")}, {"content": wrapped}, {"content": prefixed}
+        ]}));
+        for marker in [compact_marker, "synthetic-wrapped-value", "synthetic-prefixed-value"] {
+            assert!(!text.contains(marker), "request retained {marker}");
+        }
+        assert!(text.contains("keep the observation") && text.contains(prose));
+    }
+
+    #[test]
+    fn cut_secret_values_are_scrubbed_in_a_result_and_a_streamed_reply() {
+        let marker = "synthetic-cut-value";
+        let result = format!(r#"Observation: {{"password":[{{"note":"{marker}{}"}}]}}"#, "q".repeat(ENTRY_BYTES * 3));
+        let reply = format!(r#"Observation: {{"token":"{marker}"#);
+        let mut log = RawLog::new("Claude");
+        log.record(&[AgentEvent::Raw { kind: RawKind::ToolResult, call_id: None, text: result }, delta(&reply)]);
+        assert!(log.entries().next().unwrap().cut);
+        for entry in log.entries() {
+            assert!(!entry.text.contains(marker), "{:?} retained the synthetic value", entry.kind);
+            assert!(entry.text.contains("Observation"));
+        }
+    }
+
+    #[test]
+    fn a_request_leaves_the_message_entry_budget_available() {
+        let mut log = RawLog::new("Claude");
+        for _ in 0..AGENT_ENTRIES {
+            log.record_sent("message");
+        }
+        log.record(&[AgentEvent::Raw { kind: RawKind::Request, call_id: None, text: "request".into() }]);
+        assert_eq!(log.entries().filter(|e| e.kind == RawKind::Sent).count(), AGENT_ENTRIES);
+        assert!(log.entries().any(|e| e.kind == RawKind::Request));
+        assert_eq!(log.dropped(), 0);
+    }
+
+    #[test]
+    fn a_requests_json_text_leaves_its_pictures_out() {
+        let nested = json!({
+            "url": "data:image/png;base64,QUJDREVG",
+            "source": {"data": "R0hJSktM", "type": "base64"},
+            "note": "keep me"
+        });
+        let text = request_text(&json!({"content": nested.to_string()}));
+        for data in ["QUJDREVG", "R0hJSktM"] {
+            assert!(!text.contains(data), "request retained picture data {data}");
+        }
+        assert!(text.contains("keep me"));
+    }
+
+    #[test]
+    fn keys_that_scrub_to_the_same_name_keep_both_values() {
+        let first = "ghp_FAKEAUDIT000000001";
+        let second = "ghp_FAKEAUDIT000000002";
+        let text = request_text(&json!({"content": json!({first: "first value", second: "second value"}).to_string()}));
+        let body: Value = serde_json::from_str(&text).unwrap();
+        let nested: Value = serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
+        let fields = nested.as_object().unwrap();
+        assert_eq!(fields.len(), 2);
+        for value in ["first value", "second value"] {
+            assert!(fields.values().any(|v| v == value));
+        }
+        assert!(!text.contains(first) && !text.contains(second));
     }
 
     #[test]
