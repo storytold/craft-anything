@@ -144,12 +144,31 @@ pub(super) struct FeedLog {
     activity: Arc<Activity>,
     log: ActivityFile,
     pending_plans: HashMap<String, Vec<PlanStep>>,
+    inbox: Inbox,
+    pending_decisions: Vec<Request>,
 }
 
 impl FeedLog {
     pub(super) fn open(ws: &Workspace) -> FeedLog {
         let activity = Arc::new(Activity::new(vec![ws.app_dir(), ws.root.clone()]));
-        FeedLog { root: ws.root.clone(), feed: load_for_write(ws), saved_at: None, activity, log: ActivityFile::new(&ws.root), pending_plans: HashMap::new() }
+        let mut log = FeedLog {
+            root: ws.root.clone(),
+            feed: load_for_write(ws),
+            saved_at: None,
+            activity,
+            log: ActivityFile::new(&ws.root),
+            pending_plans: HashMap::new(),
+            inbox: Inbox::new(ws.inbox_dir()),
+            pending_decisions: Vec::new(),
+        };
+        // Records already present before the builder starts belong in history only.
+        for decision in log.inbox.decisions() {
+            log.fold(&RunEvent::Ask(decision));
+        }
+        if !log.pending_decisions.is_empty() {
+            log.save(true);
+        }
+        log
     }
 
     pub(super) fn activity(&self) -> Arc<Activity> {
@@ -159,8 +178,29 @@ impl FeedLog {
     pub(super) fn record(&mut self, e: &RunEvent) {
         let lines = self.activity.record(e);
         self.log.append(&lines, &self.activity);
-        apply(&mut self.feed, e);
+        self.fold(e);
         self.save(matches!(e, RunEvent::Finished { .. }));
+    }
+
+    fn fold(&mut self, e: &RunEvent) {
+        apply(&mut self.feed, e);
+        if let RunEvent::Ask(request) = e
+            && request.decided.is_some()
+        {
+            self.pending_decisions.push(request.clone());
+        }
+    }
+
+    pub(super) fn has_request(&self, id: &str) -> bool {
+        self.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == id))
+    }
+
+    fn acknowledge_saved_decisions(&mut self) {
+        self.pending_decisions.retain(|decision| {
+            let saved =
+                self.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer, .. } if request == decision && *answer == decision.decided));
+            !saved || !self.inbox.acknowledge_decision(&decision.id)
+        });
     }
 
     /// Publish an accepted MCP checklist to both the saved feed and live subscribers.
@@ -234,6 +274,7 @@ impl FeedLog {
             return Err(error);
         }
         self.feed = candidate;
+        self.acknowledge_saved_decisions();
         self.saved_at = Some(std::time::Instant::now());
         Ok(())
     }
@@ -262,6 +303,8 @@ impl FeedLog {
                 // later build failure, which `apply(Finished)` must still report.
                 self.feed.insert(0, FeedItem::Error { message: e.message, remediation: e.remediation, log: None });
             }
+        } else {
+            self.acknowledge_saved_decisions();
         }
         self.saved_at = Some(std::time::Instant::now());
     }

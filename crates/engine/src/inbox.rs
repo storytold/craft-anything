@@ -136,8 +136,9 @@ pub fn next_counter() -> u64 {
 const DECIDED: &str = "decided";
 
 fn new_request(kind: RequestKind, title: &str, detail: &str, choices: Vec<String>, allow_text: bool, action: Option<String>) -> Request {
-    let id = format!("{}-{}-{}", now_ms(), std::process::id(), next_counter());
-    Request { id, kind, title: title.to_string(), detail: detail.to_string(), choices, allow_text, action, created_ms: now_ms(), decided: None }
+    let created_ms = now_ms();
+    let id = format!("{created_ms}-{}-{}", std::process::id(), next_counter());
+    Request { id, kind, title: title.to_string(), detail: detail.to_string(), choices, allow_text, action, created_ms, decided: None }
 }
 
 fn request_bytes(request: &Request) -> Result<Vec<u8>, ToolError> {
@@ -368,21 +369,32 @@ impl Inbox {
         craft_anything_platform::fs::write_atomic_private(&dir.join(format!("{}.json", req.id)), &request_bytes(&req)?)
     }
 
-    /// The builder's decisions not shown yet, oldest first; each is handed out once.
-    pub fn take_decisions(&self) -> Vec<Request> {
+    /// The builder's decisions awaiting confirmation from the feed, oldest first.
+    pub fn decisions(&self) -> Vec<Request> {
         let Ok(rd) = std::fs::read_dir(self.dir.join(DECIDED)) else { return Vec::new() };
         let mut out: Vec<Request> = rd
             .flatten()
-            .filter(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).is_some_and(valid_id))
-            .filter_map(|e| {
-                let bytes = craft_anything_platform::fs::read_file_capped(&e.path(), MAX_REQUEST_BYTES).ok()?;
-                let request = serde_json::from_slice::<Request>(&bytes).ok().filter(|r| r.decided.is_some())?;
-                std::fs::remove_file(e.path()).ok()?;
-                Some(request)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let id = name.to_str()?.strip_suffix(".json").filter(|id| valid_id(id))?;
+                let bytes = craft_anything_platform::fs::read_file_capped(&entry.path(), MAX_REQUEST_BYTES).ok()?;
+                serde_json::from_slice::<Request>(&bytes).ok().filter(|request| {
+                    request.id == id && request.kind == RequestKind::Question && request.decided.as_deref().is_some_and(|choice| !choice.trim().is_empty())
+                })
             })
             .collect();
-        out.sort_by_key(|r| r.created_ms);
+        let counter = |r: &Request| r.id.rsplit_once('-').and_then(|(_, n)| n.parse::<u64>().ok());
+        out.sort_by(|a, b| (a.created_ms, counter(a), &a.id).cmp(&(b.created_ms, counter(b), &b.id)));
         out
+    }
+
+    /// Acknowledge a decision whose card is saved in the feed.
+    pub fn acknowledge_decision(&self, id: &str) -> bool {
+        valid_id(id)
+            && match std::fs::remove_file(self.dir.join(DECIDED).join(format!("{id}.json"))) {
+                Ok(()) => true,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            }
     }
 
     /// The kind of a request still in the inbox, or `None` once it has ended (taken by the build,

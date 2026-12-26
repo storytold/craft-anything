@@ -14,7 +14,7 @@
 //! person or answered with "decide yourself", as the project chooses (`Manifest::questions`), else the app (`Settings::questions`,
 //! which follows Auto mode until the person picks).
 
-use crate::inbox::{Inbox, InboxDir, RequestKind};
+use crate::inbox::{Inbox, InboxDir, Request, RequestKind};
 use crate::tool::{Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use crate::workspace::{ActionKind, Approval, Questions, Workspace};
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -133,6 +133,24 @@ pub struct AskParams {
     pub my_choice: String,
 }
 
+impl AskParams {
+    fn offered_choices(&self) -> Vec<String> {
+        self.choices.iter().map(|c| c.trim().chars().take(120).collect::<String>()).filter(|c| !c.is_empty()).take(6).collect()
+    }
+
+    fn builder_choice(&self) -> String {
+        self.my_choice.trim().chars().take(120).collect()
+    }
+
+    /// Match a queued decision to the tool input using the same normalization as the writer.
+    pub fn matches_decision(&self, request: &Request) -> bool {
+        request.title == self.question.trim()
+            && request.detail == self.context.trim()
+            && request.decided.as_deref() == Some(self.builder_choice().as_str())
+            && request.choices == self.offered_choices()
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -143,14 +161,14 @@ fn core_person_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     if question.is_empty() || question.len() > 2000 {
         return Err(ToolError::invalid("question must be 1..=2000 characters"));
     }
-    let choices: Vec<String> = p.choices.iter().map(|c| c.trim().chars().take(120).collect::<String>()).filter(|c| !c.is_empty()).take(6).collect();
+    let choices = p.offered_choices();
     let inbox = inbox(ctx);
     let project = inbox.as_ref().and_then(workspace_of);
     if ctx.session.settings.questions_in(project.as_ref().map(|w| &w.manifest)) == Questions::Decide {
         let mut note = DECIDE_ANSWER.to_string();
         // A project's run shows the question and the choice as an answered card.
         if let Some(inbox) = inbox.as_ref().filter(|_| project.is_some()) {
-            let choice: String = p.my_choice.trim().chars().take(120).collect();
+            let choice = p.builder_choice();
             if choice.is_empty() {
                 note.push_str(" Also call core_person_ask again with your choice in my_choice, so they see it as an answered card.");
             } else {
