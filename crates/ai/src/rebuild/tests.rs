@@ -1885,6 +1885,44 @@ fn an_api_backend_builds_with_the_build_tools() {
 }
 
 #[test]
+fn a_question_the_builder_decides_shows_as_an_answered_card() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+    use crate::model::{Block, StopReason};
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+    ws.manifest.questions = Some(craft_anything_engine::workspace::Questions::Decide);
+    ws.save().unwrap();
+    let mut w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    // The model asks, then says what it chose.
+    let ask = Block::ToolUse {
+        id: "q".into(),
+        name: "core_person_ask".into(),
+        input: serde_json::json!({"question": "Light or dark?", "choices": ["Light", "Dark"], "my_choice": "Dark"}),
+    };
+    let script = Scripted {
+        turns: std::collections::VecDeque::from([
+            turn(vec![ask], StopReason::ToolUse),
+            turn(vec![Block::Text { text: "I decided: dark.".into() }], StopReason::EndTurn),
+        ]),
+        seen: Arc::default(),
+    };
+    let slot =
+        ModelSlot { name: "Scripted".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+    let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core]);
+    let mut api = ApiConversation::start_with(Arc::new(EngineHost(w.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
+    w.turn(&mut ws, &mut api, "Build it.", true, None).unwrap();
+
+    let feed = w.feed.lock().unwrap_or_else(PoisonError::into_inner);
+    let card =
+        feed.items().iter().position(|i| matches!(i, feed::FeedItem::Ask { request, answer: Some(a), .. } if request.title == "Light or dark?" && a == "Dark"));
+    let words = feed.items().iter().position(|i| matches!(i, feed::FeedItem::Agent { text, .. } if text.contains("I decided")));
+    assert!(card.is_some() && card < words, "the choice is on a card before the builder's words: {:?}", feed.items());
+    assert!(w.inbox.pending().is_empty(), "nothing waits for the person");
+}
+
+#[test]
 fn the_builder_is_an_agent_app_first_then_any_ai_backend() {
     let none = crate::AiConfig::default();
     assert!(builder_backend(&none, None).unwrap_err().message.contains("API key"));

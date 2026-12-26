@@ -2221,6 +2221,10 @@ impl Worker {
                 // A saved session that isn't on this computer isn't the build failing: the turn
                 // starts a new one (or, with nothing to start it from, the run's error says why).
                 if !(matches!(&shown, AgentEvent::Error { .. }) && agent.session_lost()) {
+                    // A decided question's card goes right after its call, before the agent goes on.
+                    if done || matches!(shown, AgentEvent::ToolFinished { .. }) {
+                        self.relay_decisions();
+                    }
                     self.emit(RunEvent::Agent(shown));
                 }
                 if done {
@@ -2337,7 +2341,15 @@ impl Worker {
         Ok(())
     }
 
+    /// Questions the builder decided itself join the feed, already answered.
+    fn relay_decisions(&mut self) {
+        for r in self.inbox.take_decisions() {
+            self.emit(RunEvent::Ask(r));
+        }
+    }
+
     fn relay_inbox(&mut self) {
+        self.relay_decisions();
         for r in self.inbox.pending() {
             if self.seen.insert(r.id.clone()) {
                 self.emit(RunEvent::Ask(r));

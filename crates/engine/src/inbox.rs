@@ -57,7 +57,7 @@ pub enum RequestKind {
     Approval,
 }
 
-/// Something waiting for the person.
+/// Something waiting for the person, or a question the builder decided itself (`decided`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub id: String,
@@ -77,6 +77,9 @@ pub struct Request {
     #[serde(default)]
     pub action: Option<String>,
     pub created_ms: u64,
+    /// The builder's own choice on a question it didn't ask the person: shown, never waited on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<String>,
 }
 
 /// The person's answer.
@@ -127,6 +130,23 @@ pub fn now_ms() -> u64 {
 /// two are made in the same millisecond (or a name was just freed by deletion).
 pub fn next_counter() -> u64 {
     COUNTER.fetch_add(1, Ordering::SeqCst)
+}
+
+/// The folder in the inbox for questions the builder decided itself, until a run shows them.
+const DECIDED: &str = "decided";
+
+fn new_request(kind: RequestKind, title: &str, detail: &str, choices: Vec<String>, allow_text: bool, action: Option<String>) -> Request {
+    let id = format!("{}-{}-{}", now_ms(), std::process::id(), next_counter());
+    Request { id, kind, title: title.to_string(), detail: detail.to_string(), choices, allow_text, action, created_ms: now_ms(), decided: None }
+}
+
+fn request_bytes(request: &Request) -> Result<Vec<u8>, ToolError> {
+    let bytes = serde_json::to_vec_pretty(request).map_err(|e| ToolError::internal(e.to_string()))?;
+    if bytes.len() as u64 > MAX_REQUEST_BYTES {
+        return Err(ToolError::new(ErrorCode::OverLimit, "This question is too large to keep in the inbox.")
+            .with_remediation("Shorten its question, context or choices before asking again."));
+    }
+    Ok(bytes)
 }
 
 /// Ids are `[0-9a-z-]` only, so they are always safe as file names.
@@ -334,16 +354,35 @@ impl Inbox {
         action: Option<String>,
     ) -> Result<String, ToolError> {
         std::fs::create_dir_all(&self.dir).map_err(|e| ToolError::io(self.dir.display(), e))?;
-        let n = next_counter();
-        let id = format!("{}-{}-{n}", now_ms(), std::process::id());
-        let req = Request { id: id.clone(), kind, title: title.to_string(), detail: detail.to_string(), choices, allow_text, action, created_ms: now_ms() };
-        let bytes = serde_json::to_vec_pretty(&req).map_err(|e| ToolError::internal(e.to_string()))?;
-        if bytes.len() as u64 > MAX_REQUEST_BYTES {
-            return Err(ToolError::new(ErrorCode::OverLimit, "This question is too large to keep in the inbox.")
-                .with_remediation("Shorten its question, context or choices before asking again."));
-        }
-        craft_anything_platform::fs::write_atomic_private(&self.path(&id, "request")?, &bytes)?;
-        Ok(id)
+        let req = new_request(kind, title, detail, choices, allow_text, action);
+        craft_anything_platform::fs::write_atomic_private(&self.path(&req.id, "request")?, &request_bytes(&req)?)?;
+        Ok(req.id)
+    }
+
+    /// Keep a question the builder decided itself, for the run to show as already answered.
+    pub(crate) fn record_decision(&self, title: &str, detail: &str, choices: Vec<String>, choice: String) -> Result<(), ToolError> {
+        let dir = self.dir.join(DECIDED);
+        std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        let mut req = new_request(RequestKind::Question, title, detail, choices, false, None);
+        req.decided = Some(choice);
+        craft_anything_platform::fs::write_atomic_private(&dir.join(format!("{}.json", req.id)), &request_bytes(&req)?)
+    }
+
+    /// The builder's decisions not shown yet, oldest first; each is handed out once.
+    pub fn take_decisions(&self) -> Vec<Request> {
+        let Ok(rd) = std::fs::read_dir(self.dir.join(DECIDED)) else { return Vec::new() };
+        let mut out: Vec<Request> = rd
+            .flatten()
+            .filter(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".json")).is_some_and(valid_id))
+            .filter_map(|e| {
+                let bytes = craft_anything_platform::fs::read_file_capped(&e.path(), MAX_REQUEST_BYTES).ok()?;
+                let request = serde_json::from_slice::<Request>(&bytes).ok().filter(|r| r.decided.is_some())?;
+                std::fs::remove_file(e.path()).ok()?;
+                Some(request)
+            })
+            .collect();
+        out.sort_by_key(|r| r.created_ms);
+        out
     }
 
     /// The kind of a request still in the inbox, or `None` once it has ended (taken by the build,

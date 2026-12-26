@@ -2441,8 +2441,11 @@ Gaps found while using the app for real projects.
       Needs a pure-Rust decoder for the codecs these files carry (H.264, HEVC, VP8/VP9, AV1)
       under an allowed licence (craft-contrib `standards/licences.md`) and no new external
       program; none was found, so the builder gets only the file and its path today
-- [ ] When the builder decides a question, show the question and its choice as an answered card
-      in the feed (the run sees only the tool call today; the builder's words say what it chose)
+- [x] When the builder decides a question, show the question and its choice as an answered card
+      in the feed: `core_person_ask` takes the builder's pick as `my_choice`, and the run shows it,
+      in the app and the CLI. A builder that leaves it out is reminded once by the tool's answer,
+      and its words are then the only record
+      — claimed: lcasarin-maker, branch feature/r2.9-builder-decision-cards
 - [x] A question's own cost: a forked Claude Code session reports the whole session's running
       total, so a forked answer shows none; count questions in the project's usage — a question's
       cost is what its total added since the builder's last turn, unknown without a kept total;

@@ -205,6 +205,10 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                     end_line(io, &mut line_open);
                     outln!(io, "  + {shown}");
                 }
+                RunEvent::Ask(r) if r.decided.is_some() => {
+                    end_line(io, &mut line_open);
+                    outln!(io, "  ? {}\n    The builder decided: {}", r.title, r.decided.unwrap_or_default());
+                }
                 RunEvent::Ask(r) => {
                     end_line(io, &mut line_open);
                     let answer = if a.unattended { auto_answer(io, &r) } else { prompt_answer(io, &cli.context, &r) };

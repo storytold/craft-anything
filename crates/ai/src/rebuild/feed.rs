@@ -66,7 +66,8 @@ pub fn apply(feed: &mut Vec<FeedItem>, e: &RunEvent) {
             // An answer worker may have persisted this request before the relay emits it.
             // Keep that row's answer and delivery identity instead of reviving the question.
             if !feed.iter().any(|item| matches!(item, FeedItem::Ask { request, .. } if request.id == r.id)) {
-                feed.push(FeedItem::Ask { request: r.clone(), answer: None, submission: None });
+                end_stream(feed);
+                feed.push(FeedItem::Ask { request: r.clone(), answer: r.decided.clone(), submission: None });
             }
         }
         RunEvent::Checked(c) => feed.push(FeedItem::Check(c.clone())),

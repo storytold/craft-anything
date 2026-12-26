@@ -693,7 +693,7 @@ impl CraftApp {
                 }
             }
             // The run saves its usage at each agent turn and when it ends; read it again then.
-            if matches!(e, RunEvent::Ask(_)) {
+            if matches!(e, RunEvent::Ask(r) if r.decided.is_none()) {
                 self.asking.insert(root.clone());
                 self.attention = true;
                 self.notices.push(trf("{name}: the builder has a question for you.", &[("name", &folder_name(root))]));
@@ -2529,7 +2529,14 @@ fn ask_card(app: &mut CraftApp, ui: &mut Ui, r: &Request, answered: Option<&str>
         }
         ui.add_space(theme::space::SM);
         if let Some(a) = answered {
-            ui.label(RichText::new(trf("You answered: {a}", &[("a", a)])).color(t.text_faint));
+            let line = match r.decided {
+                Some(_) => trf("The builder decided: {a}", &[("a", a)]),
+                None => trf("You answered: {a}", &[("a", a)]),
+            };
+            ui.label(RichText::new(line).color(t.text_faint));
+            if r.decided.is_some() {
+                ui.label(RichText::new(tr("Send a message if you want something else.")).color(t.text_faint).size(theme::CAPTION));
+            }
             return;
         }
         if app.workspace.as_ref().is_some_and(|ws| app.conversation_jobs.answers.contains_key(&(ws.root.clone(), r.id.clone()))) {
