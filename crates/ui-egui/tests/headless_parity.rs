@@ -296,7 +296,13 @@ fn is_method_row(ui: &str) -> bool {
 
 /// Every tool the shipped apps have: the engine's plus the AI and setup layers' (as `Engine::shared`).
 fn registry() -> Registry {
-    Registry::new(craft_anything_engine::tools::all().into_iter().chain(craft_anything_ai::tools()).chain(craft_anything_setup::tools::specs()).collect())
+    Registry::new(
+        craft_anything_engine::tools::all()
+            .into_iter()
+            .chain(craft_anything_ai::tools())
+            .chain(craft_anything_setup::tools::specs::<craft_anything_ai::AiConfig>())
+            .collect(),
+    )
 }
 
 #[test]

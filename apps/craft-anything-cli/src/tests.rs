@@ -336,6 +336,55 @@ fn setup_doctor_and_uninstall_work_on_the_given_home() {
     assert_eq!(json(&invoke_in(&cx, &["uninstall"]))["status"], "nothing_to_remove");
 }
 
+/// `setup` and `doctor` read the Hermes AIs of the given settings folder and the Hermes profile of
+/// the given home, and the clash warning goes to the run's own stderr (#2840).
+#[test]
+fn setup_and_doctor_read_the_hermes_ais_of_the_given_context() {
+    let (dir, cx) = sandbox();
+    let config = dir.path().join("config");
+    let yaml = dir.path().join("home/.hermes/config.yaml");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(yaml.parent().unwrap()).unwrap();
+    let entry = || std::fs::read_to_string(&yaml).unwrap_or_default().contains("craft-anything-cli");
+    let ai = |name: &str, acp: bool| format!("[[ai.backends]]\nname = \"{name}\"\nkind = \"agent_cli\"\nmodel = \"hermes\"\nacp = {acp}\n\n");
+    let setup = ["--format", "text", "setup", "--yes", "--no-skill", "--client", "hermes"];
+
+    std::fs::write(config.join("config.toml"), ai("Live", true) + &ai("Batch", false)).unwrap();
+    let clash = invoke_in(&cx, &setup);
+    assert_eq!(clash.code, 0, "{}", clash.err);
+    assert!(entry(), "the one-shot AI keeps its server");
+    assert!(clash.err.contains("warning: ") && clash.err.contains("\"Live\"") && clash.err.contains("\"Batch\""), "{}", clash.err);
+    let doctor = json(&invoke_in(&cx, &["doctor", "--client", "hermes"]));
+    assert!(doctor["checks"].as_array().is_some_and(|c| c.iter().any(|c| c["name"] == "ai:hermes-profile" && c["status"] == "warn")), "{doctor}");
+
+    std::fs::write(config.join("config.toml"), ai("Live", true)).unwrap();
+    let removed = invoke_in(&cx, &setup);
+    assert_eq!((removed.code, removed.err.as_str()), (0, ""));
+    assert!(!entry(), "ACP sessions get the server from Craft");
+    assert!(removed.out.contains("so it is removed"), "{}", removed.out);
+}
+
+/// `setup` removes the Hermes entry only for an AI that Craft itself runs as Hermes over ACP (#2862
+/// review): a known agent keeps its name whatever its command is, and settings that Craft can't read
+/// give no AIs.
+#[test]
+fn setup_keeps_the_hermes_entry_when_craft_runs_no_hermes_over_acp() {
+    let (dir, cx) = sandbox();
+    let config = dir.path().join("config");
+    let yaml = dir.path().join("home/.hermes/config.yaml");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::create_dir_all(yaml.parent().unwrap()).unwrap();
+    let kept = |ai: &str| {
+        std::fs::write(config.join("config.toml"), format!("[[ai.backends]]\nname = \"A\"\nkind = \"agent_cli\"\nacp = true\n{ai}")).unwrap();
+        let run = invoke_in(&cx, &["--format", "text", "setup", "--yes", "--no-skill", "--client", "hermes"]);
+        assert_eq!(run.code, 0, "{}", run.err);
+        std::fs::read_to_string(&yaml).unwrap_or_default().contains("craft-anything-cli")
+    };
+    assert!(kept("model = \"codex\"\ncommand = \"/opt/bin/hermes\"\n"), "Craft runs this AI as Codex");
+    assert!(kept("model = \"hermes\"\nmax_turns = \"many\"\n"), "Craft reads these settings as no AIs");
+    assert!(!kept("model = \"some/model\"\ncommand = \"/opt/bin/hermes\"\n"), "Craft runs this AI as Hermes over ACP");
+}
+
 #[test]
 fn the_default_context_is_this_computers() {
     let cx = crate::Context::default();
