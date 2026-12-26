@@ -6,7 +6,7 @@ use crate::i18n::{tr, trf};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, icons, widgets};
 use craft_anything_ai::AgentEvent;
-use craft_anything_ai::raw::{RawEntry, RawFilter, RawKind, RawStreams};
+use craft_anything_ai::raw::{RawEntry, RawFilter, RawKind, RawLog, RawStreams};
 use craft_anything_ai::rebuild::RunEvent;
 use egui::{RichText, Ui};
 use std::path::{Path, PathBuf};
@@ -124,8 +124,8 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         about.push_str(&trf("showing the newest {n}", &[("n", &SHOWN_ENTRIES.to_string())]));
     }
     ui.label(RichText::new(about).color(t.text_faint).size(theme::CAPTION));
-    if requests && !log.entries().any(|e| e.kind == RawKind::Request) {
-        ui.label(RichText::new(tr("No request recorded. Coding agent programs don't show what they send.")).color(t.text_faint).size(theme::CAPTION));
+    if requests && let Some(notice) = request_notice(log) {
+        ui.label(RichText::new(notice).color(t.text_faint).size(theme::CAPTION));
     }
     ui.add_space(theme::space::XS);
     egui::ScrollArea::vertical().id_salt(("raw", &current)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
@@ -185,6 +185,19 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
     ui.add_space(theme::space::XS);
 }
 
+/// What the Requests filter says of requests it can't show: that older ones were let go, or that
+/// none was ever recorded.
+fn request_notice(log: &RawLog) -> Option<String> {
+    let let_go = log.dropped_requests();
+    if let_go > 0 {
+        Some(trf("{n} older requests let go", &[("n", &let_go.to_string())]))
+    } else if !log.entries().any(|e| e.kind == RawKind::Request) {
+        Some(tr("No request recorded. Coding agent programs don't show what they send."))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +220,19 @@ mod tests {
         let texts = |root: &Path| raw.get(&build_agent(root)).map(|l| l.entries().map(|e| (e.kind, e.text.clone())).collect::<Vec<_>>()).unwrap_or_default();
         assert_eq!(texts(&a), vec![(RawKind::Sent, "make it faster".into()), (RawKind::Received, "Snake game.".into())]);
         assert_eq!(texts(&b), vec![(RawKind::Received, "Notes app.".into())]);
+    }
+
+    #[test]
+    fn the_requests_notice_tells_none_recorded_from_some_let_go() {
+        let mut log = RawLog::new("Claude");
+        let none = request_notice(&log);
+        assert!(none.is_some());
+        let request = AgentEvent::Raw { kind: RawKind::Request, call_id: None, text: "y ".repeat(craft_anything_ai::raw::REQUEST_BYTES / 2) };
+        log.record(std::slice::from_ref(&request));
+        assert_eq!(request_notice(&log), None);
+        log.record(&[request.clone(), request]);
+        let let_go = request_notice(&log);
+        assert!(let_go.is_some() && let_go != none, "{let_go:?}");
     }
 
     #[test]

@@ -23,10 +23,14 @@ pub struct ChatArgs {
     /// Plain-words answers.
     #[arg(long)]
     pub beginner: bool,
-    /// Print the raw stream instead of the answer: one JSON line per message, request, tool call,
-    /// tool result, summary or note, in order, with secrets hidden and long texts cut.
+    /// Print the raw stream instead of the answer: one JSON line per message, tool call, tool
+    /// result, summary or note, in order, with secrets hidden and long texts cut.
     #[arg(long)]
     pub raw: bool,
+    /// With --raw, also print each turn's request (system prompt, tool list, history), like the
+    /// Raw tab's Requests filter. Coding agent programs don't show what they send.
+    #[arg(long, requires = "raw")]
+    pub requests: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -179,7 +183,7 @@ pub fn chat(io: &mut Io<'_>, cli: &Cli, a: &ChatArgs) -> i32 {
         Err(e) => return fail(io, &e, cli.format()),
     };
     conv.send(&a.question);
-    let mut raw = a.raw.then(|| RawOut::new(io, a.backend.as_deref().unwrap_or("agent"), &a.question));
+    let mut raw = a.raw.then(|| RawOut::new(io, a.backend.as_deref().unwrap_or("agent"), &a.question, a.requests));
     // The raw stream is the output: nothing else goes to stdout.
     let jsonl = cli.format() == Format::Jsonl && raw.is_none();
     let quiet = raw.is_some();
@@ -212,7 +216,7 @@ pub fn chat(io: &mut Io<'_>, cli: &Cli, a: &ChatArgs) -> i32 {
                 }
                 continue;
             }
-            // A turn's request is long: it belongs to `--raw`, not to the events.
+            // A turn's request is long: it belongs to `--raw --requests`, not to the events.
             if jsonl && !matches!(ev, AgentEvent::Raw { kind: RawKind::Request, .. }) {
                 io.line(&serde_json::to_string(&ev).unwrap_or_default());
             }
@@ -275,21 +279,20 @@ struct RawOut {
     log: RawLog,
     /// The first entry not printed yet.
     next: u64,
-    /// Whether any turn's request was recorded.
+    /// Whether to print each turn's request (`--requests`).
     requests: bool,
 }
 
 impl RawOut {
-    fn new(io: &mut Io<'_>, agent: &str, question: &str) -> Self {
+    fn new(io: &mut Io<'_>, agent: &str, question: &str, requests: bool) -> Self {
         let mut log = RawLog::new(agent);
         log.record_sent(question);
-        let mut r = Self { log, next: 0, requests: false };
+        let mut r = Self { log, next: 0, requests };
         r.print(io, false);
         r
     }
 
     fn record(&mut self, io: &mut Io<'_>, events: &[AgentEvent]) {
-        self.requests |= events.iter().any(|e| matches!(e, AgentEvent::Raw { kind: RawKind::Request, .. }));
         self.log.record(events);
         self.print(io, false);
     }
@@ -297,7 +300,8 @@ impl RawOut {
     /// Print what's left, the reply still open included.
     fn finish(&mut self, io: &mut Io<'_>) {
         self.print(io, true);
-        if !self.requests {
+        // The newest request is never let go, so none here means none was recorded.
+        if self.requests && !self.log.entries().any(|e| e.kind == RawKind::Request) {
             errln!(io, "no request was recorded: nothing reached an AI service, or the AI is a coding agent program, which doesn't show what it sends");
         }
     }
@@ -310,7 +314,9 @@ impl RawOut {
             if Some(e.seq) == open {
                 break;
             }
-            io.line(&serde_json::to_string(e).unwrap_or_default());
+            if self.requests || e.kind != RawKind::Request {
+                io.line(&serde_json::to_string(e).unwrap_or_default());
+            }
             next = e.seq.saturating_add(1);
         }
         self.next = next;

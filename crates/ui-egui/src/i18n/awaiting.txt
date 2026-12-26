@@ -258,3 +258,4 @@ Show {n} more
 Show fewer
 Requests
 No request recorded. Coding agent programs don't show what they send.
+{n} older requests let go

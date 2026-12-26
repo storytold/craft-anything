@@ -3015,7 +3015,8 @@ Gaps found while using the app for real projects.
       it gets what their events carry (text, tool calls with input, a result's one-line summary);
       only the built-in API loop sends full results and summaries. Part of #547.
 - [x] The raw stream also keeps each turn's request as sent (system prompt, tool list, the
-      history), behind its own filter, so a turn's input tokens can be read. Part of #547.
+      history), behind its own filter (`chat --raw --requests` in the CLI), so a turn's input tokens
+      can be read. Part of #547.
       — #3328, claimed: lcasarin-maker, branch feature/r2.9-raw-stream-requests
 - [ ] A build's other agents (checker, extractor, questions about the build) and compare mode's two
       AIs get raw streams under their own names; today a build's agent events go to one

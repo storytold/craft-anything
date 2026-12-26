@@ -2720,13 +2720,19 @@ fn the_raw_stream_keeps_each_turns_request_with_secrets_hidden() {
     .unwrap();
     let mut conversation = h.start(Some("Local"), false).unwrap();
     conversation.send(&format!("my key is {TEXT_KEY}"));
-    let deadline = Instant::now() + Duration::from_secs(30);
     let mut events = Vec::new();
-    while conversation.is_busy() && Instant::now() < deadline {
+    while conversation.is_busy() {
         events.extend(conversation.poll());
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::yield_now();
     }
     events.extend(conversation.poll());
+    let sent_events: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Raw { kind: crate::raw::RawKind::Request, text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
 
     let mut log = crate::raw::RawLog::new("Local");
     log.record(&events);
@@ -2742,7 +2748,8 @@ fn the_raw_stream_keeps_each_turns_request_with_secrets_hidden() {
     let first = requests.first().unwrap();
     assert!(first.contains("\"system\"") && first.contains("core_session_show"), "system prompt and tool list: {first}");
     assert!(requests.last().unwrap().contains("\"tool\""), "the history");
-    for r in &requests {
+    assert_eq!(sent_events.len(), posts.len(), "one request event per turn: {events:?}");
+    for r in requests.iter().map(String::as_str).chain(sent_events) {
         for secret in [HEADER_KEY, TEXT_KEY, HISTORY_SECRET] {
             assert!(!r.contains(secret), "{secret} reached the raw stream: {r}");
         }

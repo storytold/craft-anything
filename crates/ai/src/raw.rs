@@ -131,13 +131,14 @@ pub fn scrub(text: &str) -> String {
     journal::scrubbed_line(text)
 }
 
-/// `v` with every string value scrubbed as a line. Depth is bounded by what `serde_json` parses
-/// (128 levels) and by the values the agent loop builds.
+/// `v` with every object key and string value scrubbed, a string that is itself JSON as JSON
+/// ([`scrub`] and this call each other). Depth stays small: what `serde_json` parses is bounded
+/// (128 levels), and each level of JSON inside a string doubles its escaping.
 fn scrub_value(v: &Value) -> Value {
     match v {
-        Value::String(s) => Value::String(journal::scrubbed_line(s)),
+        Value::String(s) => Value::String(scrub(s)),
         Value::Array(a) => Value::Array(a.iter().map(scrub_value).collect()),
-        Value::Object(m) => Value::Object(m.iter().map(|(k, val)| (k.clone(), scrub_value(val))).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, val)| (journal::scrubbed_line(k), scrub_value(val))).collect()),
         other => other.clone(),
     }
 }
@@ -166,7 +167,7 @@ fn request_value(v: &Value) -> Value {
         Value::Object(m) => {
             let base64 = m.get("type").and_then(Value::as_str) == Some("base64");
             let field = |k: &str, val: &Value| if base64 && k == "data" { Value::String(PICTURE.into()) } else { request_value(val) };
-            Value::Object(m.iter().map(|(k, val)| (k.clone(), field(k, val))).collect())
+            Value::Object(m.iter().map(|(k, val)| (journal::scrubbed_line(k), field(k, val))).collect())
         }
         other => other.clone(),
     }
@@ -206,6 +207,8 @@ pub struct RawLog {
     /// How much of `bytes` is requests.
     request_bytes: usize,
     dropped: u64,
+    /// How many of `dropped` were requests.
+    dropped_requests: u64,
     next_seq: u64,
     /// The reply being streamed: its entry's number and its text as received (unredacted, never
     /// shown or kept beyond this), scrubbed into the entry once per batch of events.
@@ -214,7 +217,17 @@ pub struct RawLog {
 
 impl RawLog {
     pub fn new(agent: &str) -> Self {
-        Self { agent: agent.to_string(), began: Instant::now(), entries: VecDeque::new(), bytes: 0, request_bytes: 0, dropped: 0, next_seq: 0, reply: None }
+        Self {
+            agent: agent.to_string(),
+            began: Instant::now(),
+            entries: VecDeque::new(),
+            bytes: 0,
+            request_bytes: 0,
+            dropped: 0,
+            dropped_requests: 0,
+            next_seq: 0,
+            reply: None,
+        }
     }
 
     pub fn agent(&self) -> &str {
@@ -229,6 +242,11 @@ impl RawLog {
     /// How many older entries were let go to stay within the caps.
     pub fn dropped(&self) -> u64 {
         self.dropped
+    }
+
+    /// How many of the entries let go were requests.
+    pub fn dropped_requests(&self) -> u64 {
+        self.dropped_requests
     }
 
     /// Bytes of text kept.
@@ -372,18 +390,29 @@ impl RawLog {
         seq
     }
 
-    /// Let the oldest entries go until the record is within its caps. The newest always stays.
-    /// Requests have a byte cap of their own, so a long history doesn't push out the rest.
+    /// Let entries go until the record is within its caps. What is over a cap is paid by entries
+    /// that count against it, oldest first, and the newest entry always stays. Requests and the
+    /// rest have byte caps of their own; past [`AGENT_ENTRIES`], requests go while they are most
+    /// of the entries. So neither pushes out the other.
     fn trim(&mut self) {
-        while self.entries.len() > 1 && (self.bytes.saturating_sub(self.request_bytes) > AGENT_BYTES || self.entries.len() > AGENT_ENTRIES) {
-            self.let_go(0);
+        while self.bytes.saturating_sub(self.request_bytes) > AGENT_BYTES && self.let_oldest_go(false) {}
+        while self.request_bytes > REQUESTS_BYTES && self.let_oldest_go(true) {}
+        while self.entries.len() > AGENT_ENTRIES {
+            let requests = self.entries.iter().filter(|e| e.kind == RawKind::Request).count();
+            if !self.let_oldest_go(requests > self.entries.len() / 2) {
+                break;
+            }
         }
-        while self.request_bytes > REQUESTS_BYTES
-            && let Some(i) = self.entries.iter().position(|e| e.kind == RawKind::Request)
-            && self.entries.iter().skip(i.saturating_add(1)).any(|e| e.kind == RawKind::Request)
-        {
-            self.let_go(i);
-        }
+    }
+
+    /// Let go of the oldest request, or of the oldest other entry, unless it is the newest entry.
+    fn let_oldest_go(&mut self, request: bool) -> bool {
+        let older = self.entries.len().saturating_sub(1);
+        let Some(i) = self.entries.iter().take(older).position(|e| (e.kind == RawKind::Request) == request) else {
+            return false;
+        };
+        self.let_go(i);
+        true
     }
 
     fn let_go(&mut self, i: usize) {
@@ -391,6 +420,7 @@ impl RawLog {
         self.bytes = self.bytes.saturating_sub(old.text.len());
         if old.kind == RawKind::Request {
             self.request_bytes = self.request_bytes.saturating_sub(old.text.len());
+            self.dropped_requests = self.dropped_requests.saturating_add(1);
         }
         self.dropped = self.dropped.saturating_add(1);
         if self.open() == Some(old.seq) {
@@ -593,6 +623,51 @@ mod tests {
         assert!(log.entries().last().is_some_and(|e| e.text.starts_with(&format!("{} ", n - 1))), "the newest request stays");
         assert!(!log.entries().any(|e| e.text.starts_with("0 ")), "the oldest request went");
         assert!(log.bytes() < n * big.len());
+    }
+
+    #[test]
+    fn secrets_in_json_kept_as_text_and_in_keys_are_hidden() {
+        let key_name = "ghp_FAKEAUDIT000000000";
+        let inner = json!({"password": "fake-nested-value", "visible": "retain this"}).to_string();
+        let arguments = serde_json::Map::from_iter([(key_name.to_string(), json!("keep this"))]);
+        let body = json!({"messages": [
+            {"role": "tool", "content": json!({"result": inner}).to_string()},
+            {"tool_calls": [{"function": {"arguments": Value::Object(arguments).to_string()}}]}
+        ]});
+        // The event's own text, before anything is recorded or cut, and then each kind of entry.
+        let sent = request_text(&body);
+        let mut log = RawLog::new("Claude");
+        log.record(&[
+            AgentEvent::Raw { kind: RawKind::Request, call_id: None, text: sent.clone() },
+            AgentEvent::ToolStarted { call_id: "c1".into(), tool: "web_request".into(), input: body },
+        ]);
+        for text in std::iter::once(sent).chain(log.entries().map(|e| e.text.clone())) {
+            assert!(!text.contains("fake-nested-value") && !text.contains(key_name), "{text}");
+            assert!(text.contains("retain this") && text.contains("keep this"), "{text}");
+        }
+    }
+
+    #[test]
+    fn each_cap_is_paid_by_the_entries_that_count_against_it() {
+        let request = || AgentEvent::Raw { kind: RawKind::Request, call_id: None, text: "request".into() };
+        // The entry cap, filled by requests: an older request goes, not the message.
+        let mut log = RawLog::new("Claude");
+        log.record_sent("What does main do?");
+        for _ in 0..AGENT_ENTRIES {
+            log.record(&[request()]);
+        }
+        assert!(log.dropped() > 0);
+        assert!(log.entries().any(|e| e.kind == RawKind::Sent), "the message stays");
+        // The byte cap of the rest, passed by a growing reply: one message goes, not the request.
+        let mut log = RawLog::new("Claude");
+        log.record(&[request()]);
+        let full = "s".repeat(ENTRY_BYTES);
+        for _ in 0..AGENT_BYTES / ENTRY_BYTES {
+            log.record_sent(&full);
+        }
+        log.record(&[delta("reply")]);
+        assert_eq!(log.dropped(), 1);
+        assert!(log.entries().any(|e| e.kind == RawKind::Request), "the request stays");
     }
 
     #[test]
