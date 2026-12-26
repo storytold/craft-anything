@@ -933,6 +933,15 @@ fn using_the_limits_for_every_new_project_skips_the_card_until_settings_brings_i
     let mut ws = owing(&dir.path().join("a"), New);
     let a = asking(&ws);
     let engine = a.engine.clone();
+    // Saved to disk as Settings does: each build takes on what config.toml says.
+    let save = |change: fn(&mut craft_anything_engine::Settings)| {
+        let mut s = engine.session();
+        change(&mut s.settings);
+        let path = s.settings_path();
+        s.settings.save_to(&path).unwrap();
+        s.refresh_settings_stamp();
+    };
+    save(|s| s.auto_mode = false);
     let run = run_limits_build(a, &mut ws, true, vec![choice(limits::START_EVERY)]);
     assert_eq!(run.cards.len(), 1);
     let config = engine.session().config_dir().join("config.toml");
@@ -946,10 +955,10 @@ fn using_the_limits_for_every_new_project_skips_the_card_until_settings_brings_i
     assert!(run.lines.iter().any(|l| l.contains("spending limit") && l.contains("command time limit")), "{:?}", run.lines);
     assert!(run.sent > 0 && owes(&next).is_none());
 
-    engine.session().settings.build.limits_before_first_build = true;
+    save(|s| s.build.limits_before_first_build = true);
     let mut again = owing(&dir.path().join("c"), New);
     let mut c = asking(&again);
-    c.engine = engine;
+    c.engine = engine.clone();
     let run = run_limits_build(c, &mut again, true, vec![choice(limits::START)]);
     assert_eq!(run.cards.len(), 1, "the setting brings the card back");
 }
