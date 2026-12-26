@@ -1,33 +1,148 @@
-# Windows on ARM: package the ARM64 release the way release.yml does (cross-compiled on an x64
-# runner, unsigned here), then install that MSI on a Windows 11 ARM64 runner, check the installed
-# binaries are ARM64, run the CLI natively, and uninstall. (A native ARM64 `cargo test` job is left
-# out for now: PdfCraft saw an intermittent access violation in egui UI tests there.)
-name: Windows ARM64
-
-# Nightly on main (dependency and runner-image drift shows up within a day), and on PRs that
-# change the Windows packaging itself.
+# Validation only: NEVER merge this file into main. Dispatch on the operator-owned
+# validation ref after the exact two source heads and this harness are reviewed.
+name: 2818 installer native validation
 on:
-  pull_request:
-    paths:
-      - .github/workflows/windows-arm64.yml
-      - packaging/windows/**
-  schedule:
-    - cron: "41 4 * * *"
   workflow_dispatch:
-
-concurrency:
-  group: windows-arm64-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
-
+concurrency:
+  group: validation-2818-installer-native-matrix
+  cancel-in-progress: false
 jobs:
-  windows-arm64:
-    # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
-    uses: storytold/craft-common-actions/.github/workflows/windows-arm64.yml@main
-    with:
-      app-name: craft-anything
-      app-dir: "Craft Anything"
-      install-relative-path: Programs/ArtCraft/Craft Anything
-      install-scope: perUser
+  scope:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Refuse any other ref or source integration
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = storytold/craft-anything
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/validation/2818-installer-native-matrix
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 076509972fb3215c9bae21a8e571b323742d0bbb
+          git show -s --format='%H %T %P' HEAD
+  policy-fixtures:
+    needs: scope
+    permissions:
+      contents: read
+    uses: storytold/craft-common-actions/.github/workflows/windows-install-policy.yml@8d86be4ed8cf1b6fb2371e99e197ae07bd132319
+  package:
+    needs: scope
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@8d86be4ed8cf1b6fb2371e99e197ae07bd132319
+      - id: rust
+        uses: storytold/craft-common-actions/actions/rust-channel@8d86be4ed8cf1b6fb2371e99e197ae07bd132319
+        with:
+          targets: ${{ matrix.target }}
+      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
+        with:
+          toolchain: ${{ steps.rust.outputs.toolchain }}
+          targets: ${{ steps.rust.outputs.targets }}
+          components: ${{ steps.rust.outputs.components }}
+      - uses: storytold/craft-common-actions/actions/install-wix@8d86be4ed8cf1b6fb2371e99e197ae07bd132319
+        with:
+          wix-version: '5.0.2'
+      - name: Build unsigned source package and packaging-only higher-version upgrade
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+          CRAFT_ALLOW_UNSIGNED: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong source SHA' }
+          foreach ($n in 'WINDOWS_CERTIFICATE','WINDOWS_CERTIFICATE_PASSWORD','AZURE_TENANT_ID','AZURE_CLIENT_ID','AZURE_CLIENT_SECRET','AZURE_SIGNING_ENDPOINT','AZURE_SIGNING_ACCOUNT','AZURE_CERT_PROFILE','CRAFT_SIGN_SCRIPT') {
+            if ([Environment]::GetEnvironmentVariable($n)) { throw "Forbidden signing configuration: $n" }
+          }
+          $out = Join-Path $env:GITHUB_WORKSPACE 'validation-payload'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $env:DIST = Join-Path $out 'current'
+          $env:CRAFT_ANYTHING_VERSION = '0.8.0'
+          & ./packaging/windows/package.ps1 -Arch $env:ARCH
+          $env:DIST = Join-Path $out 'upgrade'
+          $env:CRAFT_ANYTHING_VERSION = '0.8.1'
+          & ./packaging/windows/package.ps1 -Arch $env:ARCH -SkipBuild
+          $current = @(Get-ChildItem (Join-Path $out 'current') -Filter '*.msi')
+          $upgrade = @(Get-ChildItem (Join-Path $out 'upgrade') -Filter '*.msi')
+          if ($current.Count -ne 1 -or $upgrade.Count -ne 1) { throw 'Expected one MSI per build' }
+          foreach ($f in $current[0],$upgrade[0]) {
+            if ((Get-AuthenticodeSignature -FilePath $f.FullName).Status -ne 'NotSigned') { throw 'Candidate must be unsigned' }
+          }
+          Copy-Item $current[0].FullName (Join-Path $out 'current.msi')
+          Copy-Item $upgrade[0].FullName (Join-Path $out 'upgrade.msi')
+          @{ source=$env:GITHUB_SHA; arch=$env:ARCH; current=(Get-FileHash (Join-Path $out 'current.msi') -Algorithm SHA256).Hash; upgrade=(Get-FileHash (Join-Path $out 'upgrade.msi') -Algorithm SHA256).Hash; current_msi_version='0.8.0'; upgrade_msi_version='0.8.1'; payload_version='0.8.0' } | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $out 'manifest.json')
+          Get-Content (Join-Path $out 'manifest.json')
+      - uses: storytold/craft-common-actions/actions/windows-install-policy@8d86be4ed8cf1b6fb2371e99e197ae07bd132319
+        with:
+          msi-path: validation-payload/current.msi
+      - uses: storytold/craft-common-actions/actions/windows-install-policy@8d86be4ed8cf1b6fb2371e99e197ae07bd132319
+        with:
+          msi-path: validation-payload/upgrade.msi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: validation-msi-${{ matrix.arch }}
+          path: |
+            validation-payload/current.msi
+            validation-payload/upgrade.msi
+            validation-payload/manifest.json
+          if-no-files-found: error
+          retention-days: 2
+  native:
+    needs: [scope, policy-fixtures, package]
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-latest
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: validation-msi-${{ matrix.arch }}
+          path: validation-payload
+      - name: Native installation, upgrades, refusal and cleanup matrix
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'validation-logs'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          & ./validation/installer-native-matrix.ps1 -Arch $env:ARCH -Payload (Join-Path $env:GITHUB_WORKSPACE 'validation-payload') -Logs $out -ExpectedSource $env:GITHUB_SHA
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: validation-native-logs-${{ matrix.arch }}
+          path: validation-logs
+          if-no-files-found: warn
+          retention-days: 2
