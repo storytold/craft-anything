@@ -169,7 +169,8 @@ ACP (`kimi acp`): sign in separately with `kimi login`; it hasn't been run live 
 Qwen Code, opencode, goose, Hermes, Maki, Devin) can be switched to it per backend; of those, Maki
 and Devin have been run live (Devin authenticates with the backend's stored key — its own CLI
 sign-in doesn't count over ACP). Anthropic, OpenAI, OpenRouter, xAI (Grok, when `XAI_API_KEY` is
-set) and local OpenAI-compatible servers are available for questions and analysis (Settings → AI).
+set), Requesty (when `REQUESTY_API_KEY` is set) and local OpenAI-compatible servers are available
+for questions and analysis (Settings → AI).
 
 ## Built for agents
 
