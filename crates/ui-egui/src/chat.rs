@@ -85,6 +85,19 @@ pub fn apply_event(chat: &mut Vec<ChatItem>, e: AgentEvent) {
     }
 }
 
+/// The agent prefixes API errors with the backend name before sending them to the chat.
+fn chat_error_message(message: &str, translation: impl FnOnce() -> String) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    if let Some(prefix) = message.strip_suffix(craft_anything_ai::REQUEST_TOO_LARGE_MESSAGE)
+        && (prefix.is_empty() || prefix.ends_with(": "))
+    {
+        Cow::Owned(format!("{prefix}{}", translation()))
+    } else {
+        Cow::Borrowed(message)
+    }
+}
+
 fn end_streaming(chat: &mut [ChatItem]) {
     if let Some(ChatItem::Assistant { streaming, .. }) = chat.last_mut() {
         *streaming = false;
@@ -605,6 +618,8 @@ fn item_ui(ui: &mut Ui, item: &ChatItem, beginner: bool, dense: bool, open: bool
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         icons::show(ui, "triangle-alert", theme::icon::MD, t.danger);
+                        let message =
+                            chat_error_message(message, || tr("The request is too large even without pictures. Shorten the conversation and try again."));
                         ui.add(egui::Label::new(RichText::new(message).color(t.text)).wrap());
                     });
                     if let Some(r) = remediation {
@@ -820,6 +835,15 @@ mod tests {
         let node = harness.get_by_role(Role::ComboBox);
         assert_eq!(node.value().as_deref(), Some(prompt.as_str()));
         assert_eq!(node.accesskit_node().label().as_deref(), Some(prompt.as_str()), "the recovery selector has its own accessible name");
+    }
+
+    #[test]
+    fn oversized_request_error_is_translated_with_its_backend_name() {
+        let backend = "Local: primary";
+        let message = format!("{backend}: {}", craft_anything_ai::REQUEST_TOO_LARGE_MESSAGE);
+        assert_eq!(chat_error_message(&message, || "Translated error".into()), format!("{backend}: Translated error"));
+        let other = "Local: Connection failed";
+        assert_eq!(chat_error_message(other, || panic!("unrelated error translated")), other);
     }
 
     /// #825: the person's message and the answer each have a button that copies all of it.

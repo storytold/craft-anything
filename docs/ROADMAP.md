@@ -1002,9 +1002,15 @@ been run live.
       sees get the check's screenshot and the person's pictures attached to its next message
 - [ ] Shrink a picture larger than `MAX_IMAGE_BYTES` (3.75 MB) before it's shown to a model,
       instead of refusing it (a 4K screenshot as PNG can be larger)
-- [ ] Before pictures reach a builder, bound a request's pictures as a whole (how many and their
-      total size: `MAX_IMAGE_BYTES` bounds each one alone) and keep to each provider's own limits
-      on a picture's size and dimensions (review of #1175)
+- [ ] Before pictures reach a builder, enforce each provider's picture limits (review of #1175)
+      — #3327, claimed: lcasarin-maker, branch bugfix/r5.4-bound-request-images. The API clients
+      reject requests above 20 pictures, then use service and model limits for Messages and Chat Completions, including image
+      count, serialized request bytes and published aggregate or dimension limits. They keep
+      newer pictures first, put a short note in place of each omitted picture and name new
+      omissions in the feed, shared across turns and summaries. The request is stopped with a
+      chat error if its text and notes alone exceed the byte limit. OpenAI's
+      [per-image patch and dimension limits](https://developers.openai.com/api/docs/guides/images-vision)
+      after model- and detail-specific resizing and Mistral's model-specific counts remain open.
 - [x] Test several real PNG, JPEG, WebP and GIF pictures, live and resumed, interleaved with text:
       the fixtures were magic bytes, so they tested the type and the wire format, not the picture.
       Checked against a local stand-in for each API (#3140)

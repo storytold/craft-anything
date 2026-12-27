@@ -303,3 +303,4 @@ min
 {tool} answered.
 {tool} answered: {text}
 {tool} failed.
+The request is too large even without pictures. Shorten the conversation and try again.

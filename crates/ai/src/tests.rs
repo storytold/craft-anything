@@ -2154,6 +2154,136 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
     assert_eq!(seen[1].body["messages"][0]["content"][1], json!({"type": "text", "text": note}));
 }
 
+fn cancelling_from_picture_notice_sends_no_request(is_anthropic: bool) {
+    use crate::model::{Block, Delta, Effort, Msg, Speaker, Stop, TurnRequest};
+    use base64::Engine as _;
+    let mut file = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::from(image::GrayImage::new(8, 8)).write_to(&mut file, image::ImageFormat::Png).unwrap();
+    let mut data = file.into_inner();
+    data.resize(3_000_000, 0);
+    let blocks = vec![Block::Image { media_type: "image/png".into(), name: "wide.png".into(), data: base64::engine::general_purpose::STANDARD.encode(data) }];
+    let messages = [Msg { role: Speaker::User, blocks }];
+    let system = "a".repeat(22_000_000);
+    let request = TurnRequest { system: &system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+    let (url, seen) = mock(vec![(200, "text/event-stream", String::new())]);
+    let stop = Stop::default();
+    let mut notices = 0;
+    let mut on_delta = |delta| {
+        if let Delta::Status(_) = delta {
+            notices += 1;
+            stop.stop();
+        }
+    };
+    let result = if is_anthropic {
+        anthropic::Anthropic::new(Some(&url), String::new(), "scripted").turn(&request, &mut on_delta, &stop)
+    } else {
+        openai::OpenAi::compatible("Local", &url, None, "scripted").turn(&request, &mut on_delta, &stop)
+    };
+    assert_eq!(notices, 1);
+    assert!(seen.lock().unwrap().is_empty(), "a cancelled notice must not send a POST");
+    let error = result.unwrap_err();
+    assert_eq!(error.code, craft_anything_evidence::ErrorCode::Cancelled);
+    assert_eq!(error.details.as_ref().and_then(|d| d.get(http::UNSENT_KEY)), Some(&json!(true)));
+}
+
+#[test]
+fn anthropic_cancelling_from_picture_notice_sends_no_request() {
+    cancelling_from_picture_notice_sends_no_request(true);
+}
+
+#[test]
+fn openai_cancelling_from_picture_notice_sends_no_request() {
+    cancelling_from_picture_notice_sends_no_request(false);
+}
+
+/// #3327: pictures are bounded as a whole before they're sent. No request carries more of them
+/// than its service takes, the newest are kept, each one left out is named where it stood, and the
+/// person is told which.
+#[test]
+fn a_request_carries_no_more_pictures_than_its_service_takes() {
+    use crate::model::{Block, Delta, Effort, Msg, Speaker, Stop, TurnRequest};
+    let picture = |name: String, width: u32| {
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::from(image::GrayImage::new(width, 8)).write_to(&mut file, image::ImageFormat::Png).unwrap();
+        Block::image(name, &file.into_inner()).unwrap()
+    };
+    let small = |n: usize| (0..n).map(|i| picture(format!("shot-{i}.png"), 8)).collect::<Vec<_>>();
+    let reply = sse(&[
+        json!({"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":10,"output_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ]);
+    // What Anthropic's API is sent for these pictures, and what the feed is told.
+    let anthropic = |blocks: Vec<Block>| {
+        let (url, seen) = mock(vec![(200, "text/event-stream", reply.clone())]);
+        let mut model = anthropic::Anthropic::new(Some(&url), "sk-test-123".into(), "claude-opus-5-5");
+        let messages = [Msg { role: Speaker::User, blocks }];
+        let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+        let mut told = Vec::new();
+        let mut hear = |d| {
+            if let Delta::Status(line) = d {
+                told.push(line);
+            }
+        };
+        model.turn(&request, &mut hear, &Stop::default()).unwrap();
+        let sent = seen.lock().unwrap()[0].body["messages"][0]["content"].as_array().unwrap().clone();
+        (sent, told)
+    };
+    let widths = |sent: &[Value]| {
+        use base64::Engine as _;
+        sent.iter()
+            .filter(|b| b["type"] == "image")
+            .map(|b| {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b["source"]["data"].as_str().unwrap()).unwrap();
+                image::load_from_memory(&bytes).unwrap().width()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The existing request guard accepts 20 and rejects 21 before contacting the server.
+    let (sent, told) = anthropic(small(20));
+    assert_eq!((widths(&sent).len(), told.len()), (20, 0));
+    for is_anthropic in [true, false] {
+        let (url, seen) = mock(vec![(200, "text/event-stream", reply.clone())]);
+        let messages = [Msg { role: Speaker::User, blocks: small(21) }];
+        let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+        let result = if is_anthropic {
+            anthropic::Anthropic::new(Some(&url), String::new(), "scripted").turn(&request, &mut |_| {}, &Stop::default())
+        } else {
+            openai::OpenAi::compatible("Local", &url, None, "scripted").turn(&request, &mut |_| {}, &Stop::default())
+        };
+        assert!(result.is_err());
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    // The compatible service has a smaller request budget than the general image guard.
+    let (url, seen) = mock(vec![(200, "text/event-stream", chat_sse(&[json!({"choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]})]))]);
+    let mut model = openai::OpenAi::compatible("Local", &url, None, "scripted");
+    let messages = [Msg { role: Speaker::User, blocks: small(20) }];
+    let request = TurnRequest { system: "", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+    let body_size = model.body(&request).to_string().len();
+    let system = "s".repeat(25_000_000 - body_size + 200);
+    let request = TurnRequest { system: &system, ..request };
+    let mut told = Vec::new();
+    model
+        .turn(
+            &request,
+            &mut |d| {
+                if let Delta::Status(line) = d {
+                    told.push(line);
+                }
+            },
+            &Stop::default(),
+        )
+        .unwrap();
+    let body = seen.lock().unwrap()[0].body.clone();
+    let parts = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().clone();
+    assert!(parts.iter().filter(|p| p["type"] == "image_url").count() < 20);
+    assert!(told.iter().any(|line| line.contains("shot-0.png")));
+}
+
 /// Real pictures of every kind a model is shown, each of one colour, so what an API is sent can be
 /// decoded and told apart: whole, of the kind it says it is, and in its place among the text,
 /// beside pictures whose bytes went when the conversation was saved.
