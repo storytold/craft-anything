@@ -2141,6 +2141,48 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
     assert_eq!(seen[1].body["messages"][0]["content"][1], json!({"type": "text", "text": note}));
 }
 
+fn cancelling_from_picture_notice_sends_no_request(is_anthropic: bool) {
+    use crate::model::{Block, Delta, Effort, Msg, Speaker, Stop, TurnRequest};
+    use base64::Engine as _;
+    let mut file = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::from(image::GrayImage::new(8, 8)).write_to(&mut file, image::ImageFormat::Png).unwrap();
+    let mut data = file.into_inner();
+    data.resize(3_000_000, 0);
+    let blocks = vec![Block::Image { media_type: "image/png".into(), name: "wide.png".into(), data: base64::engine::general_purpose::STANDARD.encode(data) }];
+    let messages = [Msg { role: Speaker::User, blocks }];
+    let system = "a".repeat(22_000_000);
+    let request = TurnRequest { system: &system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+    let (url, seen) = mock(vec![(200, "text/event-stream", String::new())]);
+    let stop = Stop::default();
+    let mut notices = 0;
+    let mut on_delta = |delta| {
+        if let Delta::Status(_) = delta {
+            notices += 1;
+            stop.stop();
+        }
+    };
+    let result = if is_anthropic {
+        anthropic::Anthropic::new(Some(&url), String::new(), "scripted").turn(&request, &mut on_delta, &stop)
+    } else {
+        openai::OpenAi::compatible("Local", &url, None, "scripted").turn(&request, &mut on_delta, &stop)
+    };
+    assert_eq!(notices, 1);
+    assert!(seen.lock().unwrap().is_empty(), "a cancelled notice must not send a POST");
+    let error = result.unwrap_err();
+    assert_eq!(error.code, craft_anything_evidence::ErrorCode::Cancelled);
+    assert_eq!(error.details.as_ref().and_then(|d| d.get(http::UNSENT_KEY)), Some(&json!(true)));
+}
+
+#[test]
+fn anthropic_cancelling_from_picture_notice_sends_no_request() {
+    cancelling_from_picture_notice_sends_no_request(true);
+}
+
+#[test]
+fn openai_cancelling_from_picture_notice_sends_no_request() {
+    cancelling_from_picture_notice_sends_no_request(false);
+}
+
 /// #3327: pictures are bounded as a whole before they're sent. No request carries more of them
 /// than its service takes, the newest are kept, each one left out is named where it stood, and the
 /// person is told which.

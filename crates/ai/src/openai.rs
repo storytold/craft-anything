@@ -481,6 +481,7 @@ impl OpenAi {
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
         let fitted = crate::pictures::for_openai_style(req, &self.base_url, &self.model, |req| self.body_with(req, bound));
         let request = fitted.checked_body(&self.label, &mut self.left_out_told, on_delta)?;
+        stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let (body, call) =
             http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &request, count).map_err(|e| self.explain_key(e))?;
         let mut r = http::read_reply(body, call, ChatStream::default(), &self.model, on_delta, stop)?;
