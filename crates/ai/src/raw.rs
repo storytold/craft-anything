@@ -936,7 +936,7 @@ mod tests {
 
     #[test]
     fn raw_entries_redact_before_cutting() {
-        let secret = "AKIAFAKEFAKE12345678";
+        let secret = "sk-test-abcdefghijklmnopqrstuvwxyz0123456789";
         let (first, second) = secret.split_at(15);
         let picture = format!("data:image/png;base64,{} ", "A".repeat(ENTRY_BYTES * 2 - "data:image/png;base64, ".len() - first.len()));
         let mut log = RawLog::new("local");
