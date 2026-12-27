@@ -20,6 +20,8 @@ use std::time::Instant;
 
 /// Longest text kept in one entry (bytes), a request aside. Longer text is cut, and the entry says so.
 pub const ENTRY_BYTES: usize = 64 * 1024;
+// Keep a bounded normalization tail for markers split across streamed deltas.
+const STREAM_REPLY_BYTES: usize = ENTRY_BYTES * 2 + 256;
 /// Most text kept for one agent (bytes), requests aside. The oldest entries go first.
 pub const AGENT_BYTES: usize = 2 * 1024 * 1024;
 /// Longest request kept in one entry (bytes): the system prompt, the tool list and the history.
@@ -339,6 +341,20 @@ fn kept(text: &str) -> (String, bool) {
     (out, cut || text.len() > ENTRY_BYTES * 2)
 }
 
+/// A streamed reply retained until it can be scrubbed into its entry.
+#[derive(Debug)]
+struct ReplyBuffer {
+    seq: u64,
+    text: String,
+    discarded: bool,
+}
+
+impl ReplyBuffer {
+    fn new(seq: u64) -> Self {
+        Self { seq, text: String::new(), discarded: false }
+    }
+}
+
 /// One agent's raw record.
 #[derive(Debug)]
 pub struct RawLog {
@@ -353,9 +369,8 @@ pub struct RawLog {
     /// How many of `dropped` were requests.
     dropped_requests: u64,
     next_seq: u64,
-    /// The reply being streamed: its entry's number and its text as received (unredacted, never
-    /// shown or kept beyond this), scrubbed into the entry once per batch of events.
-    reply: Option<(u64, String)>,
+    /// The reply being streamed, scrubbed into its entry once per batch of events.
+    reply: Option<ReplyBuffer>,
 }
 
 impl RawLog {
@@ -400,7 +415,7 @@ impl RawLog {
 
     /// The number of the reply still being streamed, whose text may still grow.
     pub fn open(&self) -> Option<u64> {
-        self.reply.as_ref().map(|(seq, _)| *seq)
+        self.reply.as_ref().map(|reply| reply.seq)
     }
 
     /// A message the agent was sent.
@@ -417,10 +432,18 @@ impl RawLog {
                 AgentEvent::TextDelta { text } => {
                     if self.reply.is_none() {
                         let seq = self.push(RawKind::Received, None, None, "");
-                        self.reply = Some((seq, String::new()));
+                        self.reply = Some(ReplyBuffer::new(seq));
                     }
-                    if let Some((_, buf)) = self.reply.as_mut() {
-                        buf.push_str(text);
+                    if let Some(reply) = self.reply.as_mut() {
+                        let limit = STREAM_REPLY_BYTES;
+                        if !reply.discarded {
+                            if text.len() > limit.saturating_sub(reply.text.len()) {
+                                reply.text = String::new();
+                                reply.discarded = true;
+                            } else {
+                                reply.text.push_str(text);
+                            }
+                        }
                     }
                     reply_grew = true;
                 }
@@ -506,9 +529,9 @@ impl RawLog {
 
     /// Scrub the streamed reply into its entry.
     fn settle_reply(&mut self) {
-        let Some((seq, buf)) = self.reply.as_ref() else { return };
-        let (text, cut) = kept(buf);
-        let seq = *seq;
+        let Some(reply) = self.reply.as_ref() else { return };
+        let (text, cut) = if reply.discarded { ("(redacted)".into(), true) } else { kept(&reply.text) };
+        let seq = reply.seq;
         if let Some(entry) = self.entries.iter_mut().rev().find(|x| x.seq == seq) {
             self.bytes = self.bytes.saturating_sub(entry.text.len()).saturating_add(text.len());
             entry.text = text;
@@ -729,6 +752,44 @@ mod tests {
         log.record(&many);
         let reply = log.entries().last().cloned();
         assert!(reply.is_some_and(|r| r.kind == RawKind::Received && r.cut && r.text.len() <= ENTRY_BYTES));
+    }
+
+    #[test]
+    fn streamed_reply_discards_before_retaining_oversized_delta_and_keeps_marker_text() {
+        let mut log = RawLog::new("Claude");
+        log.record(&[delta(&"x".repeat(ENTRY_BYTES * 3))]);
+
+        let reply = log.reply.as_ref().expect("streamed reply stays open");
+        assert!(reply.discarded);
+        assert!(reply.text.is_empty(), "discarded reply retained {} bytes", reply.text.len());
+        assert_eq!(reply.text.capacity(), 0, "discarded reply kept its allocation");
+        let discarded = log.entries().last().expect("reply entry");
+        assert!(discarded.cut);
+        assert_eq!(discarded.text, "(redacted)");
+
+        log.record_sent("next turn");
+        log.record(&[delta("(redacted)")]);
+        let literal = log.entries().last().expect("literal marker reply");
+        assert_eq!(literal.text, "(redacted)");
+        assert!(!literal.cut, "literal marker text was treated as discard state");
+    }
+
+    #[test]
+    fn streamed_reply_redacts_across_batches_and_restarts_in_order() {
+        let mut log = RawLog::new("Claude");
+        let secret = "sk-test-abcdefghijklmnopqrstuvwxyz0123456789";
+        let (first, rest) = secret.split_at(12);
+        log.record(&[delta("The key is "), delta(first)]);
+        log.record(&[delta(rest), delta(" and remains hidden.")]);
+        log.record(&[AgentEvent::Status { text: "reply finished".into() }, delta("A new answer.")]);
+
+        let entries: Vec<_> = log.entries().collect();
+        assert_eq!(entries.iter().map(|entry| entry.kind).collect::<Vec<_>>(), [RawKind::Received, RawKind::Note, RawKind::Received]);
+        assert!(entries[0].text.contains("The key is ") && entries[0].text.contains("remains hidden"));
+        assert!(!entries[0].text.contains(secret), "synthetic secret survived redaction: {}", entries[0].text);
+        assert_eq!(entries[1].text, "reply finished");
+        assert_eq!(entries[2].text, "A new answer.");
+        assert_eq!(log.open(), Some(entries[2].seq));
     }
 
     #[test]
