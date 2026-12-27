@@ -23,6 +23,28 @@ pub fn is_anthropic_api(address: &str) -> bool {
 pub const CLAUDE_CODE_DEFAULT: &str = "default";
 /// Offered in the model dropdown when the live list can't be fetched.
 pub const MODELS: &[&str] = &["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"];
+/// All fallback picker models and these additional IDs have a documented 1M-token window.
+/// https://platform.claude.com/docs/en/models/overview (read 2026-12-26).
+pub(crate) fn has_million_token_window(model: &str) -> bool {
+    let model = model.trim().trim_start_matches("anthropic/");
+    MODELS.contains(&model)
+        || matches!(
+            model,
+            "claude-fable-5-2"
+                | "claude-fable-5"
+                | "claude-mythos-5-2"
+                | "claude-mythos-5-1"
+                | "claude-mythos-5"
+                | "claude-opus-5"
+                | "claude-opus-4-8"
+                | "claude-opus-4-7"
+                | "claude-opus-4-6"
+                | "claude-sonnet-5-6"
+                | "claude-sonnet-5"
+                | "claude-sonnet-4-6"
+        )
+}
+
 /// Models that offer fewer effort levels than all five (Claude's effort guide), by model id
 /// prefix; any other model is sent the level as chosen.
 pub const EFFORT_LEVELS: &[(&str, &[Effort])] = &[
@@ -61,6 +83,7 @@ pub struct Anthropic {
     /// The AI's own limit on one streamed answer; none uses the defaults.
     pub stream_limit: Option<std::time::Duration>,
     pub backend: Option<String>,
+    left_out_told: crate::pictures::Omissions,
 }
 
 impl std::fmt::Debug for Anthropic {
@@ -84,6 +107,7 @@ impl Anthropic {
             fallbacks: true,
             stream_limit: None,
             backend: None,
+            left_out_told: Default::default(),
         }
     }
 
@@ -418,9 +442,11 @@ impl ChatModel for Anthropic {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
         stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         crate::model::validate_request_images(req.messages, IMAGE_LIMITS)?;
+        let fitted = crate::pictures::for_anthropic(req, &self.base_url, &self.model, |req| self.body(req));
+        let request = fitted.checked_body("Anthropic", &mut self.left_out_told, on_delta)?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
-        let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &self.body(req), count)?;
+        let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &request, count)?;
         http::read_reply(body, call, StreamState::default(), &self.model, on_delta, stop)
     }
 

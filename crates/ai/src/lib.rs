@@ -24,6 +24,7 @@ pub mod model_options;
 pub mod model_tools;
 pub mod openai;
 mod pace;
+mod pictures;
 pub mod price;
 pub mod prompt;
 pub mod providers;
@@ -454,6 +455,9 @@ pub struct Detected {
     /// True when a key is still needed before it works.
     pub needs_key: bool,
 }
+
+/// The error shown when a request's text alone exceeds the service's byte budget.
+pub const REQUEST_TOO_LARGE_MESSAGE: &str = "The request is too large even without pictures. Shorten the conversation and try again.";
 
 /// Events the UI renders, in order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

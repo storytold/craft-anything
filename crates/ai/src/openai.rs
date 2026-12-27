@@ -107,6 +107,7 @@ pub struct OpenAi {
     /// other is asked only through its model list.
     pub on_this_network: bool,
     pub backend: Option<String>,
+    left_out_told: crate::pictures::Omissions,
 }
 
 /// An answer cap smaller than this would cut a builder's file writes short: such a refusal stays one.
@@ -256,6 +257,7 @@ impl OpenAi {
             asks_window: false,
             on_this_network: false,
             backend: None,
+            left_out_told: Default::default(),
         }
     }
 
@@ -466,7 +468,7 @@ impl OpenAi {
     }
 
     fn stream_once(
-        &self,
+        &mut self,
         req: &TurnRequest<'_>,
         bound: Option<(BoundField, u64)>,
         on_delta: &mut dyn FnMut(Delta),
@@ -477,8 +479,10 @@ impl OpenAi {
         crate::model::validate_request_images(req.messages, IMAGE_LIMITS)?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
-        let (body, call) = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body_with(req, bound), count)
-            .map_err(|e| self.explain_key(e))?;
+        let fitted = crate::pictures::for_openai_style(req, &self.base_url, &self.model, |req| self.body_with(req, bound));
+        let request = fitted.checked_body(&self.label, &mut self.left_out_told, on_delta)?;
+        let (body, call) =
+            http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &request, count).map_err(|e| self.explain_key(e))?;
         let mut r = http::read_reply(body, call, ChatStream::default(), &self.model, on_delta, stop)?;
         if self.react || self.auto_react {
             react_postprocess(&mut r, req.tools, self.react);
