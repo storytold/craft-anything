@@ -37,6 +37,8 @@ pub const ACP_AGENTS: &[(&str, &[&str])] = &[
     ("devin", &["acp"]),
     // Its model goes by `session/set_config_option`, so it has no row in `ACP_MODEL_FLAGS`.
     ("kimi-code", &["acp"]),
+    // `vibe-acp` is a separate program that is already in ACP mode: no mode words.
+    ("vibe", &[]),
 ];
 
 /// Agents whose ACP mode takes the backend's model (`cli_model`), and the flag after the ACP

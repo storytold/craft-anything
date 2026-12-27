@@ -201,6 +201,7 @@ impl BackendKind {
                 "dsh",
                 "devin",
                 "kimi-code",
+                "vibe",
                 "zcode",
             ],
         }
