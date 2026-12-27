@@ -447,6 +447,7 @@ impl RebuildRun {
             assets: false,
             usage: Some(UsageClock { root: root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new() }),
             self_check: None,
+            offline: false,
             reset_progress_after_notes: false,
             taken_in_turn: Vec::new(),
             keys: hub.keys.clone(),
@@ -686,6 +687,8 @@ struct Worker {
     usage: Option<UsageClock>,
     /// The kind and bar the builder's own checks (`rebuild_check`) are judged by, once known.
     self_check: Option<(Arc<dyn kinds::TargetKind>, f64)>,
+    /// This run may check only an isolated copy: none of its checks run on this computer.
+    offline: bool,
     /// A hook consumed a new request; persist its reset only after the builder finishes.
     reset_progress_after_notes: bool,
     /// Notes the builder's hook took during the turn under way. If that turn ends with its
@@ -959,6 +962,20 @@ impl Worker {
         self.engine.app().unwrap_or_else(|| self.engine.clone())
     }
 
+    /// Stop the preview the app may have open of this project. A tool can hold the app's session
+    /// for minutes, so a pressed Stop ends the wait.
+    fn stop_preview(&self, ws: &Workspace) -> Result<(), ToolError> {
+        let shown = self.shown();
+        loop {
+            if let Some(session) = shown.try_session() {
+                craft_anything_engine::tools::project_tools::stop_preview(&session, &ws.root);
+                return Ok(());
+            }
+            self.stop.check()?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Point the engine at this workspace: its investigation project and inbox. A run with an
     /// engine of its own opens the project in the app's session too, for what the app shows, as
     /// a run in that session does. Not its inbox: none of this run's tools ask there, and a run
@@ -1106,6 +1123,7 @@ impl Worker {
         opts: &RunOptions,
     ) -> Result<String, ToolError> {
         let check_only = api.is_some() && craft_anything_engine::tools::build_tools::check_only();
+        self.offline = check_only;
         // Try again owes the previous normal turn a real check. Only a new request replaces it.
         if check_only && ws.manifest.awaiting_check && opts.message.as_deref().is_none_or(|m| m.trim().is_empty()) {
             return Err(ToolError::unsupported("The previous build still needs verification. Offline checks cannot verify its output.")
@@ -1362,6 +1380,8 @@ impl Worker {
                     ws.manifest.checks.push(skipped);
                     ws.manifest.number_checks();
                     ws.save()?;
+                    // Saved first, so a preview asked for from here on is refused.
+                    self.stop_preview(ws)?;
                     offline_recorded = true;
                 }
                 let language_files = stacks::language_files(&ws.app_dir());

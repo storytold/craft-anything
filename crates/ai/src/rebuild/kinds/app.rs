@@ -8,8 +8,14 @@ pub struct AppKind;
 /// What a console program's brief asks for, instead of a picture.
 pub const RUNS_BRIEF: &str = "The original is a console program, so it's compared by its runs: capture/runs/ holds, for each input it was run with, what it printed and how it exited. Make the rebuild a console program that prints the same text for each input (its own name may differ) and exits the same way. Craft Anything runs yours with the same inputs after each build and checks each one; rebuild_check shows you the result while you work.";
 
+/// [`RUNS_BRIEF`] when no run or comparison follows the turn.
+const RUNS_BRIEF_OFFLINE: &str = "The original is a console program: capture/runs/ holds, for each input it was run with, what it printed and how it exited. Make the rebuild a console program that prints the same text for each input (its own name may differ) and exits the same way.";
+
 /// What a console program with no original's runs is told, instead of a picture.
 pub const CONSOLE_BRIEF: &str = "This is a console program: it opens no window, so give it none and no option to save a picture of one. Craft Anything checks it by building it after each round; run it yourself with real input to test it.";
+
+/// [`CONSOLE_BRIEF`] when no build follows the turn.
+const CONSOLE_BRIEF_OFFLINE: &str = "This is a console program: it opens no window, so give it none and no option to save a picture of one.";
 
 impl AppKind {
     pub const ID: &'static str = "app";
@@ -64,11 +70,11 @@ impl TargetKind for AppKind {
         // A console program is compared by its runs, not pictured; one with no runs to compare
         // is checked by its build.
         if !runs::captured(cx.ws).is_empty() {
-            s.push(RUNS_BRIEF.to_string());
+            s.push(if cx.offline { RUNS_BRIEF_OFFLINE } else { RUNS_BRIEF }.to_string());
         } else if screenshot::pictured(cx.ws) {
             s.push(screenshot::brief(cx));
         } else {
-            s.push(CONSOLE_BRIEF.to_string());
+            s.push(if cx.offline { CONSOLE_BRIEF_OFFLINE } else { CONSOLE_BRIEF }.to_string());
         }
         s
     }

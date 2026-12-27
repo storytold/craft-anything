@@ -146,6 +146,89 @@ fn offline_resume_defers_a_normal_check_without_running_it() {
     assert!(saved.manifest.awaiting_check && saved.manifest.checks.is_empty());
 }
 
+/// A check an earlier normal run never answered must not run on this computer during an offline turn.
+#[test]
+fn an_offline_turn_answers_a_saved_check_without_running_it() {
+    if !in_offline_process("an_offline_turn_answers_a_saved_check_without_running_it") {
+        return;
+    }
+    struct Waits {
+        asks: Inbox,
+        id: String,
+        answer: Arc<Mutex<Option<Answer>>>,
+    }
+    impl ChatModel for Waits {
+        fn model(&self) -> String {
+            "scripted".into()
+        }
+        fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+            *self.answer.lock().unwrap() = self.asks.wait(&self.id, Duration::from_secs(20), &|| false);
+            turn(vec![Block::Text { text: "Changed the source.".into() }], StopReason::EndTurn)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Saved check", "Build an app", TargetRef::None).unwrap();
+    ws.manifest.stack = "Scripted stack".into();
+    ws.save().unwrap();
+    let asks = Inbox::new(self_check::asks_dir(&ws.root));
+    let id = asks.post(craft_anything_engine::inbox::RequestKind::Question, "Check the build", "", Vec::new(), false, None).unwrap();
+    let (answer, check_runs) = (Arc::default(), Arc::default());
+    let mut kinds = KindRegistry::built_in();
+    kinds.register(Arc::new(BuildOnlyKind { editor: dir.path().join("unused"), check_runs: Arc::clone(&check_runs), pause: None }));
+    let opts = RunOptions { message: Some("Change the heading".into()), kinds, ..RunOptions::default() };
+    let mut worker = check_worker(&ws, false);
+    let err = offline_turn(&mut worker, &mut ws, Waits { asks, id, answer: Arc::clone(&answer) }, &opts).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotSupported, "{err:?}");
+    assert_eq!(check_runs.load(Ordering::SeqCst), 0, "no check ran on this computer");
+    let text = answer.lock().unwrap().take().expect("the builder isn't left waiting").text.unwrap_or_default();
+    assert!(text.contains("not run"), "{text}");
+}
+
+/// A preview opened before an offline edit would go on serving the folder being edited.
+#[test]
+fn an_offline_edit_stops_a_preview_that_is_already_open() {
+    if !in_offline_process("an_offline_edit_stops_a_preview_that_is_already_open") {
+        return;
+    }
+    struct Edit {
+        address: String,
+        open_during_edit: Arc<Mutex<Option<bool>>>,
+    }
+    impl ChatModel for Edit {
+        fn model(&self) -> String {
+            "scripted".into()
+        }
+        fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+            *self.open_during_edit.lock().unwrap() = Some(std::net::TcpStream::connect(&self.address).is_ok());
+            turn(vec![Block::Text { text: "Edited the page.".into() }], StopReason::EndTurn)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let built = |name: &str| {
+        let ws = Workspace::create(dir.path(), name, "Build a website", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("index.html"), "built").unwrap();
+        ws
+    };
+    let (mut ws, other) = (built("Edited"), built("Other"));
+    // As in the app: the preview belongs to its session, and the run works in one of its own.
+    let app = Engine::shared(craft_anything_engine::testing::session(), Vec::new());
+    let open = |ws: &Workspace| {
+        let opts = CallOptions::new(Caller::Ui).with_consent(craft_anything_engine::Consent::Granted);
+        let out = app.call("project_preview", json!({"project": ws.root}), opts).unwrap().to_json();
+        out["result"]["url"].as_str().unwrap().trim_start_matches("http://").trim_end_matches('/').to_string()
+    };
+    let (address, other_address) = (open(&ws), open(&other));
+    assert!(std::net::TcpStream::connect(&address).is_ok());
+    let mut worker = check_worker(&ws, false);
+    worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+    let open_during_edit = Arc::default();
+    let opts = RunOptions { message: Some("Change the heading".into()), ..RunOptions::default() };
+    offline_turn(&mut worker, &mut ws, Edit { address, open_during_edit: Arc::clone(&open_during_edit) }, &opts).unwrap_err();
+    assert_eq!(*open_during_edit.lock().unwrap(), Some(false), "stopped before the first edit");
+    assert!(std::net::TcpStream::connect(&other_address).is_ok(), "another project's preview stays open");
+}
+
 /// A kind whose one check always says the build isn't there yet (as a website with an empty
 /// app/ does, #736). The builder is scripted to answer every turn without writing a file.
 struct NeverBuilt;

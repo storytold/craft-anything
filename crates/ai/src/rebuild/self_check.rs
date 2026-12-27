@@ -20,6 +20,10 @@ pub fn asks_dir(project: &Path) -> PathBuf {
 /// What a builder's check gets when the build is stopped while it runs.
 pub const STOPPED_ANSWER: &str = "The build was stopped before this check finished, so there is nothing to report.";
 
+/// What a builder's check gets from an offline run, whose checks would run on this computer.
+pub const OFFLINE_ANSWER: &str =
+    "This check was not run: the build is limited to offline checks, so the result stays unverified. Finish what you're doing and say so in your reply.";
+
 /// The mark a run leaves beside a check request it has taken, so `rebuild_check` can tell a
 /// check that is still going from a request no run took; `rebuild_check` removes it. None for an
 /// id that isn't an inbox id (a request's file can carry any `id`): no mark outside the folder.
@@ -168,6 +172,17 @@ impl Worker {
     pub(super) fn answer_self_checks(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
         let Some((kind, good_enough)) = self.self_check.clone() else { return Ok(()) };
         let asks = Inbox::new(asks_dir(&ws.root));
+        // An earlier normal run can leave a request behind. Its check would run the project's
+        // build outside the isolation this run was started with.
+        if self.offline {
+            for r in asks.pending() {
+                match asks.answer(&r.id, &Answer { text: Some(OFFLINE_ANSWER.to_string()), ..Default::default() }) {
+                    Err(e) if e.code == ErrorCode::NotFound => log::info!("the builder stopped waiting for its check: {}", e.message),
+                    answered => answered?,
+                }
+            }
+            return Ok(());
+        }
         for r in asks.pending() {
             let mark = taken_mark(&ws.root, &r.id);
             if let Some(mark) = &mark

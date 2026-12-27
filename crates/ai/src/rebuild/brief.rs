@@ -274,7 +274,7 @@ fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extr
         }
         s.push_str(&pictures_reminder(ws, sees));
     }
-    if let Some(note) = start_files_note(m) {
+    if let Some(note) = start_files_note(m, offline) {
         s.push_str(&format!("\n\n{note}"));
     }
     if cx.sandboxed {
@@ -290,14 +290,18 @@ const OFFLINE_STEP: &str = "Work on the source in app/. Run the offline check on
 
 /// The person's own files, when the project started in a folder that had them: the app to edit
 /// in place, or material to start from.
-pub(super) fn start_files_note(m: &craft_anything_engine::workspace::Manifest) -> Option<String> {
+pub(super) fn start_files_note(m: &craft_anything_engine::workspace::Manifest, offline: bool) -> Option<String> {
     if m.start_files.is_empty() && !m.app_in_root {
         return None;
     }
     let names = m.start_files.join(", ");
     let own = craft_anything_engine::workspace::OWN_NAMES.join(", ");
     Some(if m.app_in_root {
-        let checked = if m.own_project() { " It's checked by running its own build and tests: add nothing to it for Craft Anything's sake." } else { "" };
+        let checked = match (m.own_project(), offline) {
+            (true, false) => " It's checked by running its own build and tests: add nothing to it for Craft Anything's sake.",
+            (true, true) => " Add nothing to it for Craft Anything's sake.",
+            (false, _) => "",
+        };
         format!(
             "This project's app is the person's own folder, the project workspace itself, and it already has their files ({names}). Wherever these instructions say app/, use the workspace folder itself (./): work on their files in place, keep what works and change only what the request needs; never start over, delete or replace their work, and don't create an app/ folder. Craft Anything keeps its own records beside their files ({own}): leave those alone.{checked}"
         )
@@ -447,7 +451,7 @@ pub(super) fn game_steps(deep: bool, ghidra: bool, has_target: bool, generated: 
             )
         };
         s.push_str(&format!(
-            "\n{lead}, from their own installed copy. Use the originals wherever they can be read: bring {bring} from the game folder into the project (converting formats as the engine needs), for the person's own use on this computer. Craft Anything's own tools read game archives, so use them first: call enable_toolset with \"formats\", then game_archives_list finds the game's archives, game_pak_list, game_iostore_list, game_unity_list and game_unity_bundle_list show what's inside, game_pak_extract takes files out of an Unreal .pak, and game_unreal_texture_export (with permission: true, since the person asked for the originals) and game_unity_asset_export save pictures as PNG (and Unity sounds, as a WAV or the FMOD bank they're stored in); game_unreal_sound_export (with permission: true) saves Unreal sounds as the WAV or Ogg file they're stored in. Set up another converter only for what these can't convert yet (such as models and sounds), and keep it inside the project folder. Never decrypt, crack or bypass encryption or copy protection: files inside encrypted archives (for example encrypted .pak, .utoc or .ucas files) stay closed. Recreate those as closely as you can from the pictures, the game's readable data and how it plays, in the same role, size, palette and feel, without reproducing logos or trademarks. List every original file you used in app/CREDITS.md with its source path, and start app/README.md with this line, as written: \"{PRIVATE_USE_NOTE}\" If the build uses none of the original's files in the end, leave that line out and write this one in app/CREDITS.md instead, as written: \"{NO_ORIGINALS_NOTE}\" Craft Anything checks both after each build.",
+            "\n{lead}, from their own installed copy. Use the originals wherever they can be read: bring {bring} from the game folder into the project (converting formats as the engine needs), for the person's own use on this computer. Craft Anything's own tools read game archives, so use them first: call enable_toolset with \"formats\", then game_archives_list finds the game's archives, game_pak_list, game_iostore_list, game_unity_list and game_unity_bundle_list show what's inside, game_pak_extract takes files out of an Unreal .pak, and game_unreal_texture_export (with permission: true, since the person asked for the originals) and game_unity_asset_export save pictures as PNG (and Unity sounds, as a WAV or the FMOD bank they're stored in); game_unreal_sound_export (with permission: true) saves Unreal sounds as the WAV or Ogg file they're stored in. Set up another converter only for what these can't convert yet (such as models and sounds), and keep it inside the project folder. Never decrypt, crack or bypass encryption or copy protection: files inside encrypted archives (for example encrypted .pak, .utoc or .ucas files) stay closed. Recreate those as closely as you can from the pictures, the game's readable data and how it plays, in the same role, size, palette and feel, without reproducing logos or trademarks. List every original file you used in app/CREDITS.md with its source path, and start app/README.md with this line, as written: \"{PRIVATE_USE_NOTE}\" If the build uses none of the original's files in the end, leave that line out and write this one in app/CREDITS.md instead, as written: \"{NO_ORIGINALS_NOTE}\" Craft Anything's checks look for both.",
         ));
     }
     s

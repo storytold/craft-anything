@@ -249,8 +249,9 @@ impl TargetKind for WebsiteKind {
         });
         if !routes.is_empty() {
             let list = routes.iter().map(|r| format!("{} (capture/routes/{}/)", r.path, r.slug)).collect::<Vec<_>>().join(", ");
+            let compared = if cx.offline { "" } else { "; they're compared with the original too" };
             out.push(format!(
-                "The site has more pages, captured the same way: {list}. Rebuild each at the same path, with the same navigation between them; they're compared with the original too."
+                "The site has more pages, captured the same way: {list}. Rebuild each at the same path, with the same navigation between them{compared}."
             ));
         }
         let states = pictured_states(cx.ws).unwrap_or_else(|e| {

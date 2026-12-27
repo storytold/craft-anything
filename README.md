@@ -280,8 +280,9 @@ isolation instead of retrying on the host. Unset the variable and restart to res
 This does not isolate other tools, automatic project checks, or external agents' own commands.
 
 The built-in builder plans for a check only. It skips the usual automatic build and comparison
-after its turn. Even a successful check leaves no new site to serve. Preview stays unavailable
-for that project until a later rebuild passes a check. To produce a preview, review the
+after its turn. Even a successful check leaves no new site to serve. A preview of that project
+open in the same app stops before the first edit, and preview stays unavailable until a later
+rebuild passes a check. To produce a preview, review the
 project and its dependencies first, then run a normal rebuild only if you trust them.
 
 The check uses a read-only copy of `package.json` and, if present, `index.html`, `build.js`,

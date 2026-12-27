@@ -6,7 +6,7 @@ use super::*;
 use craft_anything_engine::mechanics::{self, SheetProblem};
 
 /// What every game brief asks for, so the check can read the numbers.
-pub const MECHANICS_CONTRACT: &str = "Keep the same values in app/mechanics.json, which Craft Anything reads after each build: {\"version\": 1, \"values\": [{\"name\": \"walk speed\", \"group\": \"movement\", \"value\": 4.5, \"unit\": \"m/s\", \"source\": \"function 0x140012a0\"}, {\"name\": \"crouch\", \"group\": \"controls\", \"value\": \"hold\", \"estimated\": true}]}. A value is a number, text or true/false; give each one its source or \"estimated\": true, and implement the sheet's behavior. Equivalent calculations and unit conversions are allowed. Craft Anything reads the sheet but does not yet measure runtime behavior against its values; literal presence does not verify their use.";
+pub const MECHANICS_CONTRACT: &str = "Keep the same values in app/mechanics.json, which Craft Anything's checks read: {\"version\": 1, \"values\": [{\"name\": \"walk speed\", \"group\": \"movement\", \"value\": 4.5, \"unit\": \"m/s\", \"source\": \"function 0x140012a0\"}, {\"name\": \"crouch\", \"group\": \"controls\", \"value\": \"hold\", \"estimated\": true}]}. A value is a number, text or true/false; give each one its source or \"estimated\": true, and implement the sheet's behavior. Equivalent calculations and unit conversions are allowed. Craft Anything reads the sheet but does not yet measure runtime behavior against its values; literal presence does not verify their use.";
 
 /// At most this many names are listed in a note.
 const LISTED: usize = 8;

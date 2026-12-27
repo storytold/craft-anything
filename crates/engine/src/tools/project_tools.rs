@@ -604,6 +604,15 @@ pub struct FolderParams {
 #[derive(Default)]
 struct Previews(Mutex<HashMap<PathBuf, craft_anything_platform::serve::StaticServer>>);
 
+/// Stop serving the preview of the project at `root` in this session, if one is open. The project
+/// may have been opened by another spelling of its path.
+pub fn stop_preview(session: &crate::Session, root: &std::path::Path) {
+    let Some(previews) = session.ext.get::<Previews>() else { return };
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root = real(root);
+    previews.0.lock().unwrap_or_else(PoisonError::into_inner).retain(|open, _| real(open) != root);
+}
+
 /// What a project's questions should get.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -930,10 +939,16 @@ fn project_preview(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     };
     if p.wait {
         ctx.report(None, format!("Serving {url} (stop to end)"));
-        while !ctx.cancel.is_cancelled() {
+        let mut blocked = None;
+        while !ctx.cancel.is_cancelled() && blocked.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(200));
+            // An offline edit, perhaps in another process, may have made this site out of date.
+            blocked = open(&p.project).ok().and_then(|now| crate::outputs::preview_site(&now).err());
         }
         previews.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&ws.root);
+        if let Some(e) = blocked {
+            return Err(e);
+        }
     }
     Ok(ToolOutput::Value(json!({"url": url, "site": site.display().to_string()})))
 }
@@ -1304,6 +1319,27 @@ mod tests {
         assert!(err.remediation.unwrap_or_default().contains("project_preview"));
         // Playing runs the builder's code: refused without consent.
         assert!(e.call("project_play", json!({"project": ws.root}), CallOptions::new(Caller::Mcp)).is_err());
+    }
+
+    /// The call that serves until it's cancelled holds the session, so nothing else can stop it.
+    #[test]
+    fn a_waiting_preview_ends_when_the_site_can_no_longer_be_shown() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Site", "A page", TargetRef::None).unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("index.html"), b"<h1>hi</h1>").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = ws.root.clone();
+        std::thread::spawn(move || {
+            let e = Engine::new(crate::testing::session());
+            let granted = CallOptions::new(Caller::Cli).with_consent(crate::Consent::Granted);
+            let _ = tx.send(e.call("project_preview", json!({"project": root, "wait": true}), granted).map(|_| ()));
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_err(), "it serves until something ends it");
+        ws.manifest.checks.push(crate::workspace::CheckResult::new(crate::workspace::CheckResult::OFFLINE, 1, false, ""));
+        ws.save().unwrap();
+        let ended = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the preview ended by itself");
+        assert_eq!(ended.unwrap_err().code, ErrorCode::NotSupported);
     }
 
     #[test]
