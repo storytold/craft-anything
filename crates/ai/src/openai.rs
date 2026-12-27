@@ -741,9 +741,21 @@ impl crate::window::Fetch for HttpVisionFetch<'_> {
 impl VisionFetch for HttpVisionFetch<'_> {
     fn post(&self, url: &str, body: &Value) -> Option<Value> {
         let (reader, call) = http::post_json(&self.agent, self.label, url, self.headers, body, self.count).ok()?;
-        let parsed: Option<Value> = serde_json::from_reader(reader).ok();
-        call.finish(&Ok(()));
-        parsed
+        use std::io::Read;
+        const MAX_BYTES: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        let parsed = reader
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("Could not read vision response: {e}")))
+            .and_then(|_| {
+                if bytes.len() as u64 > MAX_BYTES {
+                    return Err(ToolError::new(ErrorCode::GarbledOutput, "Vision response exceeds 1 MiB."));
+                }
+                serde_json::from_slice::<Value>(&bytes).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, format!("Invalid vision response: {e}")))
+            });
+        call.finish(&parsed);
+        parsed.ok()
     }
 }
 
@@ -1431,6 +1443,59 @@ fn react_postprocess(r: &mut TurnResult, tools: &[ToolDef], react: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn post_synthetic_vision_response(body: Vec<u8>, declared_len: Option<usize>) -> Option<Value> {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut content_len = 0;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut request_body = vec![0; content_len];
+            reader.read_exact(&mut request_body).unwrap();
+            let declared_len = declared_len.unwrap_or(body.len());
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {declared_len}\r\nconnection: close\r\n\r\n").unwrap();
+            stream.write_all(&body).unwrap();
+        });
+        let fetch = HttpVisionFetch {
+            agent: ureq::Agent::new_with_defaults(),
+            label: "test",
+            headers: &[],
+            count: None,
+            seen: std::cell::RefCell::new(BTreeMap::new()),
+        };
+        fetch.post(&format!("http://{address}/vision"), &json!({}))
+    }
+
+    #[test]
+    fn vision_metadata_response_is_bounded_and_read_errors_are_rejected() {
+        const MAX_BYTES: usize = 1024 * 1024;
+        let mut at_limit = br#"{"vision":true}"#.to_vec();
+        at_limit.resize(MAX_BYTES, b' ');
+        assert_eq!(post_synthetic_vision_response(at_limit, None), Some(json!({"vision": true})));
+
+        let mut over_limit = br#"{"vision":true}"#.to_vec();
+        over_limit.resize(MAX_BYTES + 1, b' ');
+        assert_eq!(post_synthetic_vision_response(over_limit, None), None);
+
+        assert_eq!(post_synthetic_vision_response(br#"{"vision":true}"#.to_vec(), Some(64)), None);
+        assert_eq!(post_synthetic_vision_response(b"not json".to_vec(), None), None);
+    }
     use crate::model::Effort;
 
     #[test]
