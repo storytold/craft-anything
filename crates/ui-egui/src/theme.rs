@@ -259,7 +259,12 @@ fn ui_fonts_for(ui_language: &str, craft_faces: &[EmbeddedFace]) -> UiFonts<'sta
         .app_face("Figtree", FontData::from_static(FIGTREE).tweak(tweak(400.0)), &[FontRef::proportional()])
         .app_face("Figtree-Medium", FontData::from_static(FIGTREE).tweak(tweak(500.0)), &[FontRef::named(MEDIUM)])
         .app_face("Figtree-SemiBold", FontData::from_static(FIGTREE).tweak(tweak(600.0)), &[FontRef::named(SEMIBOLD)])
-        .app_face("JetBrainsMono", FontData::from_static(JETBRAINS_MONO), &[FontRef::monospace()])
+        // The bundled code face also covers shortcut symbols such as the Command key.
+        .app_face(
+            "JetBrainsMono",
+            FontData::from_static(JETBRAINS_MONO),
+            &[FontRef::monospace(), FontRef::proportional(), FontRef::named(MEDIUM), FontRef::named(SEMIBOLD)],
+        )
         // Keep egui's Latin/Cyrillic/Greek and symbol faces ahead of CJK craft-fonts (see #1808).
         .egui_face("Ubuntu-Light", &[FontRef::proportional(), FontRef::monospace(), FontRef::named(MEDIUM), FontRef::named(SEMIBOLD)])
         .egui_face("Hack", &[FontRef::monospace()])

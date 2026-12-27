@@ -620,6 +620,9 @@ mod tests {
 
     #[test]
     fn a_pinned_website_reuses_its_origin_after_restart() {
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Site", "a page", TargetRef::None).unwrap();
         let dist = ws.app_dir().join("dist");
@@ -633,13 +636,31 @@ mod tests {
             (pin, result["result"]["url"].as_str().unwrap().to_owned())
         };
         let address = url.trim_start_matches("http://").trim_end_matches('/');
-        let occupied = std::net::TcpListener::bind(address).unwrap();
+        // A process spawned by another test can inherit a listener until it execs.
+        let timeout = Duration::from_secs(10);
+        let poll = Duration::from_millis(10);
+        let started = Instant::now();
+        let occupied = loop {
+            match std::net::TcpListener::bind(address) {
+                Err(error) if error.kind() == ErrorKind::AddrInUse && started.elapsed() < timeout => std::thread::sleep(poll),
+                result => break result.unwrap(),
+            }
+        };
+        let port = occupied.local_addr().unwrap().port();
+        let port_conflict = format!("Pinned website port {port} is already in use");
         let e = Engine::new(crate::testing::session());
-        let error = e.call("project_pin_open", json!({"project": ws.root, "pin": pin}), opts()).unwrap_err();
-        assert!(error.message.contains("port"), "{error:?}");
+        let open = || e.call("project_pin_open", json!({"project": ws.root, "pin": pin}), opts());
+        let error = open().unwrap_err();
+        assert!(error.message.starts_with(&port_conflict), "{error:?}");
         drop(occupied);
 
-        let reopened = e.call("project_pin_open", json!({"project": ws.root, "pin": pin}), opts()).unwrap().to_json();
+        let started = Instant::now();
+        let reopened = loop {
+            match open() {
+                Err(error) if error.message.starts_with(&port_conflict) && started.elapsed() < timeout => std::thread::sleep(poll),
+                result => break result.unwrap().to_json(),
+            }
+        };
         assert_eq!(reopened["result"]["url"], url);
         assert!(fetch(&url).ends_with("pinned build"));
     }
