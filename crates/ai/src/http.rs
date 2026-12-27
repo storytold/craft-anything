@@ -298,6 +298,12 @@ fn response_detail(value: &Value) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next POST, just before its body is handed to the connection.
+    pub(crate) static BEFORE_SEND: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 /// POST JSON and return a reader over the (streamed) body; errors on non-2xx.
 pub fn post_json(
     agent: &ureq::Agent,
@@ -307,8 +313,22 @@ pub fn post_json(
     body: &Value,
     count: Option<Count<'_>>,
 ) -> Result<(Box<dyn Read + Send>, Call), ToolError> {
+    post_serialized(agent, what, url, headers, body.to_string(), &Stop::default(), count)
+}
+
+/// [`post_json`] for a body that is already serialized: those bytes are sent as they are, unless
+/// `stop` is set by the time the send is about to begin.
+pub(crate) fn post_serialized(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: String,
+    stop: &Stop,
+    count: Option<Count<'_>>,
+) -> Result<(Box<dyn Read + Send>, Call), ToolError> {
     let mut call = Call::start(count);
-    let sent = send_json(agent, what, url, headers, body, &mut call);
+    let sent = send_json(agent, what, url, headers, body, stop, &mut call);
     match sent {
         Ok(reader) => Ok((reader, call)),
         Err(e) => {
@@ -319,12 +339,26 @@ pub fn post_json(
     }
 }
 
-fn send_json(agent: &ureq::Agent, what: &str, url: &str, headers: &[(&str, String)], body: &Value, call: &mut Call) -> Result<Box<dyn Read + Send>, ToolError> {
+fn send_json(
+    agent: &ureq::Agent,
+    what: &str,
+    url: &str,
+    headers: &[(&str, String)],
+    body: String,
+    stop: &Stop,
+    call: &mut Call,
+) -> Result<Box<dyn Read + Send>, ToolError> {
     let mut req = agent.post(url).header("content-type", "application/json");
     for (k, v) in headers {
         req = req.header(*k, v.as_str());
     }
-    let resp = req.send(body.to_string()).map_err(|e| net_error(what, url, e))?;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_SEND.take() {
+        hook();
+    }
+    // The last look at `stop`. A send that gets past this may run to its end.
+    stop.check().map_err(|e| e.with_details(serde_json::json!({ UNSENT_KEY: true })))?;
+    let resp = req.send(body).map_err(|e| net_error(what, url, e))?;
     let status = resp.status().as_u16();
     call.answered(status);
     if !(200..300).contains(&status) {

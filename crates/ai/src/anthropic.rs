@@ -443,11 +443,10 @@ impl ChatModel for Anthropic {
         stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         crate::model::validate_request_images(req.messages, IMAGE_LIMITS)?;
         let fitted = crate::pictures::for_anthropic(req, &self.base_url, &self.model, |req| self.body(req));
-        let request = fitted.checked_body("Anthropic", &mut self.left_out_told, on_delta)?;
-        stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
+        let request = fitted.checked_body("Anthropic", &mut self.left_out_told, on_delta, stop)?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
-        let (body, call) = http::post_json(&agent, "Anthropic", &self.url("messages"), &self.headers(), &request, count)?;
+        let (body, call) = http::post_serialized(&agent, "Anthropic", &self.url("messages"), &self.headers(), request, stop, count)?;
         http::read_reply(body, call, StreamState::default(), &self.model, on_delta, stop)
     }
 

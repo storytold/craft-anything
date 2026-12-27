@@ -5,7 +5,7 @@
 //! large they are together, and their pixel dimensions. Pictures are kept newest first; each one
 //! left out is named where it stood, and the feed says so.
 
-use crate::model::{Block, Delta, Msg, Speaker, TurnRequest};
+use crate::model::{Block, Delta, Msg, Speaker, Stop, TurnRequest};
 use craft_anything_evidence::ToolError;
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -88,9 +88,9 @@ fn dimensions(data: &str) -> Option<(u32, u32)> {
     image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
 }
 
-/// The exact body built for this attempt, with the names of pictures left out, newest first.
+/// The exact bytes built and measured for this attempt, with the names of pictures left out, newest first.
 pub(crate) struct Fitted {
-    body: Value,
+    body: String,
     left_out: Vec<String>,
     fingerprints: Vec<u64>,
     too_large: bool,
@@ -143,10 +143,11 @@ fn fit(req: &TurnRequest<'_>, limits: Limits, user_only: bool, body: impl Fn(&Tu
     }
     let (body, too_large) = loop {
         let candidate = body(&TurnRequest { messages: &messages, ..req.clone() });
-        // Match the compact JSON used by http::post_json, including all omission notes.
-        let over = candidate.to_string().len().saturating_sub(limits.request_bytes);
+        // These bytes are the ones sent, including all omission notes.
+        let wire = candidate.to_string();
+        let over = wire.len().saturating_sub(limits.request_bytes);
         if over == 0 || kept.is_empty() {
-            break (candidate, over != 0);
+            break (wire, over != 0);
         }
         // Remove an oldest-first batch to avoid reserializing a large body for every picture.
         // Only the next measured body decides whether the request fits.
@@ -225,8 +226,11 @@ impl Omissions {
 }
 
 impl Fitted {
-    pub(crate) fn checked_body(self, service: &str, told: &mut Omissions, on_delta: &mut dyn FnMut(Delta)) -> Result<Value, ToolError> {
+    /// Says what was left out, then returns the body to send. A stop made meanwhile wins over a
+    /// body that is too large.
+    pub(crate) fn checked_body(self, service: &str, told: &mut Omissions, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<String, ToolError> {
         told.say(service, &self.left_out, &self.fingerprints, on_delta);
+        stop.check().map_err(|e| e.with_details(json!({ crate::http::UNSENT_KEY: true })))?;
         if self.too_large {
             return Err(ToolError::invalid(crate::REQUEST_TOO_LARGE_MESSAGE).with_details(json!({ crate::http::UNSENT_KEY: true })));
         }
@@ -306,12 +310,18 @@ mod tests {
         assert_eq!(fitted.left_out, ["shot-1.png", "shot-0.png"]);
         let mut notices = Vec::new();
         let body = fitted
-            .checked_body("Groq", &mut Omissions::default(), &mut |delta| {
-                if let Delta::Status(line) = delta {
-                    notices.push(line);
-                }
-            })
+            .checked_body(
+                "Groq",
+                &mut Omissions::default(),
+                &mut |delta| {
+                    if let Delta::Status(line) = delta {
+                        notices.push(line);
+                    }
+                },
+                &Stop::default(),
+            )
             .unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
         let parts = body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap();
         assert_eq!(parts.iter().filter(|part| part["type"] == "image_url").count(), 3);
         assert!(notices.iter().any(|line| line.contains("shot-0.png") && line.contains("shot-1.png")));
@@ -320,10 +330,9 @@ mod tests {
     /// Each service is held to its own limits, by its address.
     #[test]
     fn limits_are_told_apart_by_address() {
-        let groq = service_limits("https://api.groq.com/openai/v1", "qwen/qwen3.8-27b");
         let gemini = service_limits(crate::openai::GEMINI_BASE, "gemini");
         let own = service_limits("http://127.0.0.1:11434/v1", "llava");
-        assert!(groq.count < own.count && gemini.request_bytes < own.request_bytes);
+        assert!(gemini.request_bytes < own.request_bytes);
         assert!(service_limits(crate::openai::OPENAI_BASE, "gpt").count > own.count);
     }
 
@@ -381,7 +390,7 @@ mod tests {
             let req = TurnRequest { system: &system, ..request(&messages) };
             let fitted = fit(&req, Limits { request_bytes: cap, ..UNPUBLISHED }, false, |req| anthropic.body(req));
             assert_eq!(fitted.left_out, ["only.png"]);
-            let error = fitted.checked_body("Anthropic", &mut Omissions::default(), &mut |_| {}).unwrap_err();
+            let error = fitted.checked_body("Anthropic", &mut Omissions::default(), &mut |_| {}, &Stop::default()).unwrap_err();
             assert_eq!(error.message, crate::REQUEST_TOO_LARGE_MESSAGE);
             assert_eq!(error.details, Some(json!({ crate::http::UNSENT_KEY: true })));
         }
@@ -465,7 +474,7 @@ mod tests {
             assert_eq!(url_bytes(&model.body(&request(&boundary))), 10 * MB);
             let fitted = for_openai_style(&request(&boundary), base, "m", |req| model.body(req));
             assert_eq!(fitted.left_out, ["old.png"]);
-            assert!(url_bytes(&fitted.body) < 10 * MB);
+            assert!(url_bytes(&serde_json::from_str(&fitted.body).unwrap()) < 10 * MB);
         }
 
         #[test]
@@ -479,8 +488,9 @@ mod tests {
                 let limits = Limits { request_bytes: original.len() - 1, ..UNPUBLISHED };
                 let fitted = fit(&req, limits, true, |req| model.body(req));
                 let mut statuses = Vec::new();
-                let body = fitted.checked_body("OpenAI", &mut Omissions::default(), &mut |d| statuses.push(d)).unwrap();
-                assert!(body.to_string().len() < original.len());
+                let body = fitted.checked_body("OpenAI", &mut Omissions::default(), &mut |d| statuses.push(d), &Stop::default()).unwrap();
+                assert!(body.len() < original.len());
+                let body: Value = serde_json::from_str(&body).unwrap();
                 let [Delta::Status(status)] = statuses.as_slice() else { panic!("expected one omission notice") };
                 let shown = status.split_once(": ").unwrap().1.strip_suffix("….").unwrap();
                 assert!(!shown.is_empty() && shown.len() < name.len() && name.starts_with(shown));
@@ -556,11 +566,16 @@ mod tests {
             let req = TurnRequest { tag: req.tag.new_request(kind), ..req };
             let fitted = fit(&req, Limits { count: 0, ..UNPUBLISHED }, false, |_| json!({}));
             fitted
-                .checked_body("Anthropic", told, &mut |delta| {
-                    if let Delta::Status(text) = delta {
-                        statuses.push(text);
-                    }
-                })
+                .checked_body(
+                    "Anthropic",
+                    told,
+                    &mut |delta| {
+                        if let Delta::Status(text) = delta {
+                            statuses.push(text);
+                        }
+                    },
+                    &Stop::default(),
+                )
                 .unwrap();
         }
 

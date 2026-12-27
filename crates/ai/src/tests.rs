@@ -2154,7 +2154,7 @@ fn a_picture_reaches_each_api_the_way_it_expects() {
     assert_eq!(seen[1].body["messages"][0]["content"][1], json!({"type": "text", "text": note}));
 }
 
-fn cancelling_from_picture_notice_sends_no_request(is_anthropic: bool) {
+fn cancelling_from_picture_notice_sends_no_request(is_anthropic: bool, system: String) {
     use crate::model::{Block, Delta, Effort, Msg, Speaker, Stop, TurnRequest};
     use base64::Engine as _;
     let mut file = std::io::Cursor::new(Vec::new());
@@ -2163,7 +2163,6 @@ fn cancelling_from_picture_notice_sends_no_request(is_anthropic: bool) {
     data.resize(3_000_000, 0);
     let blocks = vec![Block::Image { media_type: "image/png".into(), name: "wide.png".into(), data: base64::engine::general_purpose::STANDARD.encode(data) }];
     let messages = [Msg { role: Speaker::User, blocks }];
-    let system = "a".repeat(22_000_000);
     let request = TurnRequest { system: &system, messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
     let (url, seen) = mock(vec![(200, "text/event-stream", String::new())]);
     let stop = Stop::default();
@@ -2186,14 +2185,65 @@ fn cancelling_from_picture_notice_sends_no_request(is_anthropic: bool) {
     assert_eq!(error.details.as_ref().and_then(|d| d.get(http::UNSENT_KEY)), Some(&json!(true)));
 }
 
+/// Text that fits a compatible server's request budget beside no picture.
+fn text_that_fits() -> String {
+    "a".repeat(22_000_000)
+}
+
+/// Text that is over that budget by itself once each newline is escaped.
+fn text_too_large_by_itself() -> String {
+    "\n".repeat(12_500_000)
+}
+
 #[test]
 fn anthropic_cancelling_from_picture_notice_sends_no_request() {
-    cancelling_from_picture_notice_sends_no_request(true);
+    cancelling_from_picture_notice_sends_no_request(true, text_that_fits());
 }
 
 #[test]
 fn openai_cancelling_from_picture_notice_sends_no_request() {
-    cancelling_from_picture_notice_sends_no_request(false);
+    cancelling_from_picture_notice_sends_no_request(false, text_that_fits());
+}
+
+#[test]
+fn anthropic_cancelling_from_picture_notice_outranks_an_oversized_request() {
+    cancelling_from_picture_notice_sends_no_request(true, text_too_large_by_itself());
+}
+
+#[test]
+fn openai_cancelling_from_picture_notice_outranks_an_oversized_request() {
+    cancelling_from_picture_notice_sends_no_request(false, text_too_large_by_itself());
+}
+
+/// A stop that lands after the turn has built its request, before the send begins, sends nothing.
+fn cancelling_as_the_send_begins_sends_no_request(is_anthropic: bool) {
+    use crate::model::{Block, Effort, Msg, Speaker, Stop, TurnRequest};
+    let messages = [Msg { role: Speaker::User, blocks: vec![Block::Text { text: "status?".into() }] }];
+    let request = TurnRequest { system: "S", messages: &messages, tools: &[], effort: Effort::Low, max_tokens: 100, tag: Default::default() };
+    let (url, seen) = mock(vec![(200, "text/event-stream", String::new())]);
+    let stop = Stop::default();
+    let cancel = stop.clone();
+    http::BEFORE_SEND.set(Some(Box::new(move || cancel.stop())));
+    let result = if is_anthropic {
+        anthropic::Anthropic::new(Some(&url), String::new(), "scripted").turn(&request, &mut |_| {}, &stop)
+    } else {
+        openai::OpenAi::compatible("Local", &url, None, "scripted").turn(&request, &mut |_| {}, &stop)
+    };
+    assert!(stop.is_stopped(), "the send was never reached");
+    assert!(seen.lock().unwrap().is_empty(), "a turn cancelled before its send must not POST");
+    let error = result.unwrap_err();
+    assert_eq!(error.code, craft_anything_evidence::ErrorCode::Cancelled);
+    assert_eq!(error.details.as_ref().and_then(|d| d.get(http::UNSENT_KEY)), Some(&json!(true)));
+}
+
+#[test]
+fn anthropic_cancelling_as_the_send_begins_sends_no_request() {
+    cancelling_as_the_send_begins_sends_no_request(true);
+}
+
+#[test]
+fn openai_cancelling_as_the_send_begins_sends_no_request() {
+    cancelling_as_the_send_begins_sends_no_request(false);
 }
 
 /// #3327: pictures are bounded as a whole before they're sent. No request carries more of them
