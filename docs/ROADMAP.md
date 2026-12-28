@@ -486,7 +486,7 @@ Every round spends the person's money or quota. One that can't do anything shoul
       9.4M tokens in 19 minutes of the first stage, never compiled). Try again carries on
 - [x] A step on an API backend stops as soon as the same tool is called 5 times in a row with the
       same input, runs nothing else from that reply and says so (`MAX_IDENTICAL_TOOL_CALLS` in
-      `agent.rs`). Tools that follow or carry on work (`REPEATABLE_TOOLS`) and builds that ran and
+      `agent.rs`). Successful calls to tools that follow or carry on work (`REPEATABLE_TOOLS`) and builds that ran and
       failed (`MAX_FAILED_BUILDS`) don't count
 - [x] An unreadable `usage.json` no longer reads as all zeros, which could show $0 for a build that
       spent money. `ProjectUsage::read` tells a missing file (nothing used) from one that can't be

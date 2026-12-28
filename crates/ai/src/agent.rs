@@ -44,7 +44,8 @@ pub const MAX_FAILED_BUILDS: u32 = 25;
 const MAX_IDENTICAL_TOOL_CALLS: u32 = 5;
 
 /// Tools the spin guard doesn't count: asking again with the same input is how they are used,
-/// to follow work that is still running or to carry it on. A build that failed isn't counted
+/// to follow work that is still running or to carry it on. Calls that fail still count.
+/// A build that failed isn't counted
 /// either: [`MAX_FAILED_BUILDS`] is its limit.
 const REPEATABLE_TOOLS: &[&str] = &[
     "rebuild_status",
@@ -1174,13 +1175,12 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: true });
                 continue;
             }
-            if REPEATABLE_TOOLS.contains(&name.as_str()) {
-                self.spin_guard.reset();
-            } else {
-                self.spin_guard.record(name, input);
-            }
+            self.spin_guard.record(name, input);
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
+            if ok && REPEATABLE_TOOLS.contains(&name.as_str()) {
+                self.spin_guard.reset();
+            }
             self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
@@ -1714,6 +1714,9 @@ pub(crate) mod tests {
                     json!({"command": "cargo build", "exit_code": 0, "succeeded": input.get("ok").and_then(Value::as_bool) == Some(true)}),
                 ));
             }
+            if id == "rebuild_status" && input.get("broken").is_some() {
+                return Err(ToolError::invalid("status unavailable"));
+            }
             if id == "look" && input.get("large").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolOutput::Value(json!({"content": "n".repeat(8000)})));
             }
@@ -2093,6 +2096,32 @@ pub(crate) mod tests {
         let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
         let (events, _) = spin_run(vec![turn(spin_batch("rebuild_status", limit + 2), StopReason::ToolUse), done], None);
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    }
+
+    #[test]
+    fn spin_guard_counts_failed_polls() {
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        let calls = (0..limit + 2).map(|i| Block::ToolUse { id: format!("c{i}"), name: "rebuild_status".into(), input: json!({"broken": true}) }).collect();
+        let (events, _) = spin_run(vec![turn(calls, StopReason::ToolUse)], None);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))), "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit);
+    }
+
+    #[test]
+    fn spin_guard_resets_between_steps() {
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        let turns = vec![turn(spin_batch("look", limit), StopReason::ToolUse), turn(spin_batch("look", limit), StopReason::ToolUse)];
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let script = Scripted { turns: VecDeque::from(turns), seen: Arc::default() };
+        let slot =
+            ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 40, context_tokens: 0, tools: Default::default() };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
+        for message in ["inspect it", "try again"] {
+            c.send(message);
+            let events = drain_until_done(&mut c, |_, _| {});
+            assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))), "{events:?}");
+            assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit);
+        }
     }
 
     /// A build that failed is left to [`MAX_FAILED_BUILDS`]; one that succeeds or can't run counts.
