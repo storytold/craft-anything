@@ -146,6 +146,16 @@ fn a_damaged_system_data_attribute_leaves_the_file_unrecovered() {
 }
 
 #[test]
+fn a_second_system_data_attribute_leaves_the_file_unrecovered() {
+    let mut data = image(&[7; 100]);
+    set_tail(&mut data, INODE, &[7; 40]);
+    data.copy_within(INODE + 164..INODE + 184, INODE + 184);
+    let result = extfs::read(&data, &Limits::default());
+    assert!(!result.complete);
+    assert!(result.entries.iter().find(|e| e.path == "hello.txt").unwrap().data.is_none());
+}
+
+#[test]
 fn inline_directories_list_both_of_their_parts() {
     let mut data = image(b"content");
     inline_sub(&mut data);

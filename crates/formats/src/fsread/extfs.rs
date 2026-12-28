@@ -224,8 +224,8 @@ fn inline_tail<'a>(data: &'a [u8], sb: &Sb, inode_off: usize) -> Option<&'a [u8]
         let name_len = usize::from(r.u8(at)?);
         let name = inode.get(at + 16..at + 16 + name_len)?;
         if r.u8(at + 1)? == 7 && name == b"data" {
-            // A value kept in an inode of its own can't be inline data.
-            if r.u32_le(at + 4)? != 0 {
+            // A value kept in an inode of its own can't be inline data, and two values can't both be.
+            if r.u32_le(at + 4)? != 0 || found.is_some() {
                 return None;
             }
             found = Some((usize::from(r.u16_le(at + 2)?), usize::try_from(r.u32_le(at + 8)?).ok()?));
