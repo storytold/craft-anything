@@ -110,8 +110,12 @@ serves its tools, telling them apart by `ctx.tool`.
 
 A program that runs beside Craft Anything (a phone notifier, a status light, a home dashboard) needs
 no plugin and no code here: `craft-anything-cli` answers in JSON, and the program never has to read
-or write a project's own files. Pass parameters with `--json '{…}'`; the answer is `{"result": …}`,
-or `{"error": {"message": …}}`.
+or write a project's own files. Pass parameters with `--json '{…}'`; an answer is `{"result": …}` with
+exit code 0, or `{"error": {"message": …}}` with exit code 1.
+
+A usage error is not an answer. A malformed `--json`, an unknown tool or an unknown option writes
+`error: <message>` to stderr only, exits with code 2, and puts nothing on stdout. So read stdout as
+JSON only when the exit code is 0 or 1, and show the stderr line when it is 2.
 
 | To | Call |
 |---|---|
@@ -121,9 +125,17 @@ or `{"error": {"message": …}}`.
 | Answer a question | `project-inbox-answer` with `project`, `id`, and `choice` or `text` |
 | See or set whether the builder asks at all | `project-questions-set` with `project` (and `mode`: `ask` or `decide`) |
 
-- Remember the last `total` and ask from there; without an `offset` you get the last page.
-- `questions` holds only what still waits. An `id` that is gone was answered or withdrawn, so update
-  what you showed.
+- A page holds at most 200 items and says where it starts (`conversation.offset`) and how many items
+  exist (`conversation.total`). Take the next page at `offset + items.len()`, not at `total`, which
+  can be far ahead of the page, and keep asking until you reach `total`; without an `offset` you get
+  the last page.
+- An `offset` is a place in a list, not a cursor over events. A builder appends to the answer it is
+  already writing and rewrites its checklist card in place, so an item you have read can grow while
+  `total` stays the same. Coming back to a project, reread its last page (a few dozen items) and
+  reconcile what changed, rather than trusting the position you saved.
+- `questions` holds only what still waits, and it skips a request whose file can't be read at that
+  moment. A question missing from it is not proof that it was answered or withdrawn: reread before
+  acting on the disappearance, and say it is no longer listed rather than that it was answered.
 - An `approval` lets the builder do something the person is asked about. Only the person answers one
   (`allow`: true or false), so a companion shows the whole request and passes on their own decision.
   It never decides, and a call from a coding agent is refused.
