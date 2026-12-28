@@ -45,25 +45,25 @@ const MAX_IDENTICAL_TOOL_CALLS: u32 = 5;
 
 /// Successful calls that follow work or operate on a live session may repeat.
 /// Other repeatable operations are checked against their structured results below.
-const REPEATABLE_TOOLS: &[&str] = &[
-    "rebuild_status",
-    "rebuild_activity_show",
-    "project_show",
-    "native_gdb_session_show",
-    "native_rizin_session_show",
-    "native_cutter_command_run",
-    "frida_session_show",
-];
+const REPEATABLE_TOOLS: &[&str] =
+    &["rebuild_activity_show", "project_show", "native_gdb_session_show", "native_rizin_session_show", "native_cutter_command_run"];
 
 fn repeatable_result(name: &str, out: &ToolOutput) -> bool {
     if REPEATABLE_TOOLS.contains(&name) {
         return true;
+    }
+    if name == "rebuild_status" {
+        let ToolOutput::Value(result) = out else { return false };
+        return result.get("running").and_then(Value::as_bool) == Some(true) || result.get("queued").and_then(Value::as_u64).is_some();
     }
     let ToolOutput::Evidence(evidence) = out else { return false };
     let result = &evidence.result;
     match name {
         "game_pak_extract" => result.get("taken").and_then(Value::as_u64).is_some_and(|n| n > 0),
         "native_source_folder_write" => result.get("written_now").and_then(Value::as_u64).is_some_and(|n| n > 0),
+        "frida_session_show" => {
+            result.get("console_alive").and_then(Value::as_bool) == Some(true) || result.get("more_output").and_then(Value::as_bool) == Some(true)
+        }
         "native_gdb_command_run" => {
             result.get("error").is_some_and(Value::is_null) && result.get("result").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s != "error"))
         }
@@ -1711,6 +1711,7 @@ pub(crate) mod tests {
                 | "rebuild_status"
                 | "game_pak_extract"
                 | "native_source_folder_write"
+                | "frida_session_show"
                 | "native_gdb_command_run"
                 | "native_rizin_session_command_run" => Some(Toolset::Core),
                 "danger" => Some(Toolset::Runtime),
@@ -1732,6 +1733,9 @@ pub(crate) mod tests {
             }
             if id == "rebuild_status" && input.get("broken").is_some() {
                 return Err(ToolError::invalid("status unavailable"));
+            }
+            if id == "rebuild_status" {
+                return Ok(ToolOutput::Value(input.get("status").cloned().unwrap_or_else(|| json!({"running": true, "queued": null}))));
             }
             if let Some(result) = input.get("evidence_result") {
                 use craft_anything_evidence::{Environment, EvidenceBuilder, Subject};
@@ -2134,6 +2138,7 @@ pub(crate) mod tests {
         for (name, good, bad) in [
             ("game_pak_extract", json!({"taken": 1, "left": 3}), json!({"taken": 0, "left": 3})),
             ("native_source_folder_write", json!({"written_now": 1, "finished": false}), json!({"written_now": 0, "finished": true})),
+            ("frida_session_show", json!({"console_alive": false, "more_output": true}), json!({"console_alive": false, "more_output": false})),
             ("native_gdb_command_run", json!({"error": null, "result": "done"}), json!({"error": "failed", "result": "error"})),
             ("native_rizin_session_command_run", json!({"errors": []}), json!({"errors": ["failed"]})),
         ] {
@@ -2149,6 +2154,23 @@ pub(crate) mod tests {
                 );
                 assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), if stops { limit } else { limit + 2 });
             }
+        }
+    }
+
+    #[test]
+    fn spin_guard_stops_polling_a_finished_build() {
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        for (status, stops) in [
+            (json!({"running": true, "queued": null}), false),
+            (json!({"running": false, "queued": 1}), false),
+            (json!({"running": false, "queued": null}), true),
+        ] {
+            let calls =
+                (0..limit + 2).map(|i| Block::ToolUse { id: format!("c{i}"), name: "rebuild_status".into(), input: json!({"status": status}) }).collect();
+            let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+            let (events, _) = spin_run(vec![turn(calls, StopReason::ToolUse), done], None);
+            assert_eq!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))), stops, "{events:?}");
+            assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), if stops { limit } else { limit + 2 });
         }
     }
 
