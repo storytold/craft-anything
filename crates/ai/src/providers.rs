@@ -106,6 +106,15 @@ pub const PROVIDERS: &[Provider] = &[
         default_model: "anthropic/claude-opus-5-5",
         catalog_id: "requesty",
     },
+    Provider {
+        name: "MartLLM",
+        kind: BackendKind::OpenaiCompatible,
+        base_url: "https://api.martllm.com/v1",
+        key_env: "MARTLLM_API_KEY",
+        alt_key_env: None,
+        default_model: "deepseek/deepseek-v4-pro",
+        catalog_id: "martllm",
+    },
 ];
 
 impl Provider {
@@ -280,6 +289,20 @@ mod tests {
         assert!(of_base("http://router.requesty.ai/v1").is_none());
         assert!(of_base("https://router.requesty.ai.example.test/v1").is_none());
         let found = env_key_with("https://router.requesty.ai/v1", |name| (name == "REQUESTY_API_KEY").then(|| "k".to_string()));
+        assert_eq!(found.as_deref(), Some("k"));
+    }
+
+    /// MartLLM's key goes to its own host only, and a base pasted without `/v1` still finds the row.
+    #[test]
+    fn martllm_key_goes_to_its_own_host_only() {
+        let p = of_base("https://api.martllm.com/v1").expect("MartLLM row");
+        assert_eq!(p.name, "MartLLM");
+        assert_eq!(p.key_env, "MARTLLM_API_KEY");
+        assert_eq!(of_base("https://api.martllm.com"), Some(p));
+        assert!(of_base("http://api.martllm.com/v1").is_none());
+        assert!(of_base("https://api.martllm.com.example.test/v1").is_none());
+        assert!(of_base("https://martllm.com/v1").is_none());
+        let found = env_key_with("https://api.martllm.com/v1", |name| (name == "MARTLLM_API_KEY").then(|| "k".to_string()));
         assert_eq!(found.as_deref(), Some("k"));
     }
 }
