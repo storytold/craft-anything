@@ -106,6 +106,30 @@ Code that defines tools at run time itself (a WASM host, a proxy for another pro
 `registry::RuntimeTool` with `Engine::shared_with`: owned names, a JSON schema, and a function that
 serves its tools, telling them apart by `ctx.tool`.
 
+## Companion programs: following builds from outside
+
+A program that runs beside Craft Anything (a phone notifier, a status light, a home dashboard) needs
+no plugin and no code here: `craft-anything-cli` answers in JSON, and the program never has to read
+or write a project's own files. Pass parameters with `--json '{…}'`; the answer is `{"result": …}`,
+or `{"error": {"message": …}}`.
+
+| To | Call |
+|---|---|
+| See every project and whether something is waiting | `project-list` |
+| Read what is new in one project | `project-show` with `project`, `offset` and `limit` (its `conversation` has `total` and `offset`) |
+| Read what the builder asks | `questions` in `project-show`: `id`, `kind` (`question` or `approval`), `title`, `detail`, `choices`, `allow_text`, `action` |
+| Answer a question | `project-inbox-answer` with `project`, `id`, and `choice` or `text` |
+| See or set whether the builder asks at all | `project-questions-set` with `project` (and `mode`: `ask` or `decide`) |
+
+- Remember the last `total` and ask from there; without an `offset` you get the last page.
+- `questions` holds only what still waits. An `id` that is gone was answered or withdrawn, so update
+  what you showed.
+- An `approval` lets the builder do something the person is asked about. Only the person answers one
+  (`allow`: true or false), so a companion shows the whole request and passes on their own decision.
+  It never decides, and a call from a coding agent is refused.
+- A question or a command can hold a password or a key. Hide those before text leaves the computer.
+- To let a builder reach the companion as well, let it serve MCP and add it as a plugin (see above).
+
 ## Workspace map
 
 ```text
