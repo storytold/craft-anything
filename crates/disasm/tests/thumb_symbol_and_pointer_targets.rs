@@ -3,7 +3,7 @@
 //! and data-section function pointers.
 
 use craft_anything_disasm::{Image, Limits, Mode, NoControl, Program, Xref, XrefKind};
-use craft_anything_formats::{Arch, Binary, Export, Format, Section, Symbol, SymbolKind};
+use craft_anything_formats::{Arch, Binary, Export, Format, Section, Segment, Symbol, SymbolKind};
 use std::sync::Arc;
 
 /// Build a synthetic two-section (`.text` at `0x1000`, `.data` at `0x2000`) image for `arch`.
@@ -205,6 +205,77 @@ fn other_sym(name: &str, addr: u64) -> Symbol {
     Symbol { name: name.into(), demangled: None, addr, size: 0, kind: SymbolKind::Other, global: false, weak: false, defined: true, dynamic: false }
 }
 
+#[test]
+fn arm_hints_in_sectionless_images_stop_at_the_segment_boundary() {
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::Elf, Some(0x1001), &[0; 0x80], &[0; 8]);
+    bin.segments = bin
+        .sections
+        .drain(..)
+        .map(|s| Segment {
+            name: s.name,
+            addr: s.addr,
+            size: s.size,
+            file_offset: s.file_offset.unwrap(),
+            file_size: s.file_size,
+            read: true,
+            write: false,
+            exec: true,
+        })
+        .collect();
+    bin.symbols = vec![other_sym("$a", 0x1020), func_sym("arm", 0x1040, true)];
+    let img = Image::from_binary(bytes, bin);
+    assert_eq!(img.mode_at(0x1024), Some(Mode::A32));
+    assert_eq!(img.mode_at(0x1044), Some(Mode::A32));
+    assert_eq!(img.mode_at(0x2000), Some(Mode::T32));
+}
+
+#[test]
+fn arm_macho_aligned_addresses_preserve_the_thumb_entry_mode() {
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1001), &[0; 0x40], &[]);
+    bin.symbols = vec![func_sym("_helper", 0x1010, true)];
+    bin.function_starts = vec![0x1020];
+    let img = Image::from_binary(bytes, bin);
+    assert_eq!(img.mode_at(0x1010), Some(Mode::T32));
+    assert_eq!(img.mode_at(0x1020), Some(Mode::T32));
+}
+
+#[test]
+fn arm_macho_untagged_entry_uses_explicit_thumb_evidence() {
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1000), &[0; 0x40], &[]);
+    bin.symbols = vec![func_sym("_helper", 0x1021, true)];
+    let img = Image::from_binary(bytes, bin);
+    assert_eq!(img.mode_at(0x1020), Some(Mode::T32));
+    assert_eq!(img.mode_at(0x1000), Some(Mode::T32));
+}
+
+#[test]
+fn arm_defined_function_at_zero_has_its_own_mode() {
+    let mut code = [0; 0x20];
+    code[..4].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // A32 bx lr
+    code[0x10..0x12].copy_from_slice(&0x4770u16.to_le_bytes()); // Thumb bx lr
+    let mut bin = Binary::raw(Arch::Arm, 0, code.len() as u64, 0);
+    bin.format = Format::Elf;
+    bin.entry = Some(0x11);
+    bin.symbols = vec![Symbol { size: 4, ..func_sym("zero", 0, true) }];
+    let img = Image::from_binary(Arc::from(code), bin);
+    assert_eq!(img.mode_at(0x10), Some(Mode::T32));
+    assert_eq!(img.mode_at(0), Some(Mode::A32));
+    let prog = Program::analyze(&img, &Limits::default(), &NoControl).unwrap();
+    let zero = prog.function_by_name("zero").unwrap();
+    assert_eq!((zero.entry, zero.insn_count), (0, 1));
+}
+
+#[test]
+fn arm_enclosing_symbol_resumes_after_a_shorter_symbol() {
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::Elf, Some(0x1000), &[0; 0x80], &[]);
+    bin.symbols = vec![Symbol { size: 0x40, ..func_sym("outer", 0x1011, true) }, Symbol { size: 0x10, ..func_sym("inner", 0x1020, false) }];
+    let img = Image::from_binary(bytes, bin);
+    assert_eq!(img.mode_at(0x1010), Some(Mode::T32));
+    assert_eq!(img.mode_at(0x102c), Some(Mode::A32));
+    assert_eq!(img.mode_at(0x1030), Some(Mode::T32));
+    assert_eq!(img.mode_at(0x1050), Some(Mode::A32));
+}
+
 /// An ARM program whose Thumb start-up code (`_start` at an odd entry) makes `Image::mode`
 /// `Mode::T32` must still decode even-address A32 functions (such as `bits`) as 4-byte A32 code
 /// in disassembly and pseudo-C.
@@ -301,6 +372,7 @@ fn arm_mapping_symbols_and_mixed_thumb_in_a32_entry_image() {
     ];
     bin.symbols = vec![
         other_sym("$a.0", 0x1000),
+        other_sym("$t", 0x1008),
         other_sym("$d.0", 0x1010),
         other_sym("$t.0", 0x1020),
         func_sym("arm_entry", 0x1000, true),
@@ -314,6 +386,7 @@ fn arm_mapping_symbols_and_mixed_thumb_in_a32_entry_image() {
     let img = Image::from_binary(Arc::from(raw), bin);
     assert_eq!(img.mode, Some(Mode::A32));
     assert_eq!(img.mode_at(0x1000), Some(Mode::A32));
+    assert_eq!(img.mode_at(0x1008), Some(Mode::T32));
     assert_eq!(img.mode_at(0x1010), Some(Mode::A32));
     assert_eq!(img.mode_at(0x1020), Some(Mode::T32));
     assert_eq!(img.mode_at(0x1030), Some(Mode::A32));

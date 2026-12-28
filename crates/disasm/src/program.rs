@@ -493,7 +493,7 @@ impl Program {
             seeds.push((clean(e), "entry_point"));
         }
         for s in &bin.symbols {
-            if s.defined && s.kind == SymbolKind::Function && s.addr != 0 {
+            if s.defined && s.kind == SymbolKind::Function && (s.addr != 0 || matches!(mode, Mode::A32 | Mode::T32)) {
                 seeds.push((clean(s.addr), "symbol"));
             }
         }

@@ -22,8 +22,8 @@ pub struct Image {
 struct ArmModes {
     /// ARM mapping symbols: `Some(Mode::A32)` for `$a`, `Some(Mode::T32)` for `$t`, `None` for `$d`.
     mapping: BTreeMap<u64, Option<Mode>>,
-    /// Function/export/entry/start addresses keyed by even address: `(size_or_zero, mode)`.
-    symbols: BTreeMap<u64, (u64, Mode)>,
+    /// At each start or end, the innermost active symbol’s original address and mode.
+    symbols: BTreeMap<u64, Option<(u64, Mode)>>,
 }
 
 fn mapping_symbol_mode(name: &str) -> Option<Option<Mode>> {
@@ -38,15 +38,19 @@ fn mapping_symbol_mode(name: &str) -> Option<Option<Mode>> {
     }
 }
 
-fn same_section(bin: &Binary, a: u64, b: u64) -> bool {
-    bin.section_at(a).map(|s| s.addr) == bin.section_at(b).map(|s| s.addr)
+fn same_region(bin: &Binary, a: u64, b: u64) -> bool {
+    match (bin.section_at(a), bin.section_at(b)) {
+        (Some(x), Some(y)) => std::ptr::eq(x, y),
+        (None, None) => bin.segment_at(a).zip(bin.segment_at(b)).is_some_and(|(x, y)| std::ptr::eq(x, y)),
+        _ => false,
+    }
 }
 
 fn collect_arm_symbols(bin: &Binary) -> BTreeMap<u64, (u64, Mode)> {
     let mut symbols: BTreeMap<u64, (u64, Mode)> = BTreeMap::new();
     let mut record = |addr: u64, size: u64| {
         let clean = addr & !1;
-        if addr != 0 && bin.is_exec(clean) {
+        if bin.is_exec(clean) {
             if addr & 1 == 1 {
                 symbols
                     .entry(clean)
@@ -55,24 +59,22 @@ fn collect_arm_symbols(bin: &Binary) -> BTreeMap<u64, (u64, Mode)> {
                         *mode = Mode::T32;
                     })
                     .or_insert((size, Mode::T32));
-            } else if addr & 3 == 0 {
+            } else if addr & 3 == 0 && bin.format != Format::MachO {
+                // Mach-O also uses untagged, word-aligned addresses for Thumb functions.
                 symbols.entry(clean).and_modify(|(sz, _)| *sz = (*sz).max(size)).or_insert((size, Mode::A32));
             }
         }
     };
-    if let Some(e) = bin.entry {
-        record(e, 0);
-    }
+    // A defined function can start at address zero in an executable section.
     for s in &bin.symbols {
         if s.defined && s.kind == SymbolKind::Function {
             record(s.addr, s.size);
         }
     }
-    for e in &bin.exports {
-        record(e.addr, 0);
-    }
-    for &f in &bin.function_starts {
-        record(f, 0);
+    for addr in bin.entry.into_iter().chain(bin.exports.iter().map(|e| e.addr)).chain(bin.function_starts.iter().copied()) {
+        if addr != 0 {
+            record(addr, 0);
+        }
     }
     symbols
 }
@@ -98,17 +100,35 @@ impl ArmModes {
                     .or_insert(mode);
             }
         }
-        Self { mapping, symbols: collect_arm_symbols(bin) }
+        // Resolve overlaps once. Scanning backwards past expired symbols on every
+        // instruction would make a run of gaps between functions quadratic.
+        let starts = collect_arm_symbols(bin);
+        let mut symbols = BTreeMap::new();
+        for (&addr, &(size, _)) in &starts {
+            symbols.insert(addr, None);
+            if size != 0 {
+                symbols.insert(addr.saturating_add(size), None);
+            }
+        }
+        let mut active = Vec::new();
+        for (&addr, hint) in &mut symbols {
+            while active.last().is_some_and(|&(start, size, _)| size != 0 && addr - start >= size) {
+                active.pop();
+            }
+            if let Some(&(size, mode)) = starts.get(&addr) {
+                if size == 0 {
+                    active.clear();
+                }
+                active.push((addr, size, mode));
+            }
+            *hint = active.last().map(|&(start, _, mode)| (start, mode));
+        }
+        Self { mapping, symbols }
     }
 
     fn mode_at(&self, bin: &Binary, va: u64) -> Option<Mode> {
-        let mapped = self.mapping.range(..=va).next_back().filter(|&(a, _)| same_section(bin, *a, va)).map(|(&a, &m)| (a, m));
-        let sym = self
-            .symbols
-            .range(..=va)
-            .next_back()
-            .filter(|&(a, (size, _))| same_section(bin, *a, va) && (*size == 0 || va < a.saturating_add(*size)))
-            .map(|(&a, &(_, m))| (a, m));
+        let mapped = self.mapping.range(..=va).next_back().filter(|&(a, _)| same_region(bin, *a, va)).map(|(&a, &m)| (a, m));
+        let sym = self.symbols.range(..=va).next_back().and_then(|(_, &hint)| hint).filter(|&(a, _)| same_region(bin, a, va));
         match (mapped, sym) {
             (Some((ma, mm)), Some((sa, _))) if ma >= sa => mm,
             (Some(_), Some((_, sm))) => Some(sm),
@@ -119,9 +139,9 @@ impl ArmModes {
     }
 }
 
-/// Select the built-in decoding mode for `bin`. Entryless ARM images (such as `.so` shared
-/// libraries) inspect distinct executable function symbols, exports, and function starts so Thumb
-/// libraries (`addr & 1 == 1`) are not decoded as 32-bit A32 code.
+/// Select the built-in decoding mode for `bin`. ARM images without a usable entry
+/// mode (including Mach-O with an untagged entry) use the distinct mode hints from
+/// executable functions, exports, and function starts.
 pub fn mode_for(bin: &Binary) -> Option<Mode> {
     match bin.arch {
         Arch::X86_16 => Some(Mode::X16),
@@ -130,8 +150,8 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
         Arch::Aarch64 => Some(Mode::A64),
         Arch::Arm => match bin.entry {
             Some(e) if e & 1 == 1 => Some(Mode::T32),
-            Some(_) => Some(Mode::A32),
-            None => {
+            Some(_) if bin.format != Format::MachO => Some(Mode::A32),
+            _ => {
                 let seen = collect_arm_symbols(bin);
                 let thumb = seen.values().filter(|&&(_, mode)| mode == Mode::T32).count();
                 let arm = seen.len().saturating_sub(thumb);

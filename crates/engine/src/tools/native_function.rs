@@ -652,7 +652,7 @@ fn native_instruction_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
 /// The instruction at `a` as the function's listing has it: in Thumb code an `it` before it can make
 /// it conditional.
 fn instruction_at(st: &super::native_common::NativeState, f: Option<&craft_anything_disasm::Function>, a: u64) -> Option<craft_anything_disasm::Insn> {
-    f.filter(|_| st.prog.mode == craft_anything_disasm::Mode::T32)
+    f.filter(|_| st.img.mode_at(a) == Some(craft_anything_disasm::Mode::T32))
         .and_then(|f| st.prog.instructions(&st.img, f, true).into_iter().find(|i| i.addr == a))
         .or_else(|| st.img.decode(a, true))
 }
@@ -847,18 +847,23 @@ mod tests {
     fn one_thumb_instruction_reads_as_in_its_function() {
         // cbz r1, 1f; it lt; 1: bxlt lr; movs r0, #1; bx lr. The `it` is in the block before the return.
         let code: Vec<u8> = [0xb101u16, 0xbfb8, 0x4770, 0x2001, 0x4770].iter().flat_map(|h| h.to_le_bytes()).collect();
-        let mut elf = tk::program_facts::elf_with_functions(&[("f", code)]);
-        // ARM, and an odd entry point: Thumb.
-        elf[18..20].copy_from_slice(&40u16.to_le_bytes());
-        elf[24..32].copy_from_slice(&0x1001u64.to_le_bytes());
-        let e = engine_with("prog", &elf);
-        let listed = call(&e, "native_function_instructions_list", json!({"function": "0x1000"}));
-        let rows = listed["result"]["instructions"].as_array().unwrap();
-        assert_eq!((rows.len(), &rows[2]["text"]), (5, &json!("bxlt lr")), "{listed}");
-        for row in rows {
-            let at = json!({"address": row["address"]});
-            assert_eq!(call(&e, "native_instruction_show", at.clone())["result"]["text"], row["text"]);
-            assert_eq!(call(&e, "native_call_site_resolve", at)["result"]["instruction"], row["text"]);
+        // Run the same Thumb block at a Thumb entry and behind an A32 entry (bx lr).
+        let thumb = vec![("f", code.clone())];
+        let mixed = vec![("start", 0xe12fff1eu32.to_le_bytes().to_vec()), ("$t", code)];
+        for (entry, function, funcs) in [(0x1001u64, "0x1000", thumb), (0x1000, "0x1010", mixed)] {
+            let mut elf = tk::program_facts::elf_with_functions(&funcs);
+            elf[18..20].copy_from_slice(&40u16.to_le_bytes());
+            elf[24..32].copy_from_slice(&entry.to_le_bytes());
+            let e = engine_with("prog", &elf);
+            let listed = call(&e, "native_function_instructions_list", json!({"function": function}));
+            let rows = listed["result"]["instructions"].as_array().unwrap();
+            assert_eq!((rows.len(), &rows[2]["text"]), (5, &json!("bxlt lr")), "{listed}");
+            for row in rows {
+                let at = json!({"address": row["address"]});
+                let shown = call(&e, "native_instruction_show", at.clone());
+                let site = call(&e, "native_call_site_resolve", at);
+                assert_eq!([&shown["result"]["text"], &site["result"]["instruction"]], [&row["text"]; 2], "{function}");
+            }
         }
     }
 
