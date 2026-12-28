@@ -44,16 +44,20 @@ pub const MAX_FAILED_BUILDS: u32 = 25;
 const MAX_IDENTICAL_TOOL_CALLS: u32 = 5;
 
 /// Tools the spin guard doesn't count: asking again with the same input is how they are used,
-/// to follow work that is still running or to carry it on. Failed builds have their own limit.
+/// to follow work that is still running or to carry it on. A build that failed isn't counted
+/// either: [`MAX_FAILED_BUILDS`] is its limit.
 const REPEATABLE_TOOLS: &[&str] = &[
-    BUILD_COMMAND_TOOL,
     "rebuild_status",
     "rebuild_activity_show",
     "project_show",
     "native_gdb_session_show",
+    "native_gdb_command_run",
     "native_rizin_session_show",
+    "native_rizin_session_command_run",
+    "native_cutter_command_run",
     "frida_session_show",
     "game_pak_extract",
+    "native_source_folder_write",
 ];
 
 #[derive(Default)]
@@ -1250,7 +1254,10 @@ impl AgentLoop {
                 {
                     match v.get("succeeded").and_then(Value::as_bool) {
                         Some(true) => self.failed_builds = 0,
-                        Some(false) => self.failed_builds = self.failed_builds.saturating_add(1),
+                        Some(false) => {
+                            self.failed_builds = self.failed_builds.saturating_add(1);
+                            self.spin_guard.reset();
+                        }
                         None => {}
                     }
                 }
@@ -1700,6 +1707,9 @@ pub(crate) mod tests {
                 return Err(ToolError::new(ErrorCode::ConsentRequired, "needs your OK"));
             }
             if id == "build_command_run" {
+                if input.get("broken").is_some() {
+                    return Err(ToolError::invalid("the command could not start"));
+                }
                 return Ok(ToolOutput::Value(
                     json!({"command": "cargo build", "exit_code": 0, "succeeded": input.get("ok").and_then(Value::as_bool) == Some(true)}),
                 ));
@@ -2085,16 +2095,41 @@ pub(crate) mod tests {
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
     }
 
-    /// A step that stops sends the model nothing more, so a waiting note must not count as read.
+    /// A build that failed is left to [`MAX_FAILED_BUILDS`]; one that succeeds or can't run counts.
     #[test]
-    fn spin_guard_stop_leaves_a_waiting_note_unclaimed() {
-        use crate::rebuild::notes;
-        let d = tempfile::tempdir().unwrap();
-        let dir = notes::notes_dir(d.path());
-        notes::hand_over(&dir, 7, "make it blue", None).unwrap();
+    fn spin_guard_counts_a_build_that_did_not_fail() {
         let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
-        spin_run(vec![turn(spin_batch("look", limit), StopReason::ToolUse)], Some(dir.clone()));
-        assert!(!notes::was_read(&dir, 7));
+        for input in [json!({"ok": true}), json!({"broken": true})] {
+            let build = |i| turn(vec![Block::ToolUse { id: format!("b{i}"), name: BUILD_COMMAND_TOOL.into(), input: input.clone() }], StopReason::ToolUse);
+            let (events, _) = spin_run((0..limit + 2).map(build).collect(), None);
+            assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))), "{input}: {events:?}");
+            assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit, "{input}");
+        }
+    }
+
+    /// A step that stops sends the model nothing more, so a waiting note must not count as read:
+    /// it reaches the model once, with the next step's results.
+    #[test]
+    fn a_stopped_step_leaves_a_waiting_note_for_the_next_one() {
+        use crate::rebuild::notes;
+        let repeated = spin_batch("look", MAX_IDENTICAL_TOOL_CALLS as usize);
+        let failed =
+            (0..MAX_FAILED_BUILDS).map(|i| Block::ToolUse { id: format!("b{i}"), name: BUILD_COMMAND_TOOL.into(), input: json!({"ok": false}) }).collect();
+        for stopping in [repeated, failed] {
+            let d = tempfile::tempdir().unwrap();
+            let dir = notes::notes_dir(d.path());
+            notes::hand_over(&dir, 7, "make it blue", None).unwrap();
+            let sent = |history: &[Msg]| {
+                history.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::Text { text } if text.contains("- make it blue"))).count()
+            };
+            spin_run(vec![turn(stopping.clone(), StopReason::ToolUse)], Some(dir.clone()));
+            assert!(!notes::was_read(&dir, 7));
+            let look = |id: &str| turn(vec![Block::ToolUse { id: id.into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+            let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+            let (_, history) = spin_run(vec![turn(stopping, StopReason::ToolUse), look("n1"), look("n2"), done], Some(dir.clone()));
+            assert!(notes::was_read(&dir, 7));
+            assert_eq!(sent(&history), 1, "{history:?}");
+        }
     }
 
     /// A note the person adds while an API-backend builder works reaches it at its next step,
