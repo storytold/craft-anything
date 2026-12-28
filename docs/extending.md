@@ -129,10 +129,13 @@ JSON only when the exit code is 0 or 1, and show the stderr line when it is 2.
   exist (`conversation.total`). Take the next page at `offset + items.len()`, not at `total`, which
   can be far ahead of the page, and keep asking until you reach `total`; without an `offset` you get
   the last page.
-- An `offset` is a place in a list, not a cursor over events. A builder appends to the answer it is
-  already writing and rewrites its checklist card in place, so an item you have read can grow while
-  `total` stays the same. Coming back to a project, reread its last page (a few dozen items) and
-  reconcile what changed, rather than trusting the position you saved.
+- An `offset` is a place in a list, not a cursor over events, and a page is not a snapshot: every
+  call reads the conversation again. A builder appends to the answer it is writing, rewrites its
+  checklist card in place wherever that card sits — a long conversation can push it well behind the
+  last page — and drops a folded plan, which moves later items to lower offsets. So read every page
+  you have not seen (if a lot arrived, the last page alone doesn't reach the oldest of them), and
+  when you come back reread and reconcile what you already showed as well as what is new, rather
+  than trusting the position you saved.
 - `questions` holds only what still waits, and it skips a request whose file can't be read at that
   moment. A question missing from it is not proof that it was answered or withdrawn: reread before
   acting on the disappearance, and say it is no longer listed rather than that it was answered.
