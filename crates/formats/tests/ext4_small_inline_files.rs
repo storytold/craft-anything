@@ -81,3 +81,107 @@ fn inline_directories_do_not_use_the_block_directory_layout() {
     assert!(result.entries.is_empty());
     assert!(result.warnings.iter().any(|w| w.contains("inline directory")));
 }
+
+/// Give an inode a `system.data` attribute with `value`, stored at the end of the inode.
+fn set_tail(data: &mut [u8], inode: usize, value: &[u8]) {
+    data[inode + 128..inode + 130].copy_from_slice(&32u16.to_le_bytes());
+    put32(data, inode + 160, 0xea02_0000);
+    data[inode + 164..inode + 180].fill(0);
+    data[inode + 164] = 4;
+    data[inode + 165] = 7;
+    data[inode + 166..inode + 168].copy_from_slice(&((92 - value.len()) as u16).to_le_bytes());
+    put32(data, inode + 172, value.len() as u32);
+    data[inode + 180..inode + 184].copy_from_slice(b"data");
+    data[inode + 256 - value.len()..inode + 256].copy_from_slice(value);
+}
+
+fn dir_entry(child: u32, rec_len: usize, name: &str) -> Vec<u8> {
+    let mut entry = child.to_le_bytes().to_vec();
+    entry.extend((rec_len as u16).to_le_bytes());
+    entry.extend([name.len() as u8, 0]);
+    entry.extend(name.as_bytes());
+    entry.resize(rec_len, 0);
+    entry
+}
+
+/// Turn the "sub" directory (inode 12) into an inline one: "note" in `i_block`, "late" (the file
+/// also named hello.txt) in the attribute.
+fn inline_sub(data: &mut [u8]) -> usize {
+    let sub = TABLE + 11 * 256;
+    put32(data, sub + 4, 60 + 16);
+    put32(data, sub + 32, 0x1000_0000);
+    put32(data, sub + 40, 2); // The parent's inode.
+    data[sub + 44..sub + 100].copy_from_slice(&dir_entry(13, 56, "note"));
+    set_tail(data, sub, &dir_entry(11, 16, "late"));
+    sub
+}
+
+#[test]
+fn longer_inline_files_continue_in_the_system_data_attribute() {
+    for length in [61, 100, 128] {
+        let payload: Vec<_> = (0..length).map(|i| (i * 17 + 1) as u8).collect();
+        let mut data = image(&payload);
+        set_tail(&mut data, INODE, &payload[60..]);
+        let result = extfs::read(&data, &Limits::default());
+        assert!(result.complete, "length {length}: {:?}", result.warnings);
+        assert_eq!(result.entries.iter().find(|e| e.path == "hello.txt").unwrap().data.as_deref(), Some(payload.as_slice()));
+    }
+}
+
+#[test]
+fn a_damaged_system_data_attribute_leaves_the_file_unrecovered() {
+    let payload = [7; 100];
+    let mut good = image(&payload);
+    set_tail(&mut good, INODE, &payload[60..]);
+    // The attribute area's magic, the name, a value in another inode, a value over the entries,
+    // a value past the inode, and one too short for the file's size.
+    for (at, value) in [(162, 0), (180, 0), (168, 9), (166, 0), (166, 90), (172, 39)] {
+        let mut data = good.clone();
+        data[INODE + at..INODE + at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+        let result = extfs::read(&data, &Limits::default());
+        assert!(!result.complete, "offset {at}");
+        assert!(result.entries.iter().find(|e| e.path == "hello.txt").unwrap().data.is_none(), "offset {at}");
+        assert!(result.entries.iter().any(|e| e.path == "sub/note"), "offset {at}: the rest is still read");
+    }
+}
+
+#[test]
+fn inline_directories_list_both_of_their_parts() {
+    let mut data = image(b"content");
+    inline_sub(&mut data);
+    let result = extfs::read(&data, &Limits::default());
+    assert!(result.complete, "{:?}", result.warnings);
+    assert_eq!(result.entries.iter().find(|e| e.path == "sub/note").unwrap().data.as_deref(), Some(b"nested note".as_slice()));
+    assert_eq!(result.entries.iter().find(|e| e.path == "sub/late").unwrap().data.as_deref(), Some(b"content".as_slice()));
+}
+
+#[test]
+fn an_inline_directory_entry_stays_in_its_own_part() {
+    let mut data = image(b"content");
+    let sub = inline_sub(&mut data);
+    data[sub + 48..sub + 50].copy_from_slice(&72u16.to_le_bytes()); // Runs on into the attribute.
+    let result = extfs::read(&data, &Limits::default());
+    assert!(!result.complete);
+    assert!(result.entries.iter().any(|e| e.path == "sub/late"), "the attribute's own list is still read");
+}
+
+#[test]
+fn inline_symlinks_continue_in_the_system_data_attribute() {
+    let target = "t/".repeat(40);
+    let mut data = image(target.as_bytes());
+    set_tail(&mut data, INODE, &target.as_bytes()[60..]);
+    data[INODE..INODE + 2].copy_from_slice(&0xa1ffu16.to_le_bytes());
+    let result = extfs::read(&data, &Limits::default());
+    assert!(result.complete, "{:?}", result.warnings);
+    assert_eq!(result.entries.iter().find(|e| e.path == "hello.txt").unwrap().symlink_target.as_deref(), Some(target.as_str()));
+}
+
+#[test]
+fn hostile_inline_images_never_panic() {
+    let mut base = image(&[7; 100]);
+    set_tail(&mut base, INODE, &[7; 40]);
+    inline_sub(&mut base);
+    for mutated in craft_anything_testkit::mutations(&base) {
+        let _ = extfs::read(&mutated, &Limits::default());
+    }
+}
