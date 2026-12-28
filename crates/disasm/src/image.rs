@@ -13,8 +13,13 @@ pub struct Image {
     pub data: Arc<[u8]>,
     /// Decoding mode; `None` when the architecture isn't supported by the built-in decoder.
     pub mode: Option<Mode>,
-    arm_modes: ArmModes,
+    arm_modes: BTreeMap<ArmRegion, ArmModes>,
 }
+
+// Equal start and size cover exactly the same addresses. Binary picks the same
+// section (or segment) throughout a tie, even when other regions overlap it.
+type ArmRegion = (u64, u64);
+type ArmSymbols = BTreeMap<u64, (u64, Mode)>;
 
 /// Per-address ARM/Thumb mode hints from ELF mapping symbols (`$a`, `$t`, `$d`) and tagged
 /// executable symbols, exports, entry points, and function starts.
@@ -38,19 +43,19 @@ fn mapping_symbol_mode(name: &str) -> Option<Option<Mode>> {
     }
 }
 
-fn same_region(bin: &Binary, a: u64, b: u64) -> bool {
-    match (bin.section_at(a), bin.section_at(b)) {
-        (Some(x), Some(y)) => std::ptr::eq(x, y),
-        (None, None) => bin.segment_at(a).zip(bin.segment_at(b)).is_some_and(|(x, y)| std::ptr::eq(x, y)),
-        _ => false,
+fn arm_region(bin: &Binary, va: u64) -> Option<ArmRegion> {
+    if let Some(s) = bin.section_at(va) {
+        return s.exec.then_some((s.addr, s.size));
     }
+    bin.segment_at(va).filter(|s| s.exec).map(|s| (s.addr, s.size))
 }
 
-fn collect_arm_symbols(bin: &Binary) -> BTreeMap<u64, (u64, Mode)> {
-    let mut symbols: BTreeMap<u64, (u64, Mode)> = BTreeMap::new();
+fn collect_arm_symbols(bin: &Binary) -> BTreeMap<ArmRegion, ArmSymbols> {
+    let mut regions = BTreeMap::<_, ArmSymbols>::new();
     let mut record = |addr: u64, size: u64| {
         let clean = addr & !1;
-        if bin.is_exec(clean) {
+        if let Some(region) = arm_region(bin, clean) {
+            let symbols = regions.entry(region).or_default();
             if addr & 1 == 1 {
                 symbols
                     .entry(clean)
@@ -76,21 +81,24 @@ fn collect_arm_symbols(bin: &Binary) -> BTreeMap<u64, (u64, Mode)> {
             record(addr, 0);
         }
     }
-    symbols
+    regions
 }
 
 impl ArmModes {
-    fn from_binary(bin: &Binary) -> Self {
+    fn by_region(bin: &Binary) -> BTreeMap<ArmRegion, Self> {
+        let mut regions = BTreeMap::<_, Self>::new();
         if bin.arch != Arch::Arm {
-            return Self::default();
+            return regions;
         }
-        let mut mapping: BTreeMap<u64, Option<Mode>> = BTreeMap::new();
         for s in &bin.symbols {
             if s.defined
                 && let Some(mode) = mapping_symbol_mode(&s.name)
-                && bin.is_exec(s.addr)
+                && let Some(region) = arm_region(bin, s.addr)
             {
-                mapping
+                regions
+                    .entry(region)
+                    .or_default()
+                    .mapping
                     .entry(s.addr)
                     .and_modify(|cur| {
                         if cur.is_none() {
@@ -100,18 +108,23 @@ impl ArmModes {
                     .or_insert(mode);
             }
         }
-        // Resolve overlaps once. Scanning backwards past expired symbols on every
-        // instruction would make a run of gaps between functions quadratic.
-        let starts = collect_arm_symbols(bin);
-        let mut symbols = BTreeMap::new();
-        for (&addr, &(size, _)) in &starts {
-            symbols.insert(addr, None);
+        for (region, starts) in collect_arm_symbols(bin) {
+            regions.entry(region).or_default().index_symbols(&starts);
+        }
+        regions
+    }
+
+    // Resolve overlaps once. Scanning backwards past expired symbols on every
+    // instruction would make a run of gaps between functions quadratic.
+    fn index_symbols(&mut self, starts: &ArmSymbols) {
+        for (&addr, &(size, _)) in starts {
+            self.symbols.insert(addr, None);
             if size != 0 {
-                symbols.insert(addr.saturating_add(size), None);
+                self.symbols.insert(addr.saturating_add(size), None);
             }
         }
         let mut active = Vec::new();
-        for (&addr, hint) in &mut symbols {
+        for (&addr, hint) in &mut self.symbols {
             while active.last().is_some_and(|&(start, size, _)| size != 0 && addr - start >= size) {
                 active.pop();
             }
@@ -123,12 +136,11 @@ impl ArmModes {
             }
             *hint = active.last().map(|&(start, _, mode)| (start, mode));
         }
-        Self { mapping, symbols }
     }
 
-    fn mode_at(&self, bin: &Binary, va: u64) -> Option<Mode> {
-        let mapped = self.mapping.range(..=va).next_back().filter(|&(a, _)| same_region(bin, *a, va)).map(|(&a, &m)| (a, m));
-        let sym = self.symbols.range(..=va).next_back().and_then(|(_, &hint)| hint).filter(|&(a, _)| same_region(bin, a, va));
+    fn mode_at(&self, va: u64) -> Option<Mode> {
+        let mapped = self.mapping.range(..=va).next_back().map(|(&a, &m)| (a, m));
+        let sym = self.symbols.range(..=va).next_back().and_then(|(_, &hint)| hint);
         match (mapped, sym) {
             (Some((ma, mm)), Some((sa, _))) if ma >= sa => mm,
             (Some(_), Some((_, sm))) => Some(sm),
@@ -139,9 +151,8 @@ impl ArmModes {
     }
 }
 
-/// Select the built-in decoding mode for `bin`. ARM images without a usable entry
-/// mode (including Mach-O with an untagged entry) use the distinct mode hints from
-/// executable functions, exports, and function starts.
+/// Select the built-in decoding mode for `bin`. Only entryless ARM images vote
+/// across functions. Local hints at the entry take precedence in [`Image::mode_at`].
 pub fn mode_for(bin: &Binary) -> Option<Mode> {
     match bin.arch {
         Arch::X86_16 => Some(Mode::X16),
@@ -150,11 +161,11 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
         Arch::Aarch64 => Some(Mode::A64),
         Arch::Arm => match bin.entry {
             Some(e) if e & 1 == 1 => Some(Mode::T32),
-            Some(_) if bin.format != Format::MachO => Some(Mode::A32),
-            _ => {
+            Some(_) => Some(Mode::A32),
+            None => {
                 let seen = collect_arm_symbols(bin);
-                let thumb = seen.values().filter(|&&(_, mode)| mode == Mode::T32).count();
-                let arm = seen.len().saturating_sub(thumb);
+                let thumb = seen.values().flat_map(BTreeMap::values).filter(|&&(_, mode)| mode == Mode::T32).count();
+                let arm = seen.values().map(BTreeMap::len).sum::<usize>().saturating_sub(thumb);
                 Some(if thumb > arm { Mode::T32 } else { Mode::A32 })
             }
         },
@@ -171,7 +182,7 @@ impl Image {
 
     pub fn from_binary(data: Arc<[u8]>, bin: Binary) -> Image {
         let mode = mode_for(&bin);
-        let arm_modes = ArmModes::from_binary(&bin);
+        let arm_modes = ArmModes::by_region(&bin);
         Image { bin, data, mode, arm_modes }
     }
 
@@ -208,7 +219,10 @@ impl Image {
     /// symbols (`$a`/`$t`/`$d`) and tagged executable symbols/exports/entry/function starts,
     /// falling back to [`Self::mode`].
     pub fn mode_at(&self, va: u64) -> Option<Mode> {
-        if self.bin.arch == Arch::Arm { self.arm_modes.mode_at(&self.bin, va).or(self.mode) } else { self.mode }
+        if self.arm_modes.is_empty() {
+            return self.mode;
+        }
+        arm_region(&self.bin, va).and_then(|r| self.arm_modes.get(&r)).and_then(|m| m.mode_at(va)).or(self.mode)
     }
 
     /// Decode the instruction at `va`. An ARM instruction the decoder doesn't know is one of

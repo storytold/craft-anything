@@ -206,6 +206,20 @@ fn other_sym(name: &str, addr: u64) -> Symbol {
 }
 
 #[test]
+fn arm_hints_resume_after_a_nested_section() {
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::Elf, Some(0x1071), &[0; 0x80], &[]);
+    bin.sections[1] = Section { name: ".inner".into(), addr: 0x1020, size: 0x20, file_offset: Some(0x120), file_size: 0x20, ..bin.sections[0].clone() };
+    let mappings = vec![other_sym("$a", 0x1000), other_sym("$t", 0x1020)];
+    let functions = vec![func_sym("outer", 0x1000, true), func_sym("inner", 0x1021, false)];
+    let modes = [mappings, functions].map(|hints| {
+        bin.symbols = hints;
+        let img = Image::from_binary(bytes.clone(), bin.clone());
+        [0x1010, 0x1028, 0x1050].map(|va| img.mode_at(va))
+    });
+    assert_eq!(modes, [[Some(Mode::A32), Some(Mode::T32), Some(Mode::A32)]; 2]);
+}
+
+#[test]
 fn arm_hints_in_sectionless_images_stop_at_the_segment_boundary() {
     let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::Elf, Some(0x1001), &[0; 0x80], &[0; 8]);
     bin.segments = bin
@@ -240,12 +254,33 @@ fn arm_macho_aligned_addresses_preserve_the_thumb_entry_mode() {
 }
 
 #[test]
-fn arm_macho_untagged_entry_uses_explicit_thumb_evidence() {
-    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1000), &[0; 0x40], &[]);
+fn arm_macho_thumb_helper_does_not_change_an_a32_entry() {
+    let mut code = [0; 0x40];
+    code[..4].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // A32 bx lr
+    code[0x20..0x22].copy_from_slice(&[0x70, 0x47]); // Thumb bx lr
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1000), &code, &[]);
     bin.symbols = vec![func_sym("_helper", 0x1021, true)];
+    let img = Image::from_binary(bytes, bin);
+    let helper = img.decode(0x1020, true).expect("Thumb helper");
+    assert_eq!(helper.len, 2);
+    assert_eq!(helper.mnemonic, "bx");
+    let entry = img.decode(0x1000, true).expect("A32 entry");
+    assert_eq!(entry.len, 4);
+    assert_eq!(entry.mnemonic, "bx");
+}
+
+#[test]
+fn arm_macho_untagged_entry_uses_explicit_thumb_evidence() {
+    let mut code = [0; 0x40];
+    code[..2].copy_from_slice(&[0x70, 0x47]); // Thumb bx lr
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1000), &code, &[]);
+    bin.symbols = vec![func_sym("_start", 0x1001, true), func_sym("_helper", 0x1021, true)];
     let img = Image::from_binary(bytes, bin);
     assert_eq!(img.mode_at(0x1020), Some(Mode::T32));
     assert_eq!(img.mode_at(0x1000), Some(Mode::T32));
+    let entry = img.decode(0x1000, true).expect("Thumb entry");
+    assert_eq!(entry.len, 2);
+    assert_eq!(entry.mnemonic, "bx");
 }
 
 #[test]
