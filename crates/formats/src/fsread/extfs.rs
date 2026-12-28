@@ -306,6 +306,8 @@ fn walk(data: &[u8], sb: &Sb, ino: u32, parent: &str, limits: &Limits, img: &mut
         return;
     }
     if !seen.insert(ino) {
+        img.warn(format!("{parent}: directory not read (inode {ino} is already listed under another path)"));
+        img.complete = false;
         return;
     }
     let Some(inode_off) = inode_offset(data, sb, ino) else { return };
@@ -322,7 +324,8 @@ fn walk(data: &[u8], sb: &Sb, ino: u32, parent: &str, limits: &Limits, img: &mut
         let lists = dir_bytes.as_deref().and_then(|b| Some((b.get(4..INLINE_HEAD)?, b.get(INLINE_HEAD..)?)));
         let whole = lists.is_some_and(|(head, tail)| {
             let head = dir_entries(data, sb, head, parent, limits, img, depth, seen);
-            dir_entries(data, sb, tail, parent, limits, img, depth, seen) && head
+            let tail_whole = inline_tail(data, sb, io).is_some_and(|all| all.len() == tail.len());
+            dir_entries(data, sb, tail, parent, limits, img, depth, seen) && head && tail_whole
         });
         if !whole {
             img.warn(format!("{parent}: inline directory not fully read"));
@@ -343,10 +346,6 @@ fn dir_entries(data: &[u8], sb: &Sb, list: &[u8], parent: &str, limits: &Limits,
     let mut pos = 0usize;
     let mut whole = true;
     while pos + 8 <= list.len() {
-        if img.entries.len() >= limits.max_entries {
-            img.complete = false;
-            return false;
-        }
         let dr = Reader::new(list);
         let child = dr.u32_le(pos).unwrap_or(0);
         let rec_len = dr.u16_le(pos + 4).unwrap_or(0) as usize;
@@ -359,6 +358,9 @@ fn dir_entries(data: &[u8], sb: &Sb, list: &[u8], parent: &str, limits: &Limits,
             match record.get(..name_len).map(String::from_utf8_lossy) {
                 Some(name) if is_dot(&name) => {}
                 Some(name) if !name.is_empty() && name_len <= limits.max_name => {
+                    if img.entries.len() >= limits.max_entries {
+                        return false;
+                    }
                     child_entry(data, sb, child, join(parent, &name), limits, img, depth, seen);
                 }
                 _ => whole = false,

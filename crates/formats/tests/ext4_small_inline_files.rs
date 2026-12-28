@@ -206,6 +206,40 @@ fn an_entry_whose_inode_is_out_of_reach_is_reported() {
 }
 
 #[test]
+fn an_inline_directory_shorter_than_its_attribute_is_reported() {
+    let mut data = image(b"content");
+    let sub = inline_sub(&mut data);
+    put32(&mut data, sub + 4, 60);
+    let result = extfs::read(&data, &Limits::default());
+    assert!(!result.complete);
+    assert!(result.entries.iter().any(|e| e.path == "sub/note"));
+}
+
+#[test]
+fn a_directory_listed_twice_is_read_once_and_reported() {
+    let mut data = image(b"content");
+    let sub = inline_sub(&mut data);
+    put32(&mut data, sub + 44, 12); // "note" is "sub" itself.
+    let result = extfs::read(&data, &Limits::default());
+    assert!(!result.complete);
+    assert!(result.warnings.iter().any(|w| w.contains("sub/note: directory not read")), "{:?}", result.warnings);
+    assert!(result.entries.iter().any(|e| e.path == "sub/late"));
+}
+
+#[test]
+fn an_unused_entry_after_the_last_allowed_one_is_not_missing() {
+    let mut data = image(b"content");
+    let sub = inline_sub(&mut data);
+    let count = extfs::read(&data, &Limits::default()).entries.len();
+    let limits = Limits { max_entries: count - 1, ..Limits::default() };
+    assert!(!extfs::read(&data, &limits).complete);
+    set_tail(&mut data, sub, &dir_entry(0, 16, ""));
+    let result = extfs::read(&data, &limits);
+    assert_eq!(result.entries.len(), count - 1);
+    assert!(result.complete, "{:?}", result.warnings);
+}
+
+#[test]
 fn the_name_limit_does_not_count_dot_entries() {
     let mut data = image(b"content");
     let name = data.windows(9).position(|w| w == b"hello.txt").unwrap();
