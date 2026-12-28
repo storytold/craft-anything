@@ -106,6 +106,15 @@ pub const PROVIDERS: &[Provider] = &[
         default_model: "anthropic/claude-opus-5-5",
         catalog_id: "requesty",
     },
+    Provider {
+        name: "Anubis Router",
+        kind: BackendKind::OpenaiCompatible,
+        base_url: "https://api.anubisrouter.com/v1",
+        key_env: "ANUBIS_ROUTER_API_KEY",
+        alt_key_env: None,
+        default_model: "deepseek/deepseek-v4.1-flash",
+        catalog_id: "anubisrouter",
+    },
 ];
 
 impl Provider {
