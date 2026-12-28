@@ -43,23 +43,34 @@ pub const MAX_FAILED_BUILDS: u32 = 25;
 /// Consecutive identical `(tool, input)` calls before a step stops as a spin loop.
 const MAX_IDENTICAL_TOOL_CALLS: u32 = 5;
 
-/// Tools the spin guard doesn't count: asking again with the same input is how they are used,
-/// to follow work that is still running or to carry it on. Calls that fail still count.
-/// A build that failed isn't counted
-/// either: [`MAX_FAILED_BUILDS`] is its limit.
+/// Successful calls that follow work or operate on a live session may repeat.
+/// Other repeatable operations are checked against their structured results below.
 const REPEATABLE_TOOLS: &[&str] = &[
     "rebuild_status",
     "rebuild_activity_show",
     "project_show",
     "native_gdb_session_show",
-    "native_gdb_command_run",
     "native_rizin_session_show",
-    "native_rizin_session_command_run",
     "native_cutter_command_run",
     "frida_session_show",
-    "game_pak_extract",
-    "native_source_folder_write",
 ];
+
+fn repeatable_result(name: &str, out: &ToolOutput) -> bool {
+    if REPEATABLE_TOOLS.contains(&name) {
+        return true;
+    }
+    let ToolOutput::Evidence(evidence) = out else { return false };
+    let result = &evidence.result;
+    match name {
+        "game_pak_extract" => result.get("taken").and_then(Value::as_u64).is_some_and(|n| n > 0),
+        "native_source_folder_write" => result.get("written_now").and_then(Value::as_u64).is_some_and(|n| n > 0),
+        "native_gdb_command_run" => {
+            result.get("error").is_some_and(Value::is_null) && result.get("result").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s != "error"))
+        }
+        "native_rizin_session_command_run" => result.get("errors").and_then(Value::as_array).is_some_and(Vec::is_empty),
+        _ => false,
+    }
+}
 
 #[derive(Default)]
 struct SpinGuard {
@@ -1178,9 +1189,6 @@ impl AgentLoop {
             self.spin_guard.record(name, input);
             self.emit(AgentEvent::ToolStarted { call_id: id.clone(), tool: name.clone(), input: input.clone() });
             let (content, ok, summary, evidence_id) = self.run_one(id, name, input.clone());
-            if ok && REPEATABLE_TOOLS.contains(&name.as_str()) {
-                self.spin_guard.reset();
-            }
             self.emit(AgentEvent::Raw { kind: crate::raw::RawKind::ToolResult, call_id: Some(id.clone()), text: crate::raw::scrub(&content) });
             self.emit(AgentEvent::ToolFinished { call_id: id.clone(), tool: name.clone(), ok, summary, evidence_id });
             out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: !ok });
@@ -1248,6 +1256,9 @@ impl AgentLoop {
         }
         match r {
             Ok(out) => {
+                if repeatable_result(name, &out) {
+                    self.spin_guard.reset();
+                }
                 // A build that ran and failed is still an Ok result: `succeeded` says which.
                 if name == BUILD_COMMAND_TOOL
                     && let ToolOutput::Value(v) = &out
@@ -1696,7 +1707,12 @@ pub(crate) mod tests {
         fn toolset_of(&self, id: &str) -> Option<Toolset> {
             match id {
                 "look" => Some(Toolset::Core),
-                "build_command_run" | "rebuild_status" => Some(Toolset::Core),
+                "build_command_run"
+                | "rebuild_status"
+                | "game_pak_extract"
+                | "native_source_folder_write"
+                | "native_gdb_command_run"
+                | "native_rizin_session_command_run" => Some(Toolset::Core),
                 "danger" => Some(Toolset::Runtime),
                 _ => None,
             }
@@ -1716,6 +1732,11 @@ pub(crate) mod tests {
             }
             if id == "rebuild_status" && input.get("broken").is_some() {
                 return Err(ToolError::invalid("status unavailable"));
+            }
+            if let Some(result) = input.get("evidence_result") {
+                use craft_anything_evidence::{Environment, EvidenceBuilder, Subject};
+                let evidence = EvidenceBuilder::new(id, Subject::default(), Environment::builtin(true)).result(result.clone()).build()?;
+                return Ok(ToolOutput::evidence(evidence));
             }
             if id == "look" && input.get("large").and_then(Value::as_bool) == Some(true) {
                 return Ok(ToolOutput::Value(json!({"content": "n".repeat(8000)})));
@@ -2105,6 +2126,30 @@ pub(crate) mod tests {
         let (events, _) = spin_run(vec![turn(calls, StopReason::ToolUse)], None);
         assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))), "{events:?}");
         assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit);
+    }
+
+    #[test]
+    fn spin_guard_uses_structured_progress_and_command_errors() {
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        for (name, good, bad) in [
+            ("game_pak_extract", json!({"taken": 1, "left": 3}), json!({"taken": 0, "left": 3})),
+            ("native_source_folder_write", json!({"written_now": 1, "finished": false}), json!({"written_now": 0, "finished": true})),
+            ("native_gdb_command_run", json!({"error": null, "result": "done"}), json!({"error": "failed", "result": "error"})),
+            ("native_rizin_session_command_run", json!({"errors": []}), json!({"errors": ["failed"]})),
+        ] {
+            for (result, stops) in [(good, false), (bad, true)] {
+                let calls =
+                    (0..limit + 2).map(|i| Block::ToolUse { id: format!("c{i}"), name: name.into(), input: json!({"evidence_result": result}) }).collect();
+                let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+                let (events, _) = spin_run(vec![turn(calls, StopReason::ToolUse), done], None);
+                assert_eq!(
+                    events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))),
+                    stops,
+                    "{name}: {events:?}"
+                );
+                assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), if stops { limit } else { limit + 2 });
+            }
+        }
     }
 
     #[test]
