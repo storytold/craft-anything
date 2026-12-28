@@ -55,10 +55,16 @@ impl AgentAdapter for Vibe {
 
     /// Only the options are checked here: the model goes to `session/set_config_option`, and a
     /// name Vibe doesn't know fails there with its own message, so a catalogue that came back
-    /// empty can't refuse a model Vibe would take.
+    /// empty can't refuse a model Vibe would take. Thinking depth stays in Vibe's own settings, so
+    /// an explicit thinking choice is refused rather than silently dropped.
     fn validate_model(&self, _config: &BackendConfig, options: &BackendOptions, _directory: Option<&Path>, stop: &Stop) -> Result<(), ToolError> {
         stop.check()?;
-        self.validate_options(options)
+        self.validate_options(options)?;
+        if options.cli_thinking.is_some() {
+            return Err(ToolError::invalid("Mistral Vibe keeps its thinking depth in its own settings.")
+                .with_remediation("Leave the thinking depth at the model default."));
+        }
+        Ok(())
     }
 
     fn plain_fallback(&self) -> bool {
@@ -132,10 +138,6 @@ impl AgentAdapter for Vibe {
     fn signed_in(&self, _program: &str) -> Option<bool> {
         auth_present(vibe_home(std::env::var_os("VIBE_HOME").as_deref(), dirs::home_dir().as_deref()))
     }
-
-    fn folder_var(&self) -> Option<&'static str> {
-        Some("VIBE_HOME")
-    }
 }
 
 /// The model the backend names, trimmed; `None` keeps Vibe's own `active_model`.
@@ -162,41 +164,33 @@ fn auth_present(home: Option<PathBuf>) -> Option<bool> {
 }
 
 /// Vibe's models, from the `model` entry of the session's `configOptions` (Vibe lists them there,
-/// not in ACP's `models` field), its current one included. Thinking levels come from each
-/// option's `_meta.thinking_levels` when present.
+/// not in ACP's `models` field), its current one included. Thinking isn't offered: Vibe keeps it
+/// in its own settings, and `session/set_config_option` only applies `mode` and `model`.
 fn catalogue(metadata: &super::super::acp::ModelMetadata) -> Vec<models::AgentModel> {
     let model_option = metadata.config_options.iter().find(|option| option.get("id").and_then(Value::as_str) == Some("model"));
-    let mut ordered: Vec<(String, Vec<crate::Effort>)> = Vec::new();
+    let mut ordered: Vec<String> = Vec::new();
     if let Some(option) = model_option {
         for entry in option.get("options").and_then(Value::as_array).into_iter().flatten() {
             let Some(id) = entry.get("value").and_then(Value::as_str).filter(|id| !id.is_empty()) else { continue };
-            let thinking = entry
-                .pointer("/_meta/thinking_levels")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|level| level.as_str())
-                .filter_map(crate::Effort::parse)
-                .collect::<Vec<_>>();
-            if !ordered.iter().any(|(existing, _)| existing == id) {
-                ordered.push((id.to_string(), thinking));
+            if !ordered.iter().any(|existing| existing == id) {
+                ordered.push(id.to_string());
             }
         }
         if let Some(current) = option.get("currentValue").and_then(Value::as_str).filter(|id| !id.is_empty())
-            && !ordered.iter().any(|(existing, _)| existing == current)
+            && !ordered.iter().any(|existing| existing == current)
         {
-            ordered.push((current.to_string(), Vec::new()));
+            ordered.push(current.to_string());
         }
     }
     // Fall back to ACP's standard `models` field when `configOptions` has no model entry.
     if ordered.is_empty() {
         for id in metadata.models.iter().chain(std::iter::once(&metadata.current_model)) {
-            if !id.is_empty() && !ordered.iter().any(|(existing, _)| existing == id) {
-                ordered.push((id.clone(), Vec::new()));
+            if !id.is_empty() && !ordered.contains(id) {
+                ordered.push(id.clone());
             }
         }
     }
-    ordered.into_iter().map(|(id, thinking)| models::AgentModel { name: id.clone(), thinking, id }).collect()
+    ordered.into_iter().map(|id| models::AgentModel { name: id.clone(), thinking: Vec::new(), id }).collect()
 }
 
 #[cfg(test)]
@@ -217,7 +211,7 @@ mod tests {
         assert!(super::super::acp::key_auth_method("vibe").is_none(), "its own sign-in, never a stored key");
         assert_eq!(super::super::program_for("vibe"), "vibe-acp");
         assert_eq!(super::super::display_for("vibe"), "Mistral Vibe");
-        assert_eq!(Vibe.folder_var(), Some("VIBE_HOME"));
+        assert_eq!(Vibe.folder_var(), None);
     }
 
     #[test]
@@ -238,6 +232,10 @@ mod tests {
         let blank = BackendOptions { cli_model: Some("  ".into()), ..Default::default() };
         assert_eq!(Vibe.acp_session_config(&blank), [("mode".to_string(), "ask".to_string())]);
         assert!(Vibe.validate_options(&blank).is_ok());
+        assert!(Vibe.validate_model(&vibe_config(), &blank, None, &Stop::default()).is_ok());
+        let with_thinking = BackendOptions { cli_model: Some("mistral-large-4-0".into()), cli_thinking: Some(crate::Effort::High), ..Default::default() };
+        let refused_thinking = Vibe.validate_model(&vibe_config(), &with_thinking, None, &Stop::default()).expect_err("unapplied thinking depth is refused");
+        assert!(refused_thinking.message.contains("thinking"), "{}", refused_thinking.message);
     }
 
     #[test]
@@ -294,8 +292,7 @@ mod tests {
         let models = catalogue(&metadata);
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["mistral-large-4-0", "mistral-5-0-flash"], "the current model is already in the list, duplicates skipped");
-        assert_eq!(models[0].thinking.len(), 3, "thinking levels come from _meta");
-        assert_eq!(models[1].thinking.len(), 3);
+        assert!(models.iter().all(|m| m.thinking.is_empty()), "thinking depth stays in Vibe's own settings");
 
         // The current model is appended when the options don't list it.
         let metadata = super::super::super::acp::ModelMetadata {

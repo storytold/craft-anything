@@ -2723,7 +2723,7 @@ mod tests {
     fn shared_picker_warnings_name_the_configured_agent() {
         use craft_anything_ai::{BackendEntry, ModelContext};
         use egui_kittest::{Harness, kittest::Queryable};
-        for (agent, name) in [("copilot", "GitHub Copilot"), ("opencode", "OpenCode")] {
+        for (agent, name) in [("copilot", "GitHub Copilot"), ("opencode", "OpenCode"), ("vibe", "Mistral Vibe")] {
             let context = ModelContext {
                 backend: BackendEntry {
                     config: BackendConfig {
@@ -2749,10 +2749,48 @@ mod tests {
             });
             harness.get_by_label(format!("No chat models are visible in {name}. Check its setup, then reload.").as_str());
             harness.get_by_label(format!("The saved model is no longer visible. Choose another model or the {name} default.").as_str());
-            if agent == "copilot" {
+            if agent != "opencode" {
                 assert!(harness.query_by_label("The saved model is no longer visible. Choose another model or the OpenCode default.").is_none());
             }
         }
+    }
+
+    /// Mistral Vibe is wired as a live-catalogue coding agent in Settings → AI and Detect: no
+    /// Claude Code folder field, no "Add another" folder action, no API key field, and available
+    /// in the builder picker.
+    #[test]
+    fn mistral_vibe_settings_and_builder_controls() {
+        use craft_anything_ai::detect::DetectReason;
+        use egui_kittest::{Harness, kittest::Queryable};
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        let cfg =
+            BackendConfig { name: "Mistral Vibe".into(), kind: BackendKind::AgentCli, model: "vibe".into(), base_url: None, ssh_host: None, enabled: true };
+        let detected = Detected {
+            suggestion: cfg.clone(),
+            reason: "Found Mistral Vibe at /usr/local/bin/vibe-acp".into(),
+            needs_key: false,
+            reason_parts: Some(DetectReason::FoundAgent { name: "Mistral Vibe".into(), path: "/usr/local/bin/vibe-acp".into() }),
+        };
+        app.detected = Some(vec![detected]);
+        assert!(app.builder_choices().iter().any(|c| c.name == "Mistral Vibe" && c.found));
+        app.hub.add_backend(cfg, None).unwrap();
+        app.backends = app.hub.backends();
+        app.backend_options = app.hub.options();
+        app.state.detect_tab = Some(crate::detect_tabs::DetectTab::Harnesses);
+        assert!(app.builder_choices().iter().any(|c| c.name == "Mistral Vibe" && !c.found));
+        let mut fonts = false;
+        let harness = Harness::builder().with_size(egui::vec2(800.0, 900.0)).build_ui(move |ui| {
+            if !std::mem::replace(&mut fonts, true) {
+                theme::install_fonts(ui.ctx());
+                return;
+            }
+            egui::ScrollArea::vertical().show(ui, |ui| ai(&mut app, ui));
+        });
+        assert_eq!(harness.query_all_by_label("Mistral Vibe").count(), 2, "shown in configured backends and in Detect");
+        assert!(harness.query_by_label("Model: Model default").is_some());
+        assert!(harness.query_by_label("Claude Code folder (CLAUDE_CONFIG_DIR)").is_none());
+        assert!(harness.query_by_label("Add another").is_none());
+        assert!(harness.query_by_label("Mistral Vibe key").is_none());
     }
 
     /// Busy frames retain matching catalogue results, ignore older requests and defer context invalidation until readable.

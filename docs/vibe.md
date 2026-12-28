@@ -18,8 +18,8 @@ held to. For a build the session mode is set to `ask` through `session/set_confi
 every tool call sends `session/request_permission` and the approval policy decides.
 
 **Models.** Vibe lists its models in the `model` entry of the session's `configOptions` (not in
-ACP's `models` field), each with `_meta.thinking_levels`. The catalogue reads them from there;
-the chosen model is applied with `session/set_config_option` (`configId: "model"`).
+ACP's `models` field). The catalogue reads them from there; the chosen model is applied with
+`session/set_config_option` (`configId: "model"`). Thinking depth stays in Vibe's own settings.
 
 **Sign-in.** Craft Anything checks that `auth_mechanism.json` (OIDC) or `api_key_scope.json`
 (API key) exists in Vibe's home (`$VIBE_HOME`, else `~/.vibe`). It never opens the file. Missing
