@@ -2040,15 +2040,8 @@ pub(crate) mod tests {
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
         let script = Scripted { turns: VecDeque::from(turns), seen: seen.clone() };
-        let slot = ModelSlot {
-            name: "Fake".into(),
-            model: Box::new(script),
-            local: false,
-            effort: None,
-            max_turns: 40,
-            context_tokens: 0,
-            tools: Default::default(),
-        };
+        let slot =
+            ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 40, context_tokens: 0, tools: Default::default() };
         let mut c = ApiConversation::start(host, vec![slot], LoopConfig { notes, ..LoopConfig::default() }).unwrap();
         c.send("inspect it");
         let events = drain_until_done(&mut c, |_, _| {});
