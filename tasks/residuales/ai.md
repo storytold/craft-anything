@@ -14,3 +14,9 @@ Líneas comprobadas en `c7ba46ff`.
 - P2: en una construcción cobrada a clave, un extractor en un servidor local que no reporta uso detiene o pregunta aunque no cueste; falla hacia lo seguro (`crates/ai/src/rebuild/mod.rs:1835`).
 - P2: con un agente que usa clave como constructor, la estimación de un extractor por API cuenta como cobrada (`crates/ai/src/rebuild/mod.rs:2531-2533`, `crates/ai/src/rebuild/spending.rs:51-62`).
 - P3: «Just ask» registra su costo, pero no pasa por `spend_gate` (`crates/ai/src/rebuild/question.rs:169-174`).
+
+Líneas comprobadas en `68b6e25c`, por lectura.
+
+- P2: `Paced` no reenvía `sees_pictures`; con límite de peticiones o tokens por minuto, la visión en Auto queda desconocida y se trata como No (`crates/ai/src/pace.rs:117`, `crates/ai/src/model.rs:592`, `crates/ai/src/agent.rs:1262`).
+- P3: el cuerpo de un error HTTP se lee con el tope general de `ureq`, 10 MB, sin cota propia (`crates/ai/src/http.rs:369`).
+- P3: `docs/STATUS.md:553` aún dice «Nothing attaches pictures yet», aunque una construcción ya adjunta imágenes.
