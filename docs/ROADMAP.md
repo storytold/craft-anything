@@ -484,6 +484,9 @@ Every round spends the person's money or quota. One that can't do anything shoul
 - [x] A builder step on an API backend stops after 25 failed build commands in a row (none
       succeeding between), says so and keeps the project (`MAX_FAILED_BUILDS` in `agent.rs`, #399:
       9.4M tokens in 19 minutes of the first stage, never compiled). Try again carries on
+- [x] A step on an API backend stops as soon as the same tool is called 5 times in a row with the
+      same input, runs nothing else from that reply and says so (`MAX_IDENTICAL_TOOL_CALLS` in
+      `agent.rs`). Following work that is still running doesn't count (`REPEATABLE_TOOLS`)
 - [x] An unreadable `usage.json` no longer reads as all zeros, which could show $0 for a build that
       spent money. `ProjectUsage::read` tells a missing file (nothing used) from one that can't be
       read or parsed (`UsageRead::Unreadable`, read through the capped regular-file reader); the

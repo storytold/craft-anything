@@ -43,6 +43,19 @@ pub const MAX_FAILED_BUILDS: u32 = 25;
 /// Consecutive identical `(tool, input)` calls before a step stops as a spin loop.
 const MAX_IDENTICAL_TOOL_CALLS: u32 = 5;
 
+/// Tools the spin guard doesn't count: asking again with the same input is how they are used,
+/// to follow work that is still running or to carry it on. Failed builds have their own limit.
+const REPEATABLE_TOOLS: &[&str] = &[
+    BUILD_COMMAND_TOOL,
+    "rebuild_status",
+    "rebuild_activity_show",
+    "project_show",
+    "native_gdb_session_show",
+    "native_rizin_session_show",
+    "frida_session_show",
+    "game_pak_extract",
+];
+
 #[derive(Default)]
 struct SpinGuard {
     last_call: Option<(String, Value)>,
@@ -684,8 +697,11 @@ impl AgentLoop {
                     self.history.push(result.message);
                     let mut results = self.run_tools(&uses);
                     // Notes the person added meanwhile go with the results, after them (every call
-                    // keeps its result first); the build relays them to the feed as read.
-                    if let Some(text) = self.cfg.notes.as_deref().and_then(|dir| crate::rebuild::notes::context(&crate::rebuild::notes::claim(dir))) {
+                    // keeps its result first); the build relays them to the feed as read. A step
+                    // about to stop sends the model nothing more, so they stay for after the turn.
+                    let stopping = self.failed_builds >= MAX_FAILED_BUILDS || self.spin_guard.tripped();
+                    let notes = self.cfg.notes.as_deref().filter(|_| !stopping);
+                    if let Some(text) = notes.and_then(|dir| crate::rebuild::notes::context(&crate::rebuild::notes::claim(dir))) {
                         results.push(Block::Text { text });
                     }
                     self.history.push(Msg { role: Speaker::User, blocks: results });
@@ -1149,8 +1165,12 @@ impl AgentLoop {
                 out.push(Block::ToolResult { tool_use_id: id.clone(), content: "Not run: the user pressed stop.".into(), is_error: true });
                 continue;
             }
-            if name == BUILD_COMMAND_TOOL {
-                // Build commands have their own MAX_FAILED_BUILDS guard.
+            if self.spin_guard.tripped() {
+                let content = "Not run: the step stopped because the same call was repeated too many times.".into();
+                out.push(Block::ToolResult { tool_use_id: id.clone(), content, is_error: true });
+                continue;
+            }
+            if REPEATABLE_TOOLS.contains(&name.as_str()) {
                 self.spin_guard.reset();
             } else {
                 self.spin_guard.record(name, input);
@@ -1669,7 +1689,7 @@ pub(crate) mod tests {
         fn toolset_of(&self, id: &str) -> Option<Toolset> {
             match id {
                 "look" => Some(Toolset::Core),
-                "build_command_run" => Some(Toolset::Core),
+                "build_command_run" | "rebuild_status" => Some(Toolset::Core),
                 "danger" => Some(Toolset::Runtime),
                 _ => None,
             }
@@ -2013,6 +2033,75 @@ pub(crate) mod tests {
         let events = run(reset_turns);
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
         assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "done")));
+    }
+
+    /// One step over `turns`, then a second message so the history the model is sent can be read.
+    fn spin_run(turns: Vec<Result<TurnResult, ToolError>>, notes: Option<std::path::PathBuf>) -> (Vec<AgentEvent>, Vec<Msg>) {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen: Arc<Mutex<Vec<Vec<Msg>>>> = Arc::default();
+        let script = Scripted { turns: VecDeque::from(turns), seen: seen.clone() };
+        let slot = ModelSlot {
+            name: "Fake".into(),
+            model: Box::new(script),
+            local: false,
+            effort: None,
+            max_turns: 40,
+            context_tokens: 0,
+            tools: Default::default(),
+        };
+        let mut c = ApiConversation::start(host, vec![slot], LoopConfig { notes, ..LoopConfig::default() }).unwrap();
+        c.send("inspect it");
+        let events = drain_until_done(&mut c, |_, _| {});
+        c.send("go on");
+        drain_until_done(&mut c, |_, _| {});
+        let history = seen.lock().unwrap().last().cloned().unwrap_or_default();
+        (events, history)
+    }
+
+    fn spin_batch(name: &str, n: usize) -> Vec<Block> {
+        (0..n).map(|i| Block::ToolUse { id: format!("c{i}"), name: name.into(), input: json!({"path": "a"}) }).collect()
+    }
+
+    #[test]
+    fn spin_guard_stops_in_the_middle_of_a_batch() {
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        let mut calls = spin_batch("look", limit);
+        calls.push(Block::ToolUse { id: "other".into(), name: "look".into(), input: json!({"path": "b"}) });
+        calls.push(Block::ToolUse { id: "build".into(), name: BUILD_COMMAND_TOOL.into(), input: json!({"ok": true}) });
+        let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+        let (events, history) = spin_run(vec![turn(calls, StopReason::ToolUse), done], None);
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit, "nothing runs after the limit");
+        let results: Vec<_> = history
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| match b {
+                Block::ToolResult { tool_use_id, is_error, .. } => Some((tool_use_id.as_str(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), limit + 2, "every call keeps its result: {results:?}");
+        assert!(results.iter().filter(|(id, _)| *id == "other" || *id == "build").all(|(_, is_error)| *is_error), "{results:?}");
+    }
+
+    #[test]
+    fn spin_guard_lets_a_running_build_be_polled() {
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+        let (events, _) = spin_run(vec![turn(spin_batch("rebuild_status", limit + 2), StopReason::ToolUse), done], None);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+    }
+
+    /// A step that stops sends the model nothing more, so a waiting note must not count as read.
+    #[test]
+    fn spin_guard_stop_leaves_a_waiting_note_unclaimed() {
+        use crate::rebuild::notes;
+        let d = tempfile::tempdir().unwrap();
+        let dir = notes::notes_dir(d.path());
+        notes::hand_over(&dir, 7, "make it blue", None).unwrap();
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        spin_run(vec![turn(spin_batch("look", limit), StopReason::ToolUse)], Some(dir.clone()));
+        assert!(!notes::was_read(&dir, 7));
     }
 
     /// A note the person adds while an API-backend builder works reaches it at its next step,
@@ -3067,6 +3156,7 @@ pub(crate) mod tests {
                 asked: Arc::default(),
                 kept: Arc::default(),
                 failed_builds: 0,
+                spin_guard: SpinGuard::default(),
                 server_windows: BTreeMap::new(),
                 read_windows: BTreeMap::new(),
                 resend: false,
