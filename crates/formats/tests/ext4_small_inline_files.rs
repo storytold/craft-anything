@@ -180,15 +180,43 @@ fn short_inline_content_needs_a_sound_attribute_too() {
 }
 
 #[test]
-fn a_name_longer_than_its_entry_is_left_out_and_reported() {
+fn a_name_that_does_not_fit_its_entry_is_left_out_and_reported() {
     let mut data = image(b"content");
     let sub = inline_sub(&mut data);
-    data[sub + 50] = 49; // The entry has room for 48.
+    // The entry has room for 48 bytes; a name of none is no better.
+    for length in [49, 0] {
+        data[sub + 50] = length;
+        let result = extfs::read(&data, &Limits::default());
+        assert!(!result.complete);
+        assert!(result.warnings.iter().any(|w| w.contains("not fully read")), "{:?}", result.warnings);
+        assert!(result.entries.iter().all(|e| e.path != "sub/" && e.path != "sub/note"));
+        assert!(result.entries.iter().any(|e| e.path == "sub/late"));
+    }
+}
+
+#[test]
+fn an_entry_whose_inode_is_out_of_reach_is_reported() {
+    let mut data = image(b"content");
+    let sub = inline_sub(&mut data);
+    put32(&mut data, sub + 44, 9999);
     let result = extfs::read(&data, &Limits::default());
     assert!(!result.complete);
-    assert!(result.warnings.iter().any(|w| w.contains("not fully read")), "{:?}", result.warnings);
-    assert!(result.entries.iter().all(|e| e.path != "sub/" && e.path != "sub/note"));
+    assert!(result.warnings.iter().any(|w| w.contains("sub/note: inode 9999")), "{:?}", result.warnings);
     assert!(result.entries.iter().any(|e| e.path == "sub/late"));
+}
+
+#[test]
+fn the_name_limit_does_not_count_dot_entries() {
+    let mut data = image(b"content");
+    let name = data.windows(9).position(|w| w == b"hello.txt").unwrap();
+    data[name - 2] = 1;
+    let sub = data.windows(3).position(|w| w == b"sub").unwrap();
+    data[sub - 2] = 1;
+    let note = data.windows(4).position(|w| w == b"note").unwrap();
+    data[note - 2] = 1;
+    let result = extfs::read(&data, &Limits { max_name: 1, ..Limits::default() });
+    assert!(result.complete, "{:?}", result.warnings);
+    assert!(result.entries.iter().any(|e| e.path == "s/n") && result.entries.iter().any(|e| e.path == "h"));
 }
 
 #[test]

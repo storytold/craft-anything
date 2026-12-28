@@ -354,13 +354,14 @@ fn dir_entries(data: &[u8], sb: &Sb, list: &[u8], parent: &str, limits: &Limits,
         if rec_len < 8 || pos + rec_len > list.len() {
             return false;
         }
-        if child != 0 && (name_len > rec_len - 8 || name_len > limits.max_name) {
-            whole = false;
-        } else if child != 0 && name_len > 0 {
-            let name = String::from_utf8_lossy(list.get(pos + 8..pos + 8 + name_len).unwrap_or(&[])).into_owned();
-            if !is_dot(&name) {
-                let path = join(parent, &name);
-                child_entry(data, sb, child, path, limits, img, depth, seen);
+        if child != 0 {
+            let record = list.get(pos + 8..pos + rec_len).unwrap_or(&[]);
+            match record.get(..name_len).map(String::from_utf8_lossy) {
+                Some(name) if is_dot(&name) => {}
+                Some(name) if !name.is_empty() && name_len <= limits.max_name => {
+                    child_entry(data, sb, child, join(parent, &name), limits, img, depth, seen);
+                }
+                _ => whole = false,
             }
         }
         pos += rec_len;
@@ -404,6 +405,8 @@ fn inline_symlink(r: &Reader, sb: &Sb, io: usize, size: u64, flags: u32) -> bool
 fn child_entry(data: &[u8], sb: &Sb, ino: u32, path: String, limits: &Limits, img: &mut FsImage, depth: usize, seen: &mut BTreeSet<u32>) {
     let Some(io) = inode_offset(data, sb, ino).and_then(|o| usize::try_from(o).ok()).filter(|&o| o.checked_add(128).is_some_and(|end| end <= data.len()))
     else {
+        img.warn(format!("{path}: inode {ino} can't be read"));
+        img.complete = false;
         return;
     };
     let r = Reader::new(data);
