@@ -166,6 +166,54 @@ fn an_inline_directory_entry_stays_in_its_own_part() {
 }
 
 #[test]
+fn short_inline_content_needs_a_sound_attribute_too() {
+    let mut file = image(b"content");
+    file[INODE + 162] = 0; // The attribute area's magic.
+    let mut link = file.clone();
+    link[INODE..INODE + 2].copy_from_slice(&0xa1ffu16.to_le_bytes());
+    for data in [file, link] {
+        let result = extfs::read(&data, &Limits::default());
+        assert!(!result.complete);
+        let entry = result.entries.iter().find(|e| e.path == "hello.txt").unwrap();
+        assert!(entry.data.is_none() && entry.symlink_target.is_none());
+    }
+}
+
+#[test]
+fn a_name_longer_than_its_entry_is_left_out_and_reported() {
+    let mut data = image(b"content");
+    let sub = inline_sub(&mut data);
+    data[sub + 50] = 49; // The entry has room for 48.
+    let result = extfs::read(&data, &Limits::default());
+    assert!(!result.complete);
+    assert!(result.warnings.iter().any(|w| w.contains("not fully read")), "{:?}", result.warnings);
+    assert!(result.entries.iter().all(|e| e.path != "sub/" && e.path != "sub/note"));
+    assert!(result.entries.iter().any(|e| e.path == "sub/late"));
+}
+
+#[test]
+fn limits_that_leave_out_directory_entries_are_reported() {
+    let mut data = image(b"content");
+    inline_sub(&mut data);
+    let result = extfs::read(&data, &Limits { max_name: 3, ..Limits::default() });
+    assert!(!result.complete && !result.warnings.is_empty());
+    let result = extfs::read(&data, &Limits { max_depth: 0, ..Limits::default() });
+    assert!(!result.complete);
+    assert!(result.entries.iter().any(|e| e.path == "hello.txt"));
+    assert!(result.warnings.iter().any(|w| w.contains("sub: directory not read")), "{:?}", result.warnings);
+}
+
+#[test]
+fn a_broken_block_directory_marks_the_image_incomplete() {
+    let mut data = image(b"content");
+    let name = data.windows(4).position(|w| w == b"note").unwrap();
+    data[name - 4..name - 2].copy_from_slice(&4u16.to_le_bytes()); // Shorter than an entry's header.
+    let result = extfs::read(&data, &Limits::default());
+    assert!(!result.complete);
+    assert!(result.warnings.iter().any(|w| w.contains("sub: directory not fully read")), "{:?}", result.warnings);
+}
+
+#[test]
 fn inline_symlinks_continue_in_the_system_data_attribute() {
     let target = "t/".repeat(40);
     let mut data = image(target.as_bytes());

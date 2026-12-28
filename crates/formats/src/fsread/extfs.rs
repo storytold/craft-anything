@@ -252,9 +252,9 @@ fn inline_data(data: &[u8], sb: &Sb, inode_off: u64, size: u64) -> Option<Vec<u8
     let size = usize::try_from(size).ok()?;
     let head = inode_off.checked_add(40)?;
     let mut out = data.get(head..head.checked_add(size.min(INLINE_HEAD))?)?.to_vec();
-    if size > INLINE_HEAD {
-        out.extend_from_slice(inline_tail(data, sb, inode_off)?.get(..size - INLINE_HEAD)?);
-    }
+    // The attribute is there even when `i_block` holds everything; its value is empty then.
+    let tail = inline_tail(data, sb, inode_off)?;
+    out.extend_from_slice(tail.get(..size.saturating_sub(INLINE_HEAD))?);
     Some(out)
 }
 
@@ -301,6 +301,7 @@ fn file_data(data: &[u8], sb: &Sb, inode_off: u64, flags: u32, size: u64, limits
 #[allow(clippy::too_many_arguments)]
 fn walk(data: &[u8], sb: &Sb, ino: u32, parent: &str, limits: &Limits, img: &mut FsImage, depth: usize, seen: &mut BTreeSet<u32>) {
     if depth > limits.max_depth || seen.len() > limits.max_entries {
+        img.warn(format!("{parent}: directory not read (depth or entry limit)"));
         img.complete = false;
         return;
     }
@@ -329,13 +330,18 @@ fn walk(data: &[u8], sb: &Sb, ino: u32, parent: &str, limits: &Limits, img: &mut
         }
         return;
     }
-    dir_entries(data, sb, &dir_bytes.unwrap_or_default(), parent, limits, img, depth, seen);
+    if !dir_entries(data, sb, &dir_bytes.unwrap_or_default(), parent, limits, img, depth, seen) {
+        img.warn(format!("{parent}: directory not fully read"));
+        img.complete = false;
+    }
 }
 
-/// Add what a list of directory entries names. False when the list doesn't end where its bytes do.
+/// Add what a list of directory entries names. False when an entry is left out or the list doesn't
+/// end where its bytes do.
 #[allow(clippy::too_many_arguments)]
 fn dir_entries(data: &[u8], sb: &Sb, list: &[u8], parent: &str, limits: &Limits, img: &mut FsImage, depth: usize, seen: &mut BTreeSet<u32>) -> bool {
     let mut pos = 0usize;
+    let mut whole = true;
     while pos + 8 <= list.len() {
         if img.entries.len() >= limits.max_entries {
             img.complete = false;
@@ -348,7 +354,9 @@ fn dir_entries(data: &[u8], sb: &Sb, list: &[u8], parent: &str, limits: &Limits,
         if rec_len < 8 || pos + rec_len > list.len() {
             return false;
         }
-        if child != 0 && name_len > 0 && name_len <= limits.max_name {
+        if child != 0 && (name_len > rec_len - 8 || name_len > limits.max_name) {
+            whole = false;
+        } else if child != 0 && name_len > 0 {
             let name = String::from_utf8_lossy(list.get(pos + 8..pos + 8 + name_len).unwrap_or(&[])).into_owned();
             if !is_dot(&name) {
                 let path = join(parent, &name);
@@ -357,7 +365,7 @@ fn dir_entries(data: &[u8], sb: &Sb, list: &[u8], parent: &str, limits: &Limits,
         }
         pos += rec_len;
     }
-    pos == list.len()
+    whole && pos == list.len()
 }
 
 /// A short target can still live in a data block. Only allocation accounted for by
