@@ -280,7 +280,8 @@ fn is_game_word(w: &str) -> bool {
 /// (*pelistä*, *pelille*, *pelien*), and the verb *pelata* (to play) never ends this way. *pelin*
 /// is also the genitive, which names a topic: it doesn't count beside a word for an app or program
 /// that names the build (*Sovellus pelin hallintaan*, *Tee pelin hallintaan sovellus*) or before an elative
-/// (*Raportti pelin tuloksista*), and does otherwise (*Haluan lautapelin ilman mainoksia*). As in
+/// noun (*Raportti pelin tuloksista*), and does otherwise (*Haluan lautapelin ilman mainoksia*,
+/// *Haluan lautapelin tästä kirjasta*). As in
 /// Estonian, when both a game and a website are named
 /// the later head of the main clause wins: *Tee tästä pelistä verkkosivusto* is a website, while
 /// *Matopeli verkkosivulleni* is a game.
@@ -290,7 +291,7 @@ fn says_game_in_finnish(cx: &DetectCx) -> bool {
         let w = words[i];
         is_finnish_game_head(w)
             && (!w.ends_with("pelin")
-                || !((0..words.len()).any(|a| is_finnish_app_head(&words, a)) || words.get(i + 1).is_some_and(|n| n.ends_with("sta") || n.ends_with("stä"))))
+                || !((0..words.len()).any(|a| is_finnish_app_head(&words, a)) || words.get(i + 1).is_some_and(|n| is_finnish_elative_noun(n))))
     });
     let site = words.iter().rposition(|w| is_finnish_site_head(w));
     match (game, site) {
@@ -306,6 +307,12 @@ fn is_finnish_game_head(w: &str) -> bool {
     const FORMS: &[&str] = &["peli", "pelin", "peliä", "pelit", "pelejä", "peliksi"];
     const NOT: &[&str] = &["kap", "kaa", "temp", "zep"];
     FORMS.iter().any(|f| w.strip_suffix(f).is_some_and(|before| !NOT.iter().any(|n| before.ends_with(n))))
+}
+
+/// A word in the elative (*tuloksista*), but not a demonstrative (*tästä*): that starts a phrase
+/// of its own, so a genitive before it isn't its topic.
+fn is_finnish_elative_noun(w: &str) -> bool {
+    (w.ends_with("sta") || w.ends_with("stä")) && !matches!(w, "tästä" | "tuosta" | "näistä" | "noista" | "niistä")
 }
 
 /// Whether the word at `at` is a Finnish noun for an app or program that names the build: the
