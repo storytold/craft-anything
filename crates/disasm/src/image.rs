@@ -20,6 +20,7 @@ pub struct Image {
 // section (or segment) throughout a tie, even when other regions overlap it.
 type ArmRegion = (u64, u64);
 type ArmSymbols = BTreeMap<u64, (u64, Mode)>;
+type RegionSymbols = BTreeMap<ArmRegion, ArmSymbols>;
 
 /// Per-address ARM/Thumb mode hints from ELF mapping symbols (`$a`, `$t`, `$d`) and tagged
 /// executable symbols, exports, entry points, and function starts.
@@ -50,8 +51,11 @@ fn arm_region(bin: &Binary, va: u64) -> Option<ArmRegion> {
     bin.segment_at(va).filter(|s| s.exec).map(|s| (s.addr, s.size))
 }
 
-fn collect_arm_symbols(bin: &Binary) -> BTreeMap<ArmRegion, ArmSymbols> {
-    let mut regions = BTreeMap::<_, ArmSymbols>::new();
+fn collect_arm_symbols(bin: &Binary) -> RegionSymbols {
+    let mut regions = RegionSymbols::new();
+    if bin.arch != Arch::Arm {
+        return regions;
+    }
     let mut record = |addr: u64, size: u64| {
         let clean = addr & !1;
         if let Some(region) = arm_region(bin, clean) {
@@ -65,8 +69,10 @@ fn collect_arm_symbols(bin: &Binary) -> BTreeMap<ArmRegion, ArmSymbols> {
                     })
                     .or_insert((size, Mode::T32));
             } else if addr & 3 == 0 && bin.format != Format::MachO {
-                // Mach-O also uses untagged, word-aligned addresses for Thumb functions.
                 symbols.entry(clean).and_modify(|(sz, _)| *sz = (*sz).max(size)).or_insert((size, Mode::A32));
+            } else if addr & 3 == 0 && bin.entry.is_none() {
+                // A weak Mach-O vote must not extend a tagged alias's range.
+                symbols.entry(clean).or_insert((0, Mode::A32));
             }
         }
     };
@@ -85,7 +91,7 @@ fn collect_arm_symbols(bin: &Binary) -> BTreeMap<ArmRegion, ArmSymbols> {
 }
 
 impl ArmModes {
-    fn by_region(bin: &Binary) -> BTreeMap<ArmRegion, Self> {
+    fn by_region(bin: &Binary, symbols: RegionSymbols) -> BTreeMap<ArmRegion, Self> {
         let mut regions = BTreeMap::<_, Self>::new();
         if bin.arch != Arch::Arm {
             return regions;
@@ -108,15 +114,28 @@ impl ArmModes {
                     .or_insert(mode);
             }
         }
-        for (region, starts) in collect_arm_symbols(bin) {
-            regions.entry(region).or_default().index_symbols(&starts);
+        let boundary = bin.entry.filter(|e| bin.format == Format::MachO && e & 1 == 0);
+        let entry_region = boundary.and_then(|e| arm_region(bin, e));
+        for (region, mut starts) in symbols {
+            // Untagged Mach-O starts vote on the fallback, but even a Thumb function
+            // can be word-aligned. Only tagged starts supply local mode hints.
+            if bin.format == Format::MachO {
+                starts.retain(|_, (_, mode)| *mode == Mode::T32);
+            }
+            if !starts.is_empty() {
+                let entry = boundary.filter(|_| entry_region == Some(region));
+                regions.entry(region).or_default().index_symbols(&starts, entry);
+            }
         }
         regions
     }
 
     // Resolve overlaps once. Scanning backwards past expired symbols on every
     // instruction would make a run of gaps between functions quadratic.
-    fn index_symbols(&mut self, starts: &ArmSymbols) {
+    fn index_symbols(&mut self, starts: &ArmSymbols, entry: Option<u64>) {
+        if let Some(addr) = entry {
+            self.symbols.insert(addr, None);
+        }
         for (&addr, &(size, _)) in starts {
             self.symbols.insert(addr, None);
             if size != 0 {
@@ -125,11 +144,16 @@ impl ArmModes {
         }
         let mut active = Vec::new();
         for (&addr, hint) in &mut self.symbols {
+            // A preceding helper of unknown size cannot set the mode of a Mach-O
+            // entry. A sized function covering it or an explicit tag there can.
+            if entry == Some(addr) {
+                active.retain(|&(_, size, _)| size != 0);
+            }
             while active.last().is_some_and(|&(start, size, _)| size != 0 && addr - start >= size) {
                 active.pop();
             }
             if let Some(&(size, mode)) = starts.get(&addr) {
-                if size == 0 {
+                if size == 0 && entry.is_none_or(|e| addr >= e) {
                     active.clear();
                 }
                 active.push((addr, size, mode));
@@ -154,6 +178,23 @@ impl ArmModes {
 /// Select the built-in decoding mode for `bin`. Only entryless ARM images vote
 /// across functions. Local hints at the entry take precedence in [`Image::mode_at`].
 pub fn mode_for(bin: &Binary) -> Option<Mode> {
+    select_mode(bin, || arm_vote(&collect_arm_symbols(bin)))
+}
+
+fn arm_vote(symbols: &RegionSymbols) -> Mode {
+    let (mut thumb, mut arm) = (0usize, 0usize);
+    for (&addr, &(_, mode)) in symbols.values().flatten() {
+        // Raw zero is only a local hint. An odd address of one is a valid Thumb vote.
+        if mode == Mode::T32 {
+            thumb += 1;
+        } else if addr != 0 {
+            arm += 1;
+        }
+    }
+    if thumb > arm { Mode::T32 } else { Mode::A32 }
+}
+
+fn select_mode(bin: &Binary, entryless_arm: impl FnOnce() -> Mode) -> Option<Mode> {
     match bin.arch {
         Arch::X86_16 => Some(Mode::X16),
         Arch::X86 => Some(Mode::X32),
@@ -162,12 +203,7 @@ pub fn mode_for(bin: &Binary) -> Option<Mode> {
         Arch::Arm => match bin.entry {
             Some(e) if e & 1 == 1 => Some(Mode::T32),
             Some(_) => Some(Mode::A32),
-            None => {
-                let seen = collect_arm_symbols(bin);
-                let thumb = seen.values().flat_map(BTreeMap::values).filter(|&&(_, mode)| mode == Mode::T32).count();
-                let arm = seen.values().map(BTreeMap::len).sum::<usize>().saturating_sub(thumb);
-                Some(if thumb > arm { Mode::T32 } else { Mode::A32 })
-            }
+            None => Some(entryless_arm()),
         },
         Arch::Other => None,
     }
@@ -181,8 +217,9 @@ impl Image {
     }
 
     pub fn from_binary(data: Arc<[u8]>, bin: Binary) -> Image {
-        let mode = mode_for(&bin);
-        let arm_modes = ArmModes::by_region(&bin);
+        let symbols = collect_arm_symbols(&bin);
+        let mode = select_mode(&bin, || arm_vote(&symbols));
+        let arm_modes = ArmModes::by_region(&bin, symbols);
         Image { bin, data, mode, arm_modes }
     }
 

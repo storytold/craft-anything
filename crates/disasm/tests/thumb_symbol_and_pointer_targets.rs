@@ -244,6 +244,35 @@ fn arm_hints_in_sectionless_images_stop_at_the_segment_boundary() {
 }
 
 #[test]
+fn entryless_macho_counts_aligned_functions_without_forcing_local_arm_mode() {
+    // Hand-encoded bx lr instructions, with a sized Thumb helper in the second section.
+    let code = 0xe12f_ff1eu32.to_le_bytes().repeat(2);
+    let mixed = [0x70, 0x47, 0, 0, 0x1e, 0xff, 0x2f, 0xe1];
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, None, &code, &mixed);
+    bin.sections[1].exec = true;
+    bin.symbols = vec![
+        func_sym("_one", 0x1000, true),
+        func_sym("_two", 0x1004, true),
+        Symbol { size: 8, ..func_sym("_alias", 0x2000, true) },
+        Symbol { size: 2, ..func_sym("_helper", 0x2001, true) },
+    ];
+    assert_eq!(craft_anything_disasm::image::mode_for(&bin), Some(Mode::A32));
+    let img = Image::from_binary(bytes, bin);
+    for (addr, width) in [(0x1000, 4), (0x1004, 4), (0x2000, 2), (0x2004, 4)] {
+        let insn = img.decode(addr, true).expect("return");
+        assert_eq!((insn.mnemonic.as_str(), insn.len), ("bx", width));
+    }
+
+    // An untagged start helps the vote but cannot override a Thumb majority.
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, None, &[0x70, 0x47], &[0; 8]);
+    bin.sections[1].exec = true;
+    bin.function_starts = vec![0x1000, 0x2000, 0x2004];
+    bin.symbols = vec![func_sym("_a", 0x2001, true), func_sym("_b", 0x2005, true)];
+    let img = Image::from_binary(bytes, bin);
+    assert_eq!(img.mode_at(0x1000), Some(Mode::T32));
+}
+
+#[test]
 fn arm_macho_aligned_addresses_preserve_the_thumb_entry_mode() {
     let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1001), &[0; 0x40], &[]);
     bin.symbols = vec![func_sym("_helper", 0x1010, true)];
@@ -281,6 +310,48 @@ fn arm_macho_untagged_entry_uses_explicit_thumb_evidence() {
     let entry = img.decode(0x1000, true).expect("Thumb entry");
     assert_eq!(entry.len, 2);
     assert_eq!(entry.mnemonic, "bx");
+}
+
+#[test]
+fn macho_thumb_hints_end_at_an_untagged_entry_unless_a_symbol_covers_it() {
+    let mut code = [0; 0x30];
+    code[..2].copy_from_slice(&[0x70, 0x47]); // Thumb bx lr
+    code[0x20..0x24].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // A32 bx lr
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1020), &code, &[]);
+    bin.symbols = vec![func_sym("_helper", 0x1001, true)];
+    let img = Image::from_binary(Arc::clone(&bytes), bin.clone());
+    assert_eq!(img.mode_at(0x101e), Some(Mode::T32));
+    let entry = img.decode(0x1020, true).expect("A32 entry");
+    assert_eq!((entry.mnemonic.as_str(), entry.len), ("bx", 4));
+    assert_eq!(img.mode_at(0x1024), Some(Mode::A32));
+
+    // An unsized nested label must not hide the covering function, or revive
+    // one which ended before the entry.
+    bin.symbols.push(func_sym("_nested", 0x1011, false));
+    bin.symbols[0].size = 0x18;
+    let img = Image::from_binary(Arc::clone(&bytes), bin.clone());
+    assert_eq!(img.mode_at(0x1020), Some(Mode::A32));
+    bin.symbols[0].size = 0x24;
+    let img = Image::from_binary(bytes, bin);
+    assert_eq!(img.mode_at(0x1020), Some(Mode::T32));
+    assert_eq!(img.mode_at(0x1024), Some(Mode::A32));
+}
+
+#[test]
+fn only_a_tagged_function_at_zero_votes_on_the_arm_fallback() {
+    let mut bin = Binary::raw(Arch::Arm, 0, 0x40, 0);
+    bin.entry = None;
+    bin.format = Format::MachO;
+    bin.symbols = vec![func_sym("_zero", 0, true), func_sym("_thumb", 0x11, true)];
+    assert_eq!(craft_anything_disasm::image::mode_for(&bin), Some(Mode::T32));
+
+    bin.format = Format::Elf;
+    bin.symbols[0].size = 4;
+    let img = Image::from_binary(Arc::from([0; 0x40]), bin.clone());
+    assert_eq!(img.mode_at(0), Some(Mode::A32));
+    assert_eq!(img.mode_at(4), Some(Mode::T32));
+    bin.symbols = vec![func_sym("tagged_zero", 1, true)];
+    assert_eq!(craft_anything_disasm::image::mode_for(&bin), Some(Mode::T32));
 }
 
 #[test]
