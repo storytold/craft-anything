@@ -68,11 +68,11 @@ fn collect_arm_symbols(bin: &Binary) -> RegionSymbols {
                         *mode = Mode::T32;
                     })
                     .or_insert((size, Mode::T32));
-            } else if addr & 3 == 0 && bin.format != Format::MachO {
-                symbols.entry(clean).and_modify(|(sz, _)| *sz = (*sz).max(size)).or_insert((size, Mode::A32));
-            } else if addr & 3 == 0 && bin.entry.is_none() {
-                // A weak Mach-O vote must not extend a tagged alias's range.
+            } else if bin.format == Format::MachO && (addr & 3 == 0 || bin.entry == Some(addr)) {
+                // A weak Mach-O boundary must not extend a tagged alias's range.
                 symbols.entry(clean).or_insert((0, Mode::A32));
+            } else if addr & 3 == 0 {
+                symbols.entry(clean).and_modify(|(sz, _)| *sz = (*sz).max(size)).or_insert((size, Mode::A32));
             }
         }
     };
@@ -114,17 +114,23 @@ impl ArmModes {
                     .or_insert(mode);
             }
         }
-        let boundary = bin.entry.filter(|e| bin.format == Format::MachO && e & 1 == 0);
-        let entry_region = boundary.and_then(|e| arm_region(bin, e));
         for (region, mut starts) in symbols {
-            // Untagged Mach-O starts vote on the fallback, but even a Thumb function
-            // can be word-aligned. Only tagged starts supply local mode hints.
             if bin.format == Format::MachO {
+                // An unsized Thumb hint stops at the next function. Untagged starts
+                // bound it but cannot force A32 or shorten a sized function.
+                let mut next = None;
+                for (&addr, (size, _)) in starts.iter_mut().rev() {
+                    if *size == 0
+                        && let Some(end) = next
+                    {
+                        *size = end - addr;
+                    }
+                    next = Some(addr);
+                }
                 starts.retain(|_, (_, mode)| *mode == Mode::T32);
             }
             if !starts.is_empty() {
-                let entry = boundary.filter(|_| entry_region == Some(region));
-                regions.entry(region).or_default().index_symbols(&starts, entry);
+                regions.entry(region).or_default().index_symbols(&starts);
             }
         }
         regions
@@ -132,10 +138,7 @@ impl ArmModes {
 
     // Resolve overlaps once. Scanning backwards past expired symbols on every
     // instruction would make a run of gaps between functions quadratic.
-    fn index_symbols(&mut self, starts: &ArmSymbols, entry: Option<u64>) {
-        if let Some(addr) = entry {
-            self.symbols.insert(addr, None);
-        }
+    fn index_symbols(&mut self, starts: &ArmSymbols) {
         for (&addr, &(size, _)) in starts {
             self.symbols.insert(addr, None);
             if size != 0 {
@@ -144,16 +147,11 @@ impl ArmModes {
         }
         let mut active = Vec::new();
         for (&addr, hint) in &mut self.symbols {
-            // A preceding helper of unknown size cannot set the mode of a Mach-O
-            // entry. A sized function covering it or an explicit tag there can.
-            if entry == Some(addr) {
-                active.retain(|&(_, size, _)| size != 0);
-            }
             while active.last().is_some_and(|&(start, size, _)| size != 0 && addr - start >= size) {
                 active.pop();
             }
             if let Some(&(size, mode)) = starts.get(&addr) {
-                if size == 0 && entry.is_none_or(|e| addr >= e) {
+                if size == 0 {
                     active.clear();
                 }
                 active.push((addr, size, mode));

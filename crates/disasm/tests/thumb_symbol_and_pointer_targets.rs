@@ -273,6 +273,25 @@ fn entryless_macho_counts_aligned_functions_without_forcing_local_arm_mode() {
 }
 
 #[test]
+fn untagged_macho_starts_bound_unsized_thumb_functions() {
+    let mut code = [0; 0x24];
+    code[..4].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes()); // A32 bx lr
+    code[0x10..0x12].copy_from_slice(&[0x70, 0x47]); // Thumb bx lr
+    code[0x20..].copy_from_slice(&0xe12f_ff1eu32.to_le_bytes());
+    for entry in [None, Some(0x1000)] {
+        let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, entry, &code, &[]);
+        bin.symbols = vec![func_sym("_first", 0x1000, true), func_sym("_helper", 0x1011, true), func_sym("_last", 0x1020, true)];
+        let img = Image::from_binary(bytes, bin);
+        assert_eq!(img.mode, Some(Mode::A32));
+        assert_eq!(img.mode_at(0x101e), Some(Mode::T32));
+        for (addr, width) in [(0x1000, 4), (0x1010, 2), (0x1020, 4)] {
+            let insn = img.decode(addr, true).expect("return");
+            assert_eq!((insn.mnemonic.as_str(), insn.len), ("bx", width), "{entry:?} at {addr:#x}");
+        }
+    }
+}
+
+#[test]
 fn arm_macho_aligned_addresses_preserve_the_thumb_entry_mode() {
     let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::MachO, Some(0x1001), &[0; 0x40], &[]);
     bin.symbols = vec![func_sym("_helper", 0x1010, true)];
