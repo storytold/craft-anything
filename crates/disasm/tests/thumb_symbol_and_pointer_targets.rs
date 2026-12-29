@@ -350,6 +350,10 @@ fn only_a_tagged_function_at_zero_votes_on_the_arm_fallback() {
     let img = Image::from_binary(Arc::from([0; 0x40]), bin.clone());
     assert_eq!(img.mode_at(0), Some(Mode::A32));
     assert_eq!(img.mode_at(4), Some(Mode::T32));
+    // A zero in the start table is a placeholder, unlike a defined symbol at zero.
+    bin.symbols.remove(0);
+    bin.function_starts = vec![0];
+    assert_eq!(Image::from_binary(Arc::from([0; 0x40]), bin.clone()).mode_at(0), Some(Mode::T32));
     bin.symbols = vec![func_sym("tagged_zero", 1, true)];
     assert_eq!(craft_anything_disasm::image::mode_for(&bin), Some(Mode::T32));
 }
@@ -478,6 +482,8 @@ fn arm_mapping_symbols_and_mixed_thumb_in_a32_entry_image() {
     ];
     bin.symbols = vec![
         other_sym("$a.0", 0x1000),
+        // A code marker wins over a data marker at the same address in either order.
+        other_sym("$d.1", 0x1008),
         other_sym("$t", 0x1008),
         other_sym("$d.0", 0x1010),
         other_sym("$t.0", 0x1020),
@@ -487,6 +493,7 @@ fn arm_mapping_symbols_and_mixed_thumb_in_a32_entry_image() {
         func_sym("late_arm", 0x1030, true),
         // Last marker in `.text` is `$t.1`; it must not bleed into `.text.other` at 0x2000.
         other_sym("$t.1", 0x1038),
+        other_sym("$d.2", 0x1038),
     ];
 
     let img = Image::from_binary(Arc::from(raw), bin);
