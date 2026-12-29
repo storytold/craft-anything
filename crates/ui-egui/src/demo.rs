@@ -225,13 +225,20 @@ pub fn detected() -> Vec<Detected> {
             suggestion: cfg("Claude Code", BackendKind::AgentCli, "claude-code"),
             reason: "Found the claude command on this computer.".into(),
             needs_key: false,
+            reason_parts: None,
         },
         Detected {
             suggestion: cfg("Ollama", BackendKind::OpenaiCompatible, "llama3.2"),
             reason: "Found Ollama running with 3 models.".into(),
             needs_key: false,
+            reason_parts: None,
         },
-        Detected { suggestion: cfg("OpenRouter", BackendKind::Openrouter, "auto"), reason: "Use any model through one key.".into(), needs_key: true },
+        Detected {
+            suggestion: cfg("OpenRouter", BackendKind::Openrouter, "auto"),
+            reason: "Use any model through one key.".into(),
+            needs_key: true,
+            reason_parts: None,
+        },
     ]
 }
 
@@ -258,6 +265,7 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             capture_deep: None,
             allowed_actions: Vec::new(),
             last_reply: String::new(),
+            last_reply_deep: None,
             asset_budget_usd: craft_anything_engine::workspace::ASSET_BUDGET_USD,
             build_budget_usd: None,
             command_limit_minutes: None,
@@ -271,7 +279,9 @@ fn workspace(slug: &str, name: &str, request: &str, target: TargetRef, status: S
             awaiting_check: false,
             not_working_checks: 0,
             decompiled: false,
+            fresh_conversation: false,
             website_language: None,
+            build_stage: None,
         },
     }
 }

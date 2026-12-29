@@ -489,6 +489,17 @@ fn build_file_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let p: WriteParams = parse_params(params)?;
     let ws = workspace(ctx)?;
     let path = in_project_or_app(&ws, &p.path, true)?;
+    if path.is_dir() {
+        let candidate = path.join("index.html");
+        let example = shown(&ws, &candidate);
+        // A bare name can fall back to an existing file in app/ on retry.
+        let hint = if in_project_or_app(&ws, &example, true).is_ok_and(|retry| retry == candidate) {
+            format!("Include the file name in path, for example {example} for a web page.")
+        } else {
+            "Include the file name in the project-relative path.".to_string()
+        };
+        return Err(ToolError::invalid(format!("{} is a folder.", shown(&ws, &path))).with_remediation(hint));
+    }
     write_checked(ctx, &path, &p.content)?;
     let mut out = json!({"written": shown(&ws, &path), "bytes": p.content.len()});
     // A model that leaves out `app/` would otherwise build beside the app, where no check looks.
@@ -503,10 +514,20 @@ fn build_file_edit(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let ws = workspace(ctx)?;
     let path = in_project_or_app(&ws, &p.path, false)?;
     let text = read_text_for_edit(&path, &p.path)?;
-    let count = if p.old_text.is_empty() { 0 } else { text.matches(p.old_text.as_str()).count() };
+    let (mut old, mut new_text) = (p.old_text.clone(), p.new_text.clone());
+    let mut count = if old.is_empty() { 0 } else { text.matches(old.as_str()).count() };
+    // build_file_read shows lines joined with \n, so text copied from a CRLF file needs its \r back.
+    if count == 0 && old.contains('\n') && text.contains("\r\n") {
+        let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        let retry = crlf(&old);
+        count = text.matches(retry.as_str()).count();
+        if count > 0 {
+            (old, new_text) = (retry, crlf(&new_text));
+        }
+    }
     let new = match (count, p.replace_all) {
         (0, _) => return Err(ToolError::invalid(format!("old_text isn't in {}.", p.path)).with_remediation("Read the file again and copy the text exactly.")),
-        (1, _) | (_, true) => text.replace(p.old_text.as_str(), &p.new_text),
+        (1, _) | (_, true) => text.replace(old.as_str(), &new_text),
         (n, false) => {
             return Err(ToolError::invalid(format!("old_text appears {n} times in {}.", p.path))
                 .with_remediation("Include more surrounding text so it appears once, or set replace_all."));
@@ -532,8 +553,6 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     }
     let inner = app.join("app");
     let had_inner = inner.is_dir();
-    // The same value the approval was asked under: Unknown never comes from here.
-    let (program, flag) = if shell == CommandShell::Cmd { ("cmd", "/C") } else { ("sh", "-c") };
     let cancel = ctx.cancel.clone();
     // Read again: the person may have lowered the project's limit while the command waited for
     // approval. A project that can't be read now doesn't run it.
@@ -541,8 +560,8 @@ fn build_command_run(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Too
     let ceiling = ctx.session.settings.build.command_limit_for(&now.manifest);
     let limit = command_limit(p.timeout_secs, ceiling);
     ctx.report(None, format!("Running {}", p.command.chars().take(120).collect::<String>()));
-    let out = Process::new(program)
-        .args([flag, p.command.as_str()])
+    // The shell the approval was asked under (`CommandShell::for_build_commands`).
+    let out = Process::shell(&p.command)
         .cwd(&app)
         .timeout(limit)
         .stdout_cap(4 * 1024 * 1024)
@@ -688,6 +707,45 @@ mod tests {
         assert!(call(&e, "build_file_edit", json!({"path": "app/src/main.rs", "old_text": "nope", "new_text": "x"})).is_err());
         assert!(call(&e, "build_file_read", json!({"path": "../../etc/passwd"})).is_err());
         assert!(call(&e, "build_file_write", json!({"path": "../outside.txt", "content": "x"})).is_err());
+    }
+
+    #[test]
+    fn an_edit_copied_from_a_read_lands_in_a_crlf_file_and_keeps_its_line_endings() {
+        let (_d, ws, e) = building();
+        let file = ws.app_dir().join("a.cs");
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(&file, "class A\r\n{\r\n    int x;\r\n}\r\n").unwrap();
+        let shown = call(&e, "build_file_read", json!({"path": "app/a.cs", "limit": 2})).unwrap();
+        let old = shown["text"].as_str().unwrap().trim_end().to_string();
+        call(&e, "build_file_edit", json!({"path": "app/a.cs", "old_text": old, "new_text": "class B\n{"})).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "class B\r\n{\r\n    int x;\r\n}\r\n");
+    }
+
+    #[test]
+    fn a_write_to_a_folder_suggests_a_file_in_that_folder() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir().join("pages")).unwrap();
+        for (path, file) in [("app/", "app/index.html"), ("pages", "app/pages/index.html")] {
+            let err = call(&e, "build_file_write", json!({"path": path, "content": "first attempt"})).unwrap_err();
+            assert_eq!(err.code, ErrorCode::BadInput);
+            assert!(err.remediation.as_deref().is_some_and(|hint| hint.contains(file)), "{err:?}");
+            assert!(!ws.root.join(file).exists());
+            call(&e, "build_file_write", json!({"path": file, "content": "retry"})).unwrap();
+            assert_eq!(std::fs::read_to_string(ws.root.join(file)).unwrap(), "retry");
+        }
+    }
+
+    #[test]
+    fn a_folder_hint_does_not_redirect_a_root_write_to_the_app() {
+        let (_d, ws, e) = building();
+        call(&e, "build_file_write", json!({"path": "app/index.html", "content": "keep"})).unwrap();
+        assert_eq!(in_project_or_app(&ws, "index.html", true).unwrap(), ws.app_dir().join("index.html"));
+
+        let err = call(&e, "build_file_write", json!({"path": ".", "content": "new"})).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadInput);
+        let hint = err.remediation.unwrap();
+        assert!(!hint.contains("index.html"), "{hint}");
+        assert_eq!(std::fs::read_to_string(ws.app_dir().join("index.html")).unwrap(), "keep");
     }
 
     /// A project file over the read cap is refused instead of being read whole; a file exactly at
@@ -856,6 +914,25 @@ mod tests {
         assert!(link_dir(&ws.app_dir().join("src"), &ws.app_dir().join("alias")));
         call(&e, "build_file_write", json!({"path": "app/alias/lib.rs", "content": "x"})).unwrap();
         assert!(ws.app_dir().join("src/lib.rs").is_file());
+    }
+
+    /// #3359: on Windows a quoted relative path was read from the drive's root, not app/. Reads only,
+    /// so a failure touches nothing outside the project.
+    #[test]
+    fn quotes_in_a_command_reach_the_shell_as_written() {
+        let (_d, ws, e) = building();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("two words.txt"), "from app").unwrap();
+        // The second starts and ends with a quote, the case cmd strips quotes from by itself.
+        let commands = if cfg!(windows) {
+            [r#"type "two words.txt""#, r#""cmd" /c type "two words.txt""#]
+        } else {
+            [r#"cat "two words.txt""#, r#""cat" "two words.txt""#]
+        };
+        for command in commands {
+            let r = call(&e, "build_command_run", json!({"command": command})).unwrap();
+            assert_eq!((r["succeeded"].as_bool(), r["stdout"].as_str().map(str::trim)), (Some(true), Some("from app")), "{r}");
+        }
     }
 
     /// #280: a line longer than a page left reading stuck at it, with nothing shown.

@@ -53,8 +53,14 @@ turned on generated assets for the project and spend within its budget, asking y
 over it (#1464). Every other tool keeps whatever approval policy you set in Codex. If you set up
 Codex before this, run `craft-anything-cli setup --client codex --yes` again to add the asset tools.
 
-So when a build's feed says Codex blocked another of our tools, such as `build_command_run`,
-running setup again changes nothing for it (#1867). To let Codex call it during a build, approve
+A build also approves `build_checklist` and `build_command_run` on Codex's side, for that run only.
+`build_command_run` still goes through Craft Anything's own approval (Clean room, the approval
+policy, the project's choices and Auto mode), which asks you unless it already allows the
+command. Without it, Codex refused every install and build command, since its own shell can't
+ask either (#1867).
+
+So when a build's feed says Codex blocked another of our tools, running setup again changes
+nothing for it (#1867). To let Codex call it during a build, approve
 it yourself in Codex's `config.toml`; setup keeps the setting. Setup writes `tools` as one inline
 table, so add the tool inside that table:
 
@@ -80,8 +86,9 @@ If your file already uses a `[mcp_servers.craft-anything.tools]` table, add
 
   Your other entries and comments stay as they are, the old file is kept as
   `config.toml.craft-anything.backup`, and settings you added to our entry (`env`,
-  `enabled_tools`, approvals for other tools) are kept when setup updates it. Setting
-  `approval_mode` for `rebuild_start` yourself is overwritten by the next setup run.
+  `enabled_tools`, arguments after `mcp`, approvals for other tools) are kept when setup updates it.
+  Setting `approval_mode` for `rebuild_start` yourself is overwritten by the next setup run. A
+  `config.toml` that is a symbolic link stays one: setup changes the file it leads to.
   `craft-anything-cli doctor --client codex` reports an entry without the approval as "a different
   copy or shape of the command"; running setup again fixes it.
 - **Building with Codex from the app** starts `codex exec` with the same setting on its `-c`
@@ -164,10 +171,11 @@ against a real account, build the CLI and run the manual example:
 
 ```sh
 cargo build -p craft-anything-cli
-PATH="$PWD/target/debug:$PATH" cargo run -p craft-anything-ai --example codex_resume_smoke -- <model>
+PATH="$PWD/target/debug:$PATH" cargo run -p craft-anything-ai --example codex_resume_smoke
 ```
 
-The model argument is optional. The example uses the installed Codex's sign-in
+The model argument is optional; append `-- model-name` to select one.
+The example uses the installed Codex's sign-in
 and model allowance; it is not part of automated tests. It ignores Codex's user
 configuration for this check, calls the real `core_targets_list` MCP tool, creates
 one file in a temporary workspace using the workspace-write sandbox, then verifies

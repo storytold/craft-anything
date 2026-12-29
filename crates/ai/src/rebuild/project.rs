@@ -18,11 +18,28 @@ pub enum Place<'a> {
 }
 
 /// A stack picked by name for `--build-with` / `build_with` (an engine id or a stack's full name).
-pub fn build_with(name: &str) -> Result<&'static stacks::Stack, ToolError> {
-    stacks::resolve(name).ok_or_else(|| {
+/// An engine id is its game default, except that a request about `target` asking for a console
+/// program or an app, or naming a stack, gets that stack of the same toolchain: `rust` makes them
+/// "Rust (console)" and "Rust + egui (eframe)" (#2920), and "with Bevy" is Bevy. A request that
+/// names neither keeps the game default.
+pub fn build_with(name: &str, request: &str, target: &TargetRef) -> Result<&'static stacks::Stack, ToolError> {
+    let stack = stacks::resolve(name).ok_or_else(|| {
         let known = stacks::catalogue().iter().map(|s| s.engine.clone().unwrap_or_else(|| s.name.clone())).collect::<Vec<_>>().join(", ");
         ToolError::invalid(format!("Unknown build-with {name:?}.")).with_remediation(format!("Use one of: {known}."))
-    })
+    })?;
+    if stack.name.eq_ignore_ascii_case(name.trim()) {
+        return Ok(stack);
+    }
+    // Unity, Unreal and Godot list no toolchain, so an empty list never matches.
+    let same_toolchain = |s: &stacks::Stack| !stack.toolchains.is_empty() && s.toolchains == stack.toolchains;
+    if let Some(named) = stacks::asked_for_among(&stacks::words(request), same_toolchain) {
+        return Ok(named);
+    }
+    let Some((kind, chosen)) = KindRegistry::built_in().choose(request, target, false) else { return Ok(stack) };
+    // The app kind is also the fallback for a request that names no kind, so it needs the word.
+    let says_app = kind.id() == "app" && [" app ", " apps ", " application ", " desktop "].iter().any(|w| stacks::words(request).contains(w));
+    let asked = stacks::get(chosen).filter(|s| stacks::is_console(&s.name) || says_app);
+    Ok(asked.filter(|s| same_toolchain(s)).unwrap_or(stack))
 }
 
 /// The stack a project starts with. One edited in place keeps what its files are built with,
@@ -84,12 +101,12 @@ pub fn new_project(
     generate_assets: bool,
     builder: Option<&str>,
 ) -> Result<Workspace, ToolError> {
-    let stack = build_with.map(self::build_with).transpose()?;
     let target_ref = if target.trim() == "-" { TargetRef::None } else { TargetRef::parse(target) };
     if target_ref == TargetRef::None && target.trim() != "-" {
         return Err(ToolError::invalid(format!("{target:?} is neither a web address nor an existing absolute path"))
             .with_remediation("Pass https://… for a website, a full path for a program, or - for none."));
     }
+    let stack = build_with.map(|name| self::build_with(name, request, &target_ref)).transpose()?;
     let name = suggest_name(request, &target_ref);
     // A folder that already holds a project is attached, not recreated: its saved stack and the
     // fields the person owns stay as they are.

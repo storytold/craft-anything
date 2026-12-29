@@ -74,6 +74,17 @@
       ],
       "format": "double"
     },
+    "build_stage": {
+      "description": "The stage of the build method the next build run without a saved session works on (#2186).\nThe person sets it; nothing moves it on by itself. None, or a stage this build doesn't\nknow: the whole method, as before stages were kept.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/BuildStage"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "builder": {
       "description": "The AI the person chose to build this project (a backend's name); none: the default\nbuilder. The person's, like the budget.",
       "type": [
@@ -113,6 +124,10 @@
       "description": "The builder has read the original's code (a decompiled function) in this project, in any run.\nDeep mode reminds a builder that hasn't; kept here because every request starts a new run, so\na run-only flag repeated the reminder after each request. An older build drops it when it\nsaves, which costs at most one more reminder, so the format version stays.",
       "type": "boolean"
     },
+    "fresh_conversation": {
+      "description": "The person asked for the builder's next turn to start a new conversation instead of\ncontinuing the saved one (#2436): a long conversation is sent again on every turn, so it\ngrows costly. The next build sends the brief and what the project kept, and clears this\nonce that turn is done. The person's, like the budget ([`Workspace::start_fresh_conversation`]).",
+      "type": "boolean"
+    },
     "generate_assets": {
       "description": "The person lets the builder generate pictures and 3D models (paid, so off until they turn\nit on; it also needs a key for an asset provider).",
       "type": "boolean",
@@ -122,6 +137,13 @@
       "description": "The agent's last plain-words summary, shown when the project is reopened.",
       "type": "string",
       "default": ""
+    },
+    "last_reply_deep": {
+      "description": "The mode `last_reply` was written in (`true`: Deep); none: not recorded, so it counts as\nDeep. Read the reply for a builder through [`Manifest::last_reply_for_mode`].",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "limits_to_tell": {
       "description": "What the project's next build first tells the person about its build limits; none once\nthey were told. A new project starts with `new` (set where the app, CLI and MCP make one), a\nproject from before version 10 with `changed`. The person's, like the spending limit.",
@@ -241,6 +263,36 @@
         }
       ]
     },
+    "BuildStage": {
+      "description": "One stage of the build method (#2186), in the order a build goes through them. A later build\nrun with no saved session to carry on is told only its stage's part of the method; the first\nbuild, and a project with no stage recorded, get the whole method.",
+      "oneOf": [
+        {
+          "description": "Study the evidence and settle the open questions.",
+          "type": "string",
+          "const": "investigate"
+        },
+        {
+          "description": "Plan the work as a checklist.",
+          "type": "string",
+          "const": "map"
+        },
+        {
+          "description": "Write the code.",
+          "type": "string",
+          "const": "code"
+        },
+        {
+          "description": "Make it build.",
+          "type": "string",
+          "const": "compile"
+        },
+        {
+          "description": "Check it against the original.",
+          "type": "string",
+          "const": "test"
+        }
+      ]
+    },
     "CheckResult": {
       "description": "One check of the build: whether it works and, when it could be compared with the original,\nhow alike it is. Decisions read `passed` and `similarity`, never `note` (which is for people).",
       "type": "object",
@@ -281,6 +333,12 @@
         },
         "note": {
           "type": "string"
+        },
+        "number": {
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "minimum": 0
         },
         "pages": {
           "type": "array",

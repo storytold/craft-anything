@@ -14,6 +14,7 @@ pub mod config;
 pub mod context;
 pub mod detect;
 mod failure;
+mod fsio;
 pub use craft_anything_engine::failure_log;
 pub mod http;
 pub mod key_tools;
@@ -268,8 +269,17 @@ fn kind_env_key(kind: BackendKind, base: Option<&str>) -> Option<String> {
 
 /// [`kind_env_key`] with the environment passed in, so tests need no process state.
 fn kind_env_key_with(kind: BackendKind, base: Option<&str>, get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    // The hosted OpenAI-style services get theirs by address (`providers::env_key`); this kind isn't one.
-    let own = |b: &str| kind == BackendKind::Anthropic && anthropic::is_anthropic_api(b);
+    // A service's own address typed in full is still its own: https, on the same host as the default.
+    let own = |b: &str| {
+        let official = match kind {
+            BackendKind::Anthropic => return anthropic::is_anthropic_api(b),
+            BackendKind::Openai => openai::OPENAI_BASE,
+            BackendKind::Openrouter => openai::OPENROUTER_BASE,
+            BackendKind::Gemini => openai::GEMINI_BASE,
+            _ => return false,
+        };
+        openai::https_host_path(b).zip(openai::https_host_path(official)).is_some_and(|((host, _), (expected, _))| host.eq_ignore_ascii_case(expected))
+    };
     if base.is_some_and(|b| !b.trim().is_empty() && !own(b)) {
         return None;
     }
@@ -446,6 +456,10 @@ pub struct Detected {
     pub suggestion: BackendConfig,
     /// Plain words: "Found Ollama running with 3 models", "Found ANTHROPIC_API_KEY".
     pub reason: String,
+    /// The parts of [`Self::reason`] when it has a known form, so a UI can translate it without
+    /// parsing the English sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_parts: Option<detect::DetectReason>,
     /// True when a key is still needed before it works.
     pub needs_key: bool,
 }
@@ -489,6 +503,11 @@ pub enum AgentEvent {
         tool: String,
         title: String,
         explanation: String,
+    },
+    /// The agent reported where its plan's usage limits stand (Claude Code sends this when they
+    /// change). Each entry replaces what was known of its window.
+    PlanUsage {
+        windows: Vec<craft_anything_engine::workspace::LimitWindow>,
     },
     /// One assistant turn finished.
     TurnDone {
@@ -545,6 +564,11 @@ pub trait Conversation: Send {
     /// A saved session to continue later, for agents that have one (agent CLIs).
     fn session_id(&self) -> Option<String> {
         None
+    }
+    /// This conversation is saved where a later one can continue it: an agent's session, or our
+    /// own loop's transcript once the model has answered.
+    fn can_be_continued(&self) -> bool {
+        self.session_id().is_some()
     }
     /// The saved session the last message was to continue isn't on this computer (the project
     /// was started on another one, or in another folder): that message did nothing, and the next
@@ -1226,11 +1250,13 @@ impl AiHub {
             if b.config.kind == BackendKind::OpenaiCompatible {
                 // A local server holds no key; a hosted one is only ready once its key is somewhere.
                 if openai::is_opencode_go(base) || providers::of_base(base).is_some() {
-                    return self.keys.resolve(name, b.config.kind).is_some() || go_env_key(base).is_some() || providers::env_key(base).is_some();
+                    return self.keys.resolve_for(name, b.config.kind, Some(base)).is_some()
+                        || go_env_key(base).is_some()
+                        || providers::env_key(base).is_some();
                 }
                 return true;
             }
-            !b.config.kind.needs_key() || self.keys.resolve(name, b.config.kind).is_some()
+            !b.config.kind.needs_key() || self.keys.resolve_for(name, b.config.kind, b.config.base_url.as_deref()).is_some()
         })
     }
 
@@ -1324,10 +1350,11 @@ impl AiHub {
     /// a saved AI's name with another address would send that key there.
     fn key_for(&self, e: &BackendEntry, explicit: Option<String>, stored: bool) -> Result<String, ToolError> {
         let base = e.config.base_url.as_deref().unwrap_or("");
+        let own_base = e.config.base_url.as_deref();
         explicit
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
-            .or_else(|| if stored { self.keys.resolve(&e.config.name, e.config.kind) } else { kind_env_key(e.config.kind, e.config.base_url.as_deref()) })
+            .or_else(|| if stored { self.keys.resolve_for(&e.config.name, e.config.kind, own_base) } else { kind_env_key(e.config.kind, own_base) })
             .or_else(|| go_env_key(base).or_else(|| providers::env_key(base)))
             .ok_or_else(|| {
                 let var = if openai::is_opencode_go(base) {
@@ -1480,22 +1507,15 @@ impl AiHub {
     /// A builder conversation on an API backend: our agent loop with the Build toolset (files and
     /// commands in the project) enabled from the start, and room for a long build. In Deep mode
     /// every toolset is enabled, so it can look inside the original with all of them.
-    /// `transcript`: where the conversation is kept, and resumed from when it's there in this
-    /// mode. `deep` is the run's mode, given by the caller: a tool that starts a build holds the
-    /// session (#1102). `notes`: the build's notes folder, read between tool steps. `spend_gate`:
-    /// the build's hold on its spending limit, for a builder billed to an API key (R5.3).
-    pub fn start_builder(
-        &self,
-        entry: &BackendEntry,
-        beginner: bool,
-        transcript: Option<PathBuf>,
-        deep: bool,
-        notes: Option<PathBuf>,
-        spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
-    ) -> Result<ApiConversation, ToolError> {
+    /// `cfg.transcript`: where the conversation is kept, and resumed from when it's there in this
+    /// mode (unless `cfg.fresh`). `cfg.deep` is the run's mode, given by the caller: a tool that
+    /// starts a build holds the session (#1102). `cfg.notes`: the build's notes folder, read
+    /// between tool steps. `cfg.spend_gate`: the build's hold on its spending limit, for a builder
+    /// billed to an API key (R5.3).
+    pub fn start_builder(&self, entry: &BackendEntry, cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
-        let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, deep, lean_for_local: true, notes, spend_gate, ..LoopConfig::default() })
+        let toolsets = if cfg.deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
+        self.start_loop(entry, &toolsets, LoopConfig { lean_for_local: true, ..cfg })
     }
 
     /// Start the asset extractor: our agent loop with the Build tools and the game archive tools,
@@ -1738,7 +1758,7 @@ impl AiHub {
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, e) in entries.iter().enumerate() {
             let e = e.clone();
-            let key = self.keys.resolve(&e.config.name, e.config.kind);
+            let key = self.keys.resolve_for(&e.config.name, e.config.kind, e.config.base_url.as_deref());
             let tx = tx.clone();
             let _ = std::thread::Builder::new().name("ai-reach".into()).spawn(move || {
                 let _ = tx.send((i, reach(&e, key)));
