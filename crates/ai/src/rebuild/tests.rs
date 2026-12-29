@@ -242,6 +242,7 @@ fn finnish_requests_keep_their_project_kind() {
         "Haluan lautapelin lapsille",
         "Haluan lautapelin ilman mainoksia",
         "Haluan sovelluksen sijaan lautapelin",
+        "Haluan lautapelin sovelluksen sijaan",
         "Haluan ohjelmoida lautapelin",
         "Tee temppelipeli",
         "Tee pelejä lapsille",
@@ -263,7 +264,11 @@ fn finnish_requests_keep_their_project_kind() {
         "Raportti pelin tuloksista",
         "Sovellus kaapelin pituuden laskemiseen",
         "Temppelin varauskalenteri",
+        "Tee pelin hallintaan sovellus",
+        "Haluan sovelluksen pelin hallintaan",
         "Sovellus nimeltä Verkkosivu",
+        "Sovellus nimeltään Verkkosivu",
+        "Sovellus nimeltään Peli",
     ] {
         assert_eq!(choose(request, &TargetRef::None).0, "app", "{request}");
     }

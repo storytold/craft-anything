@@ -235,12 +235,12 @@ fn says_game_in_estonian(cx: &DetectCx) -> bool {
 }
 
 /// The words of the request's main clause: before the first comma and before *nimega* or
-/// *nimeltä* (a name, in Estonian and Finnish).
+/// *nimeltä* or *nimeltään* (a name, in Estonian and Finnish).
 fn main_clause_words<'a>(cx: &'a DetectCx) -> Vec<&'a str> {
     let before_comma = cx.request.split(',').next().unwrap_or(&cx.request);
     let count = before_comma.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count();
     let mut words: Vec<&str> = cx.words.split_whitespace().take(count).collect();
-    if let Some(at) = words.iter().position(|w| *w == "nimega" || *w == "nimeltä") {
+    if let Some(at) = words.iter().position(|w| matches!(*w, "nimega" | "nimeltä" | "nimeltään")) {
         words.truncate(at);
     }
     words
@@ -278,8 +278,8 @@ fn is_game_word(w: &str) -> bool {
 /// forms that can name the thing to build count (*peli*, *pelin*, *peliä*, *pelit*, *pelejä*, and
 /// *peliksi*, what something is made into): in other cases a game is a source, place or topic
 /// (*pelistä*, *pelille*, *pelien*), and the verb *pelata* (to play) never ends this way. *pelin*
-/// is also the genitive, which names a topic: it doesn't count after a word for an app or program
-/// (*Sovellus pelin hallintaan*, *Konsolisovellus pelin tuloksille*) or before an elative
+/// is also the genitive, which names a topic: it doesn't count beside a word for an app or program
+/// that names the build (*Sovellus pelin hallintaan*, *Tee pelin hallintaan sovellus*) or before an elative
 /// (*Raportti pelin tuloksista*), and does otherwise (*Haluan lautapelin ilman mainoksia*). As in
 /// Estonian, when both a game and a website are named
 /// the later head of the main clause wins: *Tee tästä pelistä verkkosivusto* is a website, while
@@ -290,7 +290,7 @@ fn says_game_in_finnish(cx: &DetectCx) -> bool {
         let w = words[i];
         is_finnish_game_head(w)
             && (!w.ends_with("pelin")
-                || !(words[..i].iter().any(|a| is_finnish_app_word(a)) || words.get(i + 1).is_some_and(|n| n.ends_with("sta") || n.ends_with("stä"))))
+                || !((0..words.len()).any(|a| is_finnish_app_head(&words, a)) || words.get(i + 1).is_some_and(|n| n.ends_with("sta") || n.ends_with("stä"))))
     });
     let site = words.iter().rposition(|w| is_finnish_site_head(w));
     match (game, site) {
@@ -308,12 +308,16 @@ fn is_finnish_game_head(w: &str) -> bool {
     FORMS.iter().any(|f| w.strip_suffix(f).is_some_and(|before| !NOT.iter().any(|n| before.ends_with(n))))
 }
 
-/// A Finnish noun for an app or program in the nominative, naming the build (*sovellus*,
-/// *konsolisovellus*, *ohjelma*, *työkalu*): not another case (*sovelluksen sijaan*, instead of
-/// an app) and not the verb *ohjelmoida* (to program).
-fn is_finnish_app_word(w: &str) -> bool {
-    const FORMS: &[&str] = &["sovellus", "sovellukset", "ohjelma", "ohjelmat", "työkalu", "työkalut"];
-    FORMS.iter().any(|f| w.ends_with(f))
+/// Whether the word at `at` is a Finnish noun for an app or program that names the build: the
+/// subject or object forms of *sovellus*, *ohjelma* and *työkalu* and their compounds
+/// (*konsolisovellus*, *Haluan sovelluksen*), but not the verb *ohjelmoida* (to program), nor a
+/// genitive that belongs to a postposition (*sovelluksen sijaan*, instead of an app).
+fn is_finnish_app_head(words: &[&str], at: usize) -> bool {
+    const FORMS: &[&str] = &["sovellus", "sovellukset", "sovellusta", "ohjelma", "ohjelmat", "ohjelmaa", "työkalu", "työkalut", "työkalua"];
+    const GENITIVES: &[&str] = &["sovelluksen", "ohjelman", "työkalun"];
+    const POSTPOSITIONS: &[&str] = &["sijaan", "sijasta", "asemesta", "tilalle", "avulla", "kautta", "kanssa"];
+    let is = |forms: &[&str]| forms.iter().any(|f| words[at].ends_with(f));
+    is(FORMS) || is(GENITIVES) && !words.get(at + 1).is_some_and(|n| POSTPOSITIONS.contains(n))
 }
 
 fn credits(app: &Path) -> (bool, String) {
