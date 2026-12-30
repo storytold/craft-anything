@@ -27,6 +27,7 @@ pub const ENV_KEYS: &[&str] = &[
     "KIMI_CODE_HOME",
     "FACTORY_HOME_OVERRIDE",
     "ANTIGRAVITY_HOME",
+    "VIBE_HOME",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -171,6 +172,9 @@ pub enum Shape {
     /// it (#540). Only the tools we limit ourselves (consent, or the asset budget) are approved
     /// ([`craft_anything_engine::AGENT_APP_PREAPPROVED_TOOLS`]).
     Codex,
+    /// `{name, transport: "stdio", command, args}`: Mistral Vibe's `[[mcp_servers]]` entry, where
+    /// the server is named by its `name` field inside an array of tables rather than by a key.
+    VibeStdio,
 }
 
 /// One supported client, resolved for a host.
@@ -190,6 +194,9 @@ pub struct Client {
     pub skills_dir: PathBuf,
     /// An empty file is an error for this client (strict loaders).
     pub empty_is_invalid: bool,
+    /// TOML only: the servers table is an array of tables (`[[mcp_servers]]`), and our entry is
+    /// the element whose `name` field is `SERVER_NAME`, not a named sub-table (`[mcp_servers.x]`).
+    pub toml_array_of_tables: bool,
     /// Instructions for clients we don't edit automatically.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manual: Option<&'static str>,
@@ -236,6 +243,7 @@ impl Client {
                     craft_anything_engine::AGENT_APP_PREAPPROVED_TOOLS.iter().map(|t| ((*t).to_string(), json!({"approval_mode": "approve"}))).collect();
                 json!({"command": program, "args": args, "startup_timeout_sec": 30, "tools": tools})
             }
+            Shape::VibeStdio => json!({"name": SERVER_NAME, "transport": "stdio", "command": program, "args": args}),
         }
     }
 }
@@ -420,6 +428,7 @@ pub fn clients(host: &Host) -> Vec<Client> {
             shape,
             skills_dir: skills_dir.unwrap_or_else(|| shared.clone()),
             empty_is_invalid: false,
+            toml_array_of_tables: false,
             manual: None,
         });
     };
@@ -567,6 +576,10 @@ pub fn clients(host: &Host) -> Vec<Client> {
     let kimi = host.var("KIMI_CODE_HOME").unwrap_or_else(|| h.join(".kimi-code"));
     add("kimi_code", "Kimi Code", kimi.join("mcp.json"), vec![kimi.clone()], Format::Jsonc, vec!["mcpServers"], Shape::Plain, None);
 
+    // Mistral Vibe: `[[mcp_servers]]` array of tables in `$VIBE_HOME/config.toml`
+    let vibe = host.var("VIBE_HOME").unwrap_or_else(|| h.join(".vibe"));
+    add("vibe", "Mistral Vibe", vibe.join("config.toml"), vec![vibe.clone()], Format::Toml, vec!["mcp_servers"], Shape::VibeStdio, Some(vibe.join("skills")));
+
     // Factory Droid (the override replaces the home that holds .factory)
     let factory = host.var("FACTORY_HOME_OVERRIDE").unwrap_or_else(|| h.clone()).join(".factory");
     add(
@@ -591,6 +604,9 @@ pub fn clients(host: &Host) -> Vec<Client> {
     for c in &mut v {
         if c.id == "pi" {
             c.empty_is_invalid = true;
+        }
+        if c.id == "vibe" {
+            c.toml_array_of_tables = true;
         }
         if c.id == "dsh" {
             c.manual = Some(
@@ -636,13 +652,17 @@ mod tests {
         assert_eq!(of("kimi_code").config, PathBuf::from("/home/u/.kimi-code/mcp.json"));
         assert_eq!(of("factory_droid").config, PathBuf::from("/home/u/.factory/mcp.json"));
         assert_eq!(of("workbuddy").config, PathBuf::from("/home/u/.workbuddy/mcp.json"));
+        assert_eq!(of("vibe").config, PathBuf::from("/home/u/.vibe/config.toml"));
+        assert!(of("vibe").toml_array_of_tables, "Vibe uses [[mcp_servers]] array of tables");
         let mut moved = Host::with_home("/home/u");
         moved.env.insert("KIMI_CODE_HOME".into(), "/x/kimi".into());
         moved.env.insert("FACTORY_HOME_OVERRIDE".into(), "/x/home".into());
+        moved.env.insert("VIBE_HOME".into(), "/x/vibe".into());
         let cs = clients(&moved);
         let of = |id: &str| cs.iter().find(|c| c.id == id).unwrap();
         assert_eq!(of("kimi_code").config, PathBuf::from("/x/kimi/mcp.json"));
         assert_eq!(of("factory_droid").config, PathBuf::from("/x/home/.factory/mcp.json"));
+        assert_eq!(of("vibe").config, PathBuf::from("/x/vibe/config.toml"));
     }
 
     #[test]
@@ -678,6 +698,8 @@ mod tests {
         assert_eq!(codex["startup_timeout_sec"], 30);
         assert_eq!(codex["tools"]["rebuild_start"]["approval_mode"], "approve");
         assert!(codex.get("default_tools_approval_mode").is_none(), "only the tools that ask for themselves");
+        let vibe = cs.iter().find(|c| c.id == "vibe").unwrap().desired_entry(&cmd);
+        assert_eq!(vibe, json!({"name": "craft-anything", "transport": "stdio", "command": "/b/craft-anything-cli", "args": ["mcp"]}));
         for c in &cs {
             assert!(is_owned_entry(&c.desired_entry(&cmd)), "{}", c.id);
         }

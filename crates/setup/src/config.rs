@@ -30,6 +30,14 @@ pub fn parse(client: &Client, text: &str) -> Result<Value, String> {
 /// Our entry, if present.
 pub fn read_entry(client: &Client, text: &str) -> Result<Option<Value>, String> {
     let v = parse(client, text)?;
+    if client.toml_array_of_tables {
+        // The servers table is an array (`[[mcp_servers]]`); our entry is the element whose
+        // `name` field is SERVER_NAME.
+        let table = client.table.first().copied().unwrap_or("mcp_servers");
+        let found =
+            v.get(table).and_then(Value::as_array).into_iter().flatten().find(|entry| entry.get("name").and_then(Value::as_str) == Some(SERVER_NAME)).cloned();
+        return Ok(found);
+    }
     let mut cur = &v;
     for k in client.entry_path() {
         match cur.get(k) {
@@ -96,6 +104,19 @@ pub fn remove_entry(client: &Client, text: &str) -> Result<Option<String>, Strin
         Format::Toml => {
             let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
             let table = client.table.first().copied().unwrap_or("mcp_servers");
+            if client.toml_array_of_tables {
+                // Find the `[[mcp_servers]]` array element whose `name` is SERVER_NAME and remove it.
+                let removed = doc
+                    .get_mut(table)
+                    .and_then(|t| t.as_array_of_tables_mut())
+                    .and_then(|arr| {
+                        let idx = arr.iter().position(|entry| entry.get("name").and_then(|n| n.as_str()) == Some(SERVER_NAME))?;
+                        arr.remove(idx);
+                        Some(())
+                    })
+                    .is_some();
+                return Ok(removed.then(|| with_line_endings_of(text, doc.to_string())));
+            }
             let removed = doc.get_mut(table).and_then(|t| t.as_table_like_mut()).and_then(|t| t.remove(SERVER_NAME)).is_some();
             Ok(removed.then(|| with_line_endings_of(text, doc.to_string())))
         }
@@ -185,6 +206,11 @@ fn toml_set(client: &Client, text: &str, entry: &Value) -> Result<String, String
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
     let table_name = client.table.first().copied().unwrap_or("mcp_servers");
     let Value::Object(fields) = entry else { return Err("entry must be a table".into()) };
+
+    if client.toml_array_of_tables {
+        return toml_set_array(client, text, doc, table_name, fields, old.as_ref());
+    }
+
     if doc.get(table_name).is_none() {
         let mut t = toml_edit::Table::new();
         t.set_implicit(true);
@@ -224,6 +250,63 @@ fn toml_set(client: &Client, text: &str, entry: &Value) -> Result<String, String
         && let Some(arr) = doc.get_mut("disabled_mcp_servers").and_then(|d| d.as_array_mut())
     {
         arr.retain(|v| v.as_str() != Some(SERVER_NAME));
+    }
+    Ok(with_line_endings_of(text, doc.to_string()))
+}
+
+/// `toml_set` for a client whose servers table is an array of tables (`[[mcp_servers]]`, Mistral
+/// Vibe): our entry is the array element whose `name` field is SERVER_NAME. An entry of ours that
+/// is there already is merged into (the person's other fields and comments stay); a foreign entry
+/// named the same is replaced; other servers' entries are left alone.
+fn toml_set_array(
+    _client: &Client,
+    text: &str,
+    mut doc: toml_edit::DocumentMut,
+    table_name: &str,
+    fields: &serde_json::Map<String, Value>,
+    old: Option<&Value>,
+) -> Result<String, String> {
+    // Make sure the array exists.
+    if doc.get(table_name).is_none() {
+        doc.insert(table_name, toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+    }
+    let arr = doc.get_mut(table_name).and_then(|t| t.as_array_of_tables_mut()).ok_or_else(|| format!("`{table_name}` exists but is not an array of tables"))?;
+
+    // Find our entry by its `name` field.
+    let position = arr.iter().position(|entry| entry.get("name").and_then(|n| n.as_str()) == Some(SERVER_NAME));
+    let merge = old.is_some_and(is_owned_entry);
+
+    match position {
+        Some(idx) if merge => {
+            // Merge our fields into the existing entry, keeping the person's other settings.
+            if let Some(existing) = arr.iter_mut().nth(idx) {
+                merge_in_place(existing, fields)?;
+            }
+        }
+        Some(idx) => {
+            // A foreign entry named the same: replace it whole.
+            let mut ours = toml_edit::Table::new();
+            for (k, v) in fields {
+                let tv = json_to_toml(v).ok_or_else(|| format!("cannot write {k} as TOML"))?;
+                ours.insert(k, toml_edit::Item::Value(tv));
+            }
+            // Keep the existing table's position and decor; replace its keys.
+            if let Some(existing) = arr.iter_mut().nth(idx) {
+                existing.clear();
+                for (k, v) in ours.iter() {
+                    existing.insert(k, v.clone());
+                }
+            }
+        }
+        None => {
+            // No entry of ours: append a new one.
+            let mut ours = toml_edit::Table::new();
+            for (k, v) in fields {
+                let tv = json_to_toml(v).ok_or_else(|| format!("cannot write {k} as TOML"))?;
+                ours.insert(k, toml_edit::Item::Value(tv));
+            }
+            arr.push(ours);
+        }
     }
     Ok(with_line_endings_of(text, doc.to_string()))
 }
@@ -372,5 +455,53 @@ mod tests {
         let new = set_entry(&z, "", &json!({"command": "c"})).unwrap();
         assert_eq!(read_entry(&z, &new).unwrap(), Some(json!({"command": "c"})));
         assert_eq!(parse(&z, &new).unwrap()["mcp"]["servers"]["craft-anything"]["command"], "c");
+    }
+
+    /// Mistral Vibe keeps servers in a `[[mcp_servers]]` array of tables, each named by its `name`
+    /// field. Our entry is the element named `craft-anything`; other servers and the person's
+    /// settings stay.
+    #[test]
+    fn vibe_array_of_tables_round_trip() {
+        let c = client("vibe");
+        assert!(c.toml_array_of_tables);
+        let e = c.desired_entry(&["/b/craft-anything-cli".into(), "mcp".into()]);
+
+        // A fresh file gets a new [[mcp_servers]] entry.
+        let new = set_entry(&c, "", &e).unwrap();
+        assert!(new.contains("[[mcp_servers]]"), "{new}");
+        assert_eq!(read_entry(&c, &new).unwrap(), Some(e.clone()));
+        assert_eq!(set_entry(&c, &new, &e).unwrap(), new, "a second run changes nothing");
+
+        // Another server's entry and the person's own settings stay.
+        let text = "theme = \"auto\"\n\n[[mcp_servers]]\nname = \"other\"\ntransport = \"stdio\"\ncommand = \"other-server\"\n";
+        let new = set_entry(&c, text, &e).unwrap();
+        assert!(new.contains("theme = \"auto\""), "{new}");
+        assert!(new.contains("name = \"other\""), "{new}");
+        assert_eq!(read_entry(&c, &new).unwrap(), Some(e.clone()));
+        let parsed = parse(&c, &new).unwrap();
+        let servers = parsed["mcp_servers"].as_array().unwrap();
+        assert_eq!(servers.len(), 2, "both servers are there: {parsed}");
+
+        // Our own entry is merged into: the person's extra fields stay.
+        let with_extra = set_entry(&c, "", &e).unwrap().replace("args = [\"mcp\"]", "args = [\"mcp\"]\nstartup_timeout_sec = 60 # mine");
+        let new = set_entry(&c, &with_extra, &e).unwrap();
+        let got = read_entry(&c, &new).unwrap().unwrap();
+        assert_eq!(got["startup_timeout_sec"], 60, "the person's setting stays: {got}");
+        assert!(new.contains("# mine"), "{new}");
+        assert_eq!(set_entry(&c, &new, &e).unwrap(), new, "idempotent");
+
+        // A foreign entry named the same is replaced whole.
+        let foreign = "[[mcp_servers]]\nname = \"craft-anything\"\nurl = \"https://example.test/mcp\"\ntransport = \"streamable-http\"\n";
+        let new = set_entry(&c, foreign, &e).unwrap();
+        let got = read_entry(&c, &new).unwrap().unwrap();
+        assert!(got.get("url").is_none(), "{got}");
+        assert_eq!(got, e);
+
+        // Removal takes our entry out and leaves the others.
+        let text = set_entry(&c, "", &e).unwrap();
+        let text = text.replacen("[[mcp_servers]]", "[[mcp_servers]]\nname = \"other\"\ncommand = \"other-server\"\n\n[[mcp_servers]]", 1);
+        let removed = remove_entry(&c, &text).unwrap().unwrap();
+        assert_eq!(read_entry(&c, &removed).unwrap(), None);
+        assert!(removed.contains("name = \"other\""), "{removed}");
     }
 }
