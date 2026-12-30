@@ -23,6 +23,7 @@ use crate::{AgentEvent, AiHub, BackendKind, Conversation, Role};
 use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
+use craft_anything_engine::tools::interaction_tools::AskParams;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
 use craft_anything_engine::workspace::{CheckResult, LimitWindow, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
@@ -2214,6 +2215,7 @@ impl Worker {
         // What the finished turn billed a key, as the limit counts it.
         let mut turn_billed = 0.0;
         let mut said = HashMap::new();
+        let mut questions = HashMap::new();
         // An API builder's next tool (a decompile waiting on Ghidra, #1714) may already hold the
         // session when its last one finishes: the refresh waits for a free moment, so the loop
         // keeps reading what that tool says meanwhile.
@@ -2259,6 +2261,12 @@ impl Worker {
                             agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}."));
                         }
                     }
+                    AgentEvent::ToolStarted { call_id, tool, input } if self.engine.registry().canonical(tool) == Some("core_person_ask") => {
+                        questions.remove(call_id);
+                        if let Ok(params) = serde_json::from_value::<AskParams>(input.clone()) {
+                            questions.insert(call_id.clone(), params);
+                        }
+                    }
                     // Decided on the tool's own id (its CLI and `mcp__…__` names included).
                     AgentEvent::ToolStarted { tool, .. }
                         if self.engine.registry().canonical(tool) == Some(craft_anything_engine::tools::native_function::PSEUDOCODE_TOOL) =>
@@ -2291,7 +2299,18 @@ impl Worker {
                 // A saved session that isn't on this computer isn't the build failing: the turn
                 // starts a new one (or, with nothing to start it from, the run's error says why).
                 if !(matches!(&shown, AgentEvent::Error { .. }) && agent.session_lost()) {
+                    let question = match &shown {
+                        AgentEvent::ToolFinished { call_id, ok, .. } => questions.remove(call_id).filter(|_| *ok),
+                        _ => None,
+                    };
+                    if done {
+                        // Some coding agents omit structured inputs or tool completion events.
+                        self.relay_decisions(None);
+                    }
                     self.emit(RunEvent::Agent(shown));
+                    if let Some(question) = question {
+                        self.relay_decisions(Some(&question));
+                    }
                 }
                 if done {
                     self.relay_read_notes(ws)?;
@@ -2324,7 +2343,7 @@ impl Worker {
                     self.emit(RunEvent::Agent(AgentEvent::Status { text }));
                 }
             }
-            self.relay_inbox();
+            self.relay_pending();
             self.relay_read_notes(ws)?;
             for line in newly_said(&ws.inbox_dir(), &mut said) {
                 self.emit(RunEvent::Step { step: Step::Build, text: line });
@@ -2407,7 +2426,28 @@ impl Worker {
         Ok(())
     }
 
+    /// Send the oldest matching card after its tool completion, or all remaining cards at turn end.
+    fn relay_decisions(&self, question: Option<&AskParams>) {
+        for request in self.inbox.decisions() {
+            if question.is_some_and(|q| !q.matches_decision(&request)) {
+                continue;
+            }
+            if self.feed.lock().unwrap_or_else(PoisonError::into_inner).has_request(&request.id) {
+                continue;
+            }
+            self.emit(RunEvent::Ask(request));
+            if question.is_some() {
+                break;
+            }
+        }
+    }
+
     fn relay_inbox(&mut self) {
+        self.relay_decisions(None);
+        self.relay_pending();
+    }
+
+    fn relay_pending(&mut self) {
         for r in self.inbox.pending() {
             if self.seen.insert(r.id.clone()) {
                 self.emit(RunEvent::Ask(r));

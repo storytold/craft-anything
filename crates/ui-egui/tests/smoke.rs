@@ -4258,6 +4258,7 @@ fn a_running_build_says_what_it_is_on_and_opens_up_into_its_activity() {
         allow_text: false,
         action: Some("Bash".into()),
         created_ms: 0,
+        decided: None,
     };
     let ask = craft_anything_ui_egui::state::FeedItem::Ask { request: card, answer: None, submission: None };
     // A request that comes before its action is recorded: the card's title says what waits.

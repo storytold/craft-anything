@@ -1885,6 +1885,44 @@ fn an_api_backend_builds_with_the_build_tools() {
 }
 
 #[test]
+fn a_question_the_builder_decides_shows_as_an_answered_card() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+    use crate::model::{Block, StopReason};
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+    ws.manifest.questions = Some(craft_anything_engine::workspace::Questions::Decide);
+    ws.save().unwrap();
+    let mut w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    // The model asks, then says what it chose.
+    let ask = Block::ToolUse {
+        id: "q".into(),
+        name: "core_person_ask".into(),
+        input: serde_json::json!({"question": "Light or dark?", "choices": ["Light", "Dark"], "my_choice": "Dark"}),
+    };
+    let script = Scripted {
+        turns: std::collections::VecDeque::from([
+            turn(vec![ask], StopReason::ToolUse),
+            turn(vec![Block::Text { text: "I decided: dark.".into() }], StopReason::EndTurn),
+        ]),
+        seen: Arc::default(),
+    };
+    let slot =
+        ModelSlot { name: "Scripted".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+    let enabled = std::collections::BTreeSet::from([craft_anything_engine::Toolset::Core]);
+    let mut api = ApiConversation::start_with(Arc::new(EngineHost(w.engine.clone())), vec![slot], LoopConfig::default(), enabled).unwrap();
+    w.turn(&mut ws, &mut api, "Build it.", true, None).unwrap();
+
+    let feed = w.feed.lock().unwrap_or_else(PoisonError::into_inner);
+    let card =
+        feed.items().iter().position(|i| matches!(i, feed::FeedItem::Ask { request, answer: Some(a), .. } if request.title == "Light or dark?" && a == "Dark"));
+    let words = feed.items().iter().position(|i| matches!(i, feed::FeedItem::Agent { text, .. } if text.contains("I decided")));
+    assert!(card.is_some() && card < words, "the choice is on a card before the builder's words: {:?}", feed.items());
+    assert!(w.inbox.pending().is_empty(), "nothing waits for the person");
+}
+
+#[test]
 fn the_builder_is_an_agent_app_first_then_any_ai_backend() {
     let none = crate::AiConfig::default();
     assert!(builder_backend(&none, None).unwrap_err().message.contains("API key"));
@@ -6945,4 +6983,239 @@ fn a_remote_signed_out_claude_build_stops_before_it_starts_but_codex_does_not() 
         super::remote_signed_out_error("codex", "box", "codex", &options, codex.as_ref(), &status(false)).is_none(),
         "Codex may use another provider's key"
     );
+}
+mod audit_3312_r1 {
+    use super::*;
+
+    fn workspace(root: &std::path::Path, name: &str) -> Workspace {
+        let mut ws = Workspace::create(root, name, "Build a clock", TargetRef::None).unwrap();
+        ws.manifest.questions = Some(craft_anything_engine::workspace::Questions::Decide);
+        ws.save().unwrap();
+        ws
+    }
+
+    fn ask(worker: &Worker, question: &str, choice: &str) {
+        worker
+            .engine
+            .call("core_person_ask", serde_json::json!({"question": question, "choices": ["Red", "Blue"], "my_choice": choice}), CallOptions::new(Caller::Mcp))
+            .unwrap();
+    }
+
+    fn cards(items: &[feed::FeedItem]) -> Vec<(String, Option<String>)> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                feed::FeedItem::Ask { request, answer, .. } => Some((request.title.clone(), answer.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_feed_write_failure_preserves_the_decision_for_resume() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = workspace(d.path(), "Clock");
+        let (mut worker, events) = check_worker_with_events(&ws, false);
+        worker.attach(&ws).unwrap();
+        ask(&worker, "Clock color?", "Blue");
+        let destination = ws.root.join(craft_anything_engine::feed::FEED_FILE);
+        let backup = ws.root.join("audit-feed-backup.json");
+        let had_feed = destination.is_file();
+        if had_feed {
+            std::fs::rename(&destination, &backup).unwrap();
+        }
+        std::fs::create_dir(&destination).unwrap();
+        worker.relay_inbox();
+        worker.relay_inbox();
+        let live = events.try_iter().filter(|e| matches!(e, RunEvent::Ask(_))).count();
+        worker.emit(RunEvent::Finished { ok: false, message: "Interrupted".into(), paused: true });
+        let dir = ws.inbox_dir().join("decided");
+        let kept_after_failure = std::fs::read_dir(&dir).unwrap().count();
+        drop(worker);
+        std::fs::remove_dir(&destination).unwrap();
+        if had_feed {
+            std::fs::rename(&backup, &destination).unwrap();
+        }
+
+        let mut resumed = check_worker(&ws, false);
+        resumed.attach(&ws).unwrap();
+        resumed.relay_inbox();
+        resumed.emit(RunEvent::Finished { ok: true, message: "Done".into(), paused: false });
+        assert_eq!(
+            cards(&craft_anything_engine::feed::load(&ws)),
+            vec![("Clock color?".to_string(), Some("Blue".to_string()))],
+            "the recovered feed must contain the acknowledged decision exactly once",
+        );
+        assert_eq!(live, 1, "polling a retained decision does not emit it again");
+        assert_eq!(kept_after_failure, 1, "a failed feed write must not acknowledge the decision");
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0, "the successful save acknowledges the decision");
+    }
+
+    #[test]
+    fn a_record_from_a_cancelled_build_does_not_emit_in_a_distinct_build() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = workspace(d.path(), "Clock");
+        let (old, _events) = check_worker_with_events(&ws, false);
+        old.attach(&ws).unwrap();
+        ask(&old, "Cancelled build color?", "Red");
+        old.stop.cancel();
+        old.emit(RunEvent::Finished { ok: false, message: "Cancelled".into(), paused: true });
+        drop(old);
+
+        let (mut next, events) = check_worker_with_events(&ws, false);
+        next.attach(&ws).unwrap();
+        ask(&next, "New build color?", "Blue");
+        next.relay_inbox();
+        let delivered: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                RunEvent::Ask(r) => Some(r.title),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered, vec!["New build color?"], "only the new build's decision belongs on its live stream");
+        assert_eq!(
+            cards(&craft_anything_engine::feed::load(&ws)).first(),
+            Some(&("Cancelled build color?".into(), Some("Red".into()))),
+            "the previous decision belongs in saved project history",
+        );
+    }
+
+    #[test]
+    fn corrupted_decisions_cannot_replace_a_valid_card_or_invent_a_choice() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = workspace(d.path(), "Clock");
+        let (mut worker, events) = check_worker_with_events(&ws, false);
+        worker.attach(&ws).unwrap();
+        ask(&worker, "Valid color?", "Blue");
+        let dir = ws.inbox_dir().join("decided");
+        let entry = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap();
+        let mut corrupt: serde_json::Value = serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+        let mut wrong_id = corrupt.clone();
+        wrong_id["title"] = serde_json::json!("Duplicated question");
+        std::fs::write(dir.join("audit-wrong-id.json"), serde_json::to_vec(&wrong_id).unwrap()).unwrap();
+        corrupt["id"] = serde_json::json!("audit-corrupt");
+        corrupt["title"] = serde_json::json!("Corrupt question");
+        corrupt["decided"] = serde_json::json!(" ");
+        std::fs::write(dir.join("audit-corrupt.json"), serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        std::fs::write(dir.join("audit-truncated.json"), b"{").unwrap();
+        worker.relay_inbox();
+        worker.relay_inbox();
+        let actual: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                RunEvent::Ask(r) => Some((r.title, r.decided)),
+                _ => None,
+            })
+            .collect();
+        let expected = vec![("Valid color?".to_string(), Some("Blue".to_string()))];
+        assert_eq!(actual, expected);
+        worker.emit(RunEvent::Finished { ok: true, message: "Done".into(), paused: false });
+        assert_eq!(cards(&craft_anything_engine::feed::load(&ws)), expected);
+    }
+
+    #[test]
+    fn a_blank_pick_does_not_create_a_card_or_cross_projects() {
+        let d = tempfile::tempdir().unwrap();
+        let a = workspace(d.path(), "Clock");
+        let b = workspace(d.path(), "Timer");
+        let mut first = check_worker(&a, false);
+        let mut second = check_worker(&b, false);
+        first.attach(&a).unwrap();
+        second.attach(&b).unwrap();
+        ask(&first, "No pick here?", " \t ");
+        ask(&first, "Clock color?", "Blue");
+        ask(&second, "Timer color?", "Red");
+        second.relay_inbox();
+        first.relay_inbox();
+        first.relay_inbox();
+        assert_eq!(cards(first.feed.lock().unwrap().items()), vec![("Clock color?".to_string(), Some("Blue".to_string()))]);
+        assert_eq!(cards(second.feed.lock().unwrap().items()), vec![("Timer color?".to_string(), Some("Red".to_string()))]);
+    }
+
+    #[test]
+    fn decisions_in_the_same_millisecond_follow_the_numeric_counter() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = workspace(d.path(), "Clock");
+        let mut worker = check_worker(&ws, false);
+        worker.attach(&ws).unwrap();
+        ask(&worker, "Template?", "Blue");
+        let dir = ws.inbox_dir().join("decided");
+        let template = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let mut request: Request = serde_json::from_slice(&std::fs::read(&template).unwrap()).unwrap();
+        std::fs::remove_file(template).unwrap();
+        request.created_ms = 1;
+        for n in (8..=12).rev() {
+            request.id = format!("1-1-{n}");
+            request.title = format!("Question {n}?");
+            std::fs::write(dir.join(format!("{}.json", request.id)), serde_json::to_vec(&request).unwrap()).unwrap();
+        }
+
+        worker.relay_inbox();
+        let actual: Vec<_> = cards(worker.feed.lock().unwrap().items()).into_iter().map(|(title, _)| title).collect();
+        assert_eq!(actual, (8..=12).map(|n| format!("Question {n}?")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn batched_decisions_stay_with_their_own_calls() {
+        struct Batched {
+            engine: Arc<Engine>,
+            events: Vec<AgentEvent>,
+        }
+
+        impl Conversation for Batched {
+            fn send(&mut self, _: &str) {
+                let tool = "core_person_ask";
+                for (call_id, question, choice) in [("first", "First color?", "Red"), ("second", "Second color?", "Blue")] {
+                    let input = serde_json::json!({"question": question, "my_choice": choice});
+                    self.events.push(AgentEvent::ToolStarted { call_id: call_id.into(), tool: tool.into(), input: input.clone() });
+                    self.engine.call(tool, input, CallOptions::new(Caller::Mcp)).unwrap();
+                    self.events.push(AgentEvent::ToolFinished {
+                        call_id: call_id.into(),
+                        tool: tool.into(),
+                        ok: true,
+                        summary: String::new(),
+                        evidence_id: None,
+                    });
+                    self.events.push(AgentEvent::TextDelta { text: format!("After {call_id}") });
+                }
+                self.events.push(AgentEvent::TurnDone {
+                    backend: "scripted".into(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    tokens_unknown: false,
+                    cost_usd: None,
+                    cost_is_estimate: false,
+                });
+            }
+
+            fn poll(&mut self) -> Vec<AgentEvent> {
+                std::mem::take(&mut self.events)
+            }
+
+            fn answer_consent(&mut self, _: &str, _: bool) {}
+
+            fn stop(&mut self) {}
+
+            fn is_busy(&self) -> bool {
+                !self.events.is_empty()
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = workspace(d.path(), "Clock");
+        let (mut worker, events) = check_worker_with_events(&ws, false);
+        worker.attach(&ws).unwrap();
+        let mut agent = Batched { engine: worker.engine.clone(), events: Vec::new() };
+        worker.converse(&mut ws, &mut agent, "Build it").unwrap();
+        let actual: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| match e {
+                RunEvent::Ask(r) => Some(r.title),
+                RunEvent::Agent(AgentEvent::TextDelta { text }) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual, ["First color?", "After first", "Second color?", "After second"]);
+    }
 }
