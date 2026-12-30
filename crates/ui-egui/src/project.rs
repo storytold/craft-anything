@@ -123,6 +123,10 @@ impl CraftApp {
 
     /// Start a new project from `draft` (Make's, or one that waited for Ghidra).
     pub(crate) fn start_draft(&mut self, draft: MakeDraft) {
+        self.start_with_journal(draft, |skip, ws| skip.journal(ws).map_err(|e| e.for_people()));
+    }
+
+    fn start_with_journal(&mut self, draft: MakeDraft, journal: fn(&rebuild::project::EngineSkipped, &Workspace) -> Result<(), String>) {
         let request = draft.request.trim().to_string();
         if request.is_empty() {
             return;
@@ -148,7 +152,12 @@ impl CraftApp {
         // Games are built with an engine, unless the request names another way to build; one that
         // isn't here yet is got first, then this starts.
         let game = make::is_game(&self.kinds, &draft);
-        let engine = if game { crate::engine_ui::chosen(&self.kinds, &draft) } else { None };
+        // A game naming a technology from the stack table's list is built with it rather than its
+        // default engine, whatever is installed, as Make said (R2.7). A folder that already holds
+        // a project keeps its stack instead: that's found on the worker below, which drops the
+        // skip then.
+        let skipped = if game { crate::engine_ui::skipped(&self.kinds, &draft) } else { None };
+        let engine = if game && skipped.is_none() { crate::engine_ui::chosen(&self.kinds, &draft) } else { None };
         if let Some(b) = engine
             && !self.game_engines.as_ref().is_some_and(|i| i.ready(b))
         {
@@ -171,30 +180,43 @@ impl CraftApp {
         let name = own.map_or_else(|| suggest_name(&request, &target), |n| n.to_string_lossy().into_owned());
         let (projects_dir, budget, generate) = (self.settings.projects_dir(), self.settings.assets.budget(), game && draft.generate_assets);
         let build_budget = self.settings.build.spending_limit();
+        // Said once the project is made, and only for a new one (see `say_created`).
+        let notice = skipped.as_ref().map(crate::engine_ui::skipped_started);
+        let retry = self.pending_journal.as_ref().filter(|(saved, _)| **saved == draft && skipped.is_some()).map(|(_, root)| root.clone());
         // The folder, its records and copies of the pictures are written on a worker (a slow or
         // network drive must not freeze the window); `created` starts the build.
         self.creating = Some(self.jobs.spawn(tr("Create the project"), false, move |_| {
-            let attached = draft.folder.as_deref().is_some_and(rebuild::project::has_project);
+            // The half-made project may have been deleted since: then it is made anew.
+            let retry = retry.filter(|root| rebuild::project::has_project(root));
+            let attached = retry.is_none() && draft.folder.as_deref().is_some_and(rebuild::project::has_project);
             // A new project starts with the stack, asset budget, build spending limit and builder
             // from Make, in its first save; a folder that already held one keeps what the person
             // set there.
             let fields = rebuild::project::NewProjectFields {
-                stack: engine.map(|b| b.stack()),
+                stack: if skipped.is_some() { Some(rebuild::stacks::BUILDERS_CHOICE) } else { engine.map(|b| b.stack()) },
                 budget,
                 build_budget,
                 generate_assets: generate,
                 builder: draft.ai.as_deref(),
             };
             let fill = |m: &mut craft_anything_engine::workspace::Manifest| fields.fill(m);
-            let created = match &draft.folder {
-                Some(folder) if attached => Workspace::open(folder),
-                Some(folder) => Workspace::create_at_with(folder, &name, &request, target, draft.existing, fill),
-                None => Workspace::create_with(&projects_dir, &name, &request, target, fill),
+            let created = match (retry, &draft.folder) {
+                (Some(root), _) => Workspace::open(&root),
+                (None, Some(folder)) if attached => Workspace::open(folder),
+                (None, Some(folder)) => Workspace::create_at_with(folder, &name, &request, target, draft.existing, fill),
+                (None, None) => Workspace::create_with(&projects_dir, &name, &request, target, fill),
             };
             let ws = created.map_err(|e| e.for_people())?;
+            // The run finds the stack already set, so the skip is recorded here, as the run would.
+            if let Some(s) = skipped.filter(|_| !attached)
+                && let Err(error) = journal(&s, &ws)
+            {
+                return Ok(Done::JournalPending { draft: Box::new(draft), root: ws.root, error });
+            }
             let pictures = ws.add_references(&draft.pictures).err().map(|e| e.message);
             let feed = if attached { feed::for_display_with(&ws, delivery_notice) } else { Vec::new() };
-            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed })
+            let notice = notice.filter(|_| !attached);
+            Ok(Done::Created { ws: Box::new(ws), request, backend, pictures, attached, feed, notice })
         }));
     }
 
@@ -238,6 +260,22 @@ impl CraftApp {
         // Keep an edited draft; clear it only once this request is running or queued.
         if self.state.make.request.trim() == request && (self.runs.is_running(&root) || self.runs.position(&root).is_some()) {
             self.state.make = MakeDraft::default();
+        }
+    }
+
+    /// What [`Done::Created`] tells the person, said after [`Self::created`]'s start, which may say the
+    /// build waits its turn: a confirmation takes the place of the one before it, so a queued
+    /// build's line carries the notice too.
+    pub(crate) fn say_created(&mut self, root: &Path, notice: String) {
+        let queued = self.runs.position(root).is_some();
+        self.toast(if queued { format!("{notice} {}", self.queue_message()) } else { notice }, false);
+    }
+
+    fn queue_message(&self) -> String {
+        if self.installing_update() {
+            tr("An update is installing, so this build waits until it's done.")
+        } else {
+            tr("Another build is working, so this one waits its turn.")
         }
     }
 
@@ -311,11 +349,7 @@ impl CraftApp {
             Ok(Started::Queued { .. }) => {
                 self.start_refused.remove(&ws.root);
                 self.remember_queued_user(&ws.root);
-                if self.installing_update() {
-                    self.toast(tr("An update is installing, so this build waits until it's done."), false);
-                } else {
-                    self.toast(tr("Another build is working, so this one waits its turn."), false);
-                }
+                self.toast(self.queue_message(), false);
             }
             Err(e) => {
                 self.start_refused.insert(ws.root.clone());
@@ -1560,10 +1594,16 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
 }
 
+/// Whether a project is built as a game, so its pictures and models may be generated: the kind the
+/// run picks, whatever the stack (an engine, or Builder's choice for a game naming Three.js, R2.7).
+fn builds_a_game(kinds: &KindRegistry, m: &craft_anything_engine::workspace::Manifest) -> bool {
+    kinds.detect(&m.request, &m.target, &m.stack).is_some_and(|k| k.id() == craft_anything_ai::rebuild::GameKind::ID)
+}
+
 /// A game project's generated-assets switch, and "7 · $2.10 of $5.00" once it's on or assets were made.
 fn asset_line(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     let t = Tokens::get(ui.ctx());
-    if craft_anything_engines::game::Builder::from_stack(&ws.manifest.stack).is_none() {
+    if !builds_a_game(&app.kinds, &ws.manifest) {
         return;
     }
     widgets::caption(ui, "Generated assets");
@@ -1749,7 +1789,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
     ui.add_space(theme::space::LG);
     open_questions(app, ui);
-    if craft_anything_engines::game::Builder::from_stack(&m.stack).is_some() {
+    if builds_a_game(&app.kinds, m) {
         widgets::card(&t).inner_margin(theme::pad::ROW).show(ui, |ui| {
             ui.set_width(ui.available_width());
             asset_line(app, ui, ws);
@@ -3665,6 +3705,8 @@ mod tests {
         }
         assert!(app.runs.position(&ws.root).is_some(), "the message's build waits in the queue");
         assert!(runs.started().is_empty(), "no build starts while the update installs");
+        app.say_created(&ws.root, "Engine notice.".into());
+        assert!(app.state.toasts.iter().any(|(text, err)| !*err && text.starts_with("Engine notice.") && text.contains("An update is installing")));
         release.send(()).unwrap();
         while !runs.started().contains(&ws.root) && std::time::Instant::now() < deadline {
             pass(&mut app);
@@ -4954,6 +4996,88 @@ mod tests {
         assert!(!app.send_after_checks.contains(&root));
         assert_eq!(app.state.project_input, "Like this");
         assert!(app.state.project_attachments.is_empty());
+    }
+
+    /// The app after Start made a game's project in `projects`, or in `folder`, but couldn't write
+    /// its first journal entry.
+    fn app_with_half_made_game(projects: &Path, folder: Option<PathBuf>) -> CraftApp {
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.settings.projects_dir = Some(projects.to_owned());
+        app.backends.push(craft_anything_ai::BackendConfig {
+            name: "Local".into(),
+            kind: craft_anything_ai::BackendKind::AgentCli,
+            model: "local".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        });
+        app.builder = Some("Local".into());
+        app.state.make = MakeDraft { request: "Make a space shooter game using Three.js".into(), folder, ..Default::default() };
+        app.start_with_journal(app.state.make.clone(), |skip, ws| {
+            std::fs::write(ws.investigation_dir(), "busy").unwrap();
+            skip.journal(ws).map_err(|e| e.for_people())
+        });
+        let job = app.creating.unwrap();
+        let failed = wait_for_job(&mut app, job);
+        app.handle_done(failed);
+        assert!(app.workspace.is_none());
+        app
+    }
+
+    #[test]
+    fn retry_after_the_half_made_game_was_deleted_makes_it_anew() {
+        for chosen in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let mut app = app_with_half_made_game(d.path(), chosen.then(|| d.path().join("chosen")));
+            let root = std::fs::read_dir(d.path()).unwrap().next().unwrap().unwrap().path();
+            std::fs::remove_dir_all(&root).unwrap();
+            app.start_make();
+            let job = app.creating.unwrap();
+            let done = wait_for_job(&mut app, job);
+            let Ok(Done::Created { ws, attached, .. }) = done.result else { panic!("the game should be made again") };
+            assert!(!attached);
+            assert!(ws.root.starts_with(d.path()) && rebuild::project::has_project(&ws.root));
+        }
+    }
+
+    #[test]
+    fn retry_after_journal_failure_finishes_the_same_game() {
+        use craft_anything_engine::journal;
+        for chosen in [true, false] {
+            let d = tempfile::tempdir().unwrap();
+            let mut app = app_with_half_made_game(d.path(), chosen.then(|| d.path().join("chosen")));
+            // Restart with just the saved preferences before retrying.
+            struct Saved(String);
+            impl eframe::Storage for Saved {
+                fn get_string(&self, key: &str) -> Option<String> {
+                    (key == crate::PREFS_KEY).then(|| self.0.clone())
+                }
+                fn set_string(&mut self, _: &str, _: String) {}
+                fn remove_string(&mut self, _: &str) {}
+                fn flush(&mut self) {}
+            }
+            let saved = Saved(serde_json::to_string(&app.prefs()).unwrap());
+            app.pending_journal = None;
+            app.state.make = MakeDraft::default();
+            app.load_prefs(Some(&saved));
+            let root = std::fs::read_dir(d.path()).unwrap().next().unwrap().unwrap().path();
+            let inv = Workspace::open(&root).unwrap().investigation_dir();
+            std::fs::rename(&inv, root.join("old")).unwrap();
+            // A previous attempt made the folders but could not save project.toml.
+            for sub in ["evidence", "unknowns", "annotations"] {
+                std::fs::create_dir_all(inv.join(sub)).unwrap();
+            }
+            app.start_make();
+            let job = app.creating.unwrap();
+            let done = wait_for_job(&mut app, job);
+            let Ok(Done::Created { ws, attached, notice, .. }) = done.result else { panic!("retry should finish creation") };
+            assert_eq!(ws.root, root);
+            assert!(!attached);
+            assert!(notice.unwrap().contains("Three.js"));
+            assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+            let entries = journal::days(&inv).iter().flat_map(|day| journal::read_day(&inv, day)).filter(|v| v.to_string().contains("engine_skipped")).count();
+            assert_eq!(entries, 1);
+        }
     }
 
     /// Make Start waits for the Make size checks instead of starting without the pictures.

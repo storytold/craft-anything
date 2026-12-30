@@ -316,6 +316,12 @@ pub enum Done {
         active: Option<Box<craft_anything_engine::workspace::Workspace>>,
         read: u64,
     },
+    /// The workspace already exists. Retry only the journal for the same draft.
+    JournalPending {
+        draft: Box<state::MakeDraft>,
+        root: PathBuf,
+        error: String,
+    },
     /// A new project's folder was made (see `CraftApp::start_make`).
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
@@ -327,6 +333,9 @@ pub enum Done {
         attached: bool,
         /// Existing conversation and delivery receipts, read on the creation worker.
         feed: Vec<state::FeedItem>,
+        /// What to tell the person once it's made (a new game built with the technology its
+        /// request names rather than an engine); never for a folder that already held a project.
+        notice: Option<String>,
     },
     /// A conversation's display copy was read or projected on a worker.
     ProjectFeed {
@@ -508,6 +517,9 @@ pub struct Prefs {
     /// What was typed on Make and not started yet.
     #[serde(default)]
     pub make: Option<state::MakeDraft>,
+    /// Workspace already saved for this Make draft, awaiting journal setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_journal_root: Option<PathBuf>,
     /// What was typed in each project's box and not sent yet, by project folder.
     #[serde(default)]
     pub unsent: std::collections::BTreeMap<PathBuf, String>,
@@ -729,6 +741,7 @@ pub struct CraftApp {
     saving: Option<u64>,
     /// A new project being made (Start waits for it).
     pub creating: Option<u64>,
+    pending_journal: Option<(Box<state::MakeDraft>, PathBuf)>,
     /// Role choices (who builds, who extracts) not saved yet, the latest per role. They're saved
     /// one job at a time, in order, so a quick second choice can't be overtaken by the first.
     roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
@@ -908,6 +921,7 @@ impl CraftApp {
             save_due: None,
             saving: None,
             creating: None,
+            pending_journal: None,
             signing_in: None,
             limit_jobs: std::collections::HashMap::new(),
             sign_in_known: None,
@@ -1005,6 +1019,7 @@ impl CraftApp {
         self.state.sidebar_folded = p.sidebar_folded;
         self.state.pins_collapsed = p.pins_collapsed;
         // Typed drafts come back, so a restart doesn't lose them.
+        self.pending_journal = p.pending_journal_root.zip(p.make.as_ref()).map(|(root, draft)| (Box::new(draft.clone()), root));
         if let Some(d) = p.make {
             self.state.make = d;
         }
@@ -1027,6 +1042,7 @@ impl CraftApp {
         let m = &self.state.make;
         let make = (!m.request.trim().is_empty() || !m.url.trim().is_empty() || !m.pictures.is_empty()).then(|| m.clone());
         Prefs {
+            pending_journal_root: self.pending_journal.as_ref().filter(|(draft, _)| make.as_ref() == Some(draft.as_ref())).map(|(_, root)| root.clone()),
             make,
             unsent,
             sidebar_folded: self.state.sidebar_folded,
@@ -2331,7 +2347,20 @@ impl CraftApp {
             }
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
-            Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::JournalPending { draft, root, error } => {
+                self.pending_journal = Some((draft, root));
+                self.toast(error, true);
+            }
+            Done::Created { ws, request, backend, pictures, attached, feed, notice } => {
+                let root = ws.root.clone();
+                if self.pending_journal.as_ref().is_some_and(|(_, path)| *path == root) {
+                    self.pending_journal = None;
+                }
+                self.created(*ws, request, backend, pictures, attached, feed);
+                if let Some(n) = notice {
+                    self.say_created(&root, n);
+                }
+            }
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),

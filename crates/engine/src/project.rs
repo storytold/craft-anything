@@ -95,7 +95,40 @@ impl Project {
         if root.exists() && std::fs::read_dir(root).map(|mut d| d.next().is_some()).unwrap_or(true) {
             return Err(ToolError::invalid(format!("{} already exists", root.display())).with_remediation("Pick a new folder name."));
         }
-        for sub in ["evidence", "unknowns", "annotations"] {
+        Self::initialize(root, name, purpose)
+    }
+
+    const SUBDIRS: [&'static str; 3] = ["evidence", "unknowns", "annotations"];
+
+    /// An interrupted investigation may have created some empty folders before saving its metadata.
+    /// Keep ordinary project creation strict, and never adopt links, files or populated directories.
+    pub fn create_investigation(root: &Path, name: &str, purpose: Purpose) -> Result<Project, ToolError> {
+        let empty_setup = || -> std::io::Result<bool> {
+            match root.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+                Err(e) => return Err(e),
+                Ok(meta) if !meta.is_dir() => return Ok(false),
+                Ok(_) => {}
+            }
+            for entry in std::fs::read_dir(root)? {
+                let entry = entry?;
+                if !Self::SUBDIRS.iter().any(|sub| entry.file_name() == *sub)
+                    || !entry.file_type()?.is_dir()
+                    || std::fs::read_dir(entry.path())?.next().is_some()
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if !empty_setup().map_err(|e| ToolError::io(root.display(), e))? {
+            return Err(ToolError::invalid(format!("{} already exists", root.display())).with_remediation("Pick a new folder name."));
+        }
+        Self::initialize(root, name, purpose)
+    }
+
+    fn initialize(root: &Path, name: &str, purpose: Purpose) -> Result<Project, ToolError> {
+        for sub in Self::SUBDIRS {
             std::fs::create_dir_all(root.join(sub)).map_err(|e| ToolError::io(root.display(), e))?;
         }
         let meta = ProjectMeta { name: name.to_string(), purpose, format_version: FORMAT_VERSION, allowed_tools: Vec::new() };
@@ -251,6 +284,26 @@ pub use craft_anything_platform::fs::write_atomic;
 mod tests {
     use super::*;
     use craft_anything_evidence::{Environment, EvidenceBuilder, Subject};
+
+    #[test]
+    fn an_interrupted_investigation_only_reuses_empty_setup_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("evidence")).unwrap();
+        assert!(Project::create(root, "ordinary", Purpose::default()).is_err());
+        Project::create_investigation(root, "first", Purpose::default()).unwrap();
+        assert!(Project::create_investigation(root, "second", Purpose::default()).is_err());
+        assert_eq!(Project::open(root).unwrap().meta.name, "first");
+
+        for file in ["evidence/note", "other/note", "project.toml"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "keep").unwrap();
+            assert!(Project::create_investigation(dir.path(), "new", Purpose::default()).is_err());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "keep");
+        }
+    }
 
     /// #273: threads saving one file at once shared a temp file, so saves failed with "not found"
     /// and the file could be left half one version, half another.
