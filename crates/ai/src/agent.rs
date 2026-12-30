@@ -43,31 +43,61 @@ pub const MAX_FAILED_BUILDS: u32 = 25;
 /// Consecutive identical `(tool, input)` calls before a step stops as a spin loop.
 const MAX_IDENTICAL_TOOL_CALLS: u32 = 5;
 
-/// Successful calls that follow work or operate on a live session may repeat.
-/// Other repeatable operations are checked against their structured results below.
-const REPEATABLE_TOOLS: &[&str] =
-    &["rebuild_activity_show", "project_show", "native_gdb_session_show", "native_rizin_session_show", "native_cutter_command_run"];
+fn has_nonempty_str(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty())
+}
 
+fn has_nonempty_array(v: &Value, key: &str) -> bool {
+    v.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+}
+
+fn gdb_session_active(result: &Value) -> bool {
+    let running = |s: &Value| s.get("alive").and_then(Value::as_bool) == Some(true) && s.get("state").and_then(Value::as_str) == Some("running");
+    if let Some(sessions) = result.get("sessions").and_then(Value::as_array) {
+        return sessions.iter().any(running);
+    }
+    let new_output = result.get("new_output").is_some_and(|o| {
+        has_nonempty_str(o, "console") || has_nonempty_str(o, "log") || has_nonempty_str(o, "target_output") || has_nonempty_array(o, "events")
+    });
+    running(result) || new_output || result.get("dropped_lines").and_then(Value::as_u64).is_some_and(|n| n > 0)
+}
+
+fn rizin_session_active(result: &Value) -> bool {
+    let busy = |s: &Value| s.get("alive").and_then(Value::as_bool) == Some(true) && s.get("busy").and_then(Value::as_bool) == Some(true);
+    if let Some(sessions) = result.get("sessions").and_then(Value::as_array) {
+        return sessions.iter().any(busy);
+    }
+    let new_output = result.get("new_output").is_some_and(|o| has_nonempty_str(o, "output") || has_nonempty_array(o, "errors"));
+    busy(result) || new_output || result.get("dropped_lines").and_then(Value::as_u64).is_some_and(|n| n > 0)
+}
+
+/// Successful calls that poll active work, report progress, or run non-failing live debugger
+/// commands may repeat without tripping [`SpinGuard`].
 fn repeatable_result(name: &str, out: &ToolOutput) -> bool {
-    if REPEATABLE_TOOLS.contains(&name) {
-        return true;
-    }
-    if name == "rebuild_status" {
-        let ToolOutput::Value(result) = out else { return false };
-        return result.get("running").and_then(Value::as_bool) == Some(true) || result.get("queued").and_then(Value::as_u64).is_some();
-    }
-    let ToolOutput::Evidence(evidence) = out else { return false };
-    let result = &evidence.result;
-    match name {
-        "game_pak_extract" => result.get("taken").and_then(Value::as_u64).is_some_and(|n| n > 0),
-        "native_source_folder_write" => result.get("written_now").and_then(Value::as_u64).is_some_and(|n| n > 0),
-        "frida_session_show" => {
-            result.get("console_alive").and_then(Value::as_bool) == Some(true) || result.get("more_output").and_then(Value::as_bool) == Some(true)
+    match (name, out) {
+        ("rebuild_status", ToolOutput::Value(result)) => {
+            result.get("running").and_then(Value::as_bool) == Some(true) || result.get("queued").and_then(Value::as_u64).is_some_and(|n| n > 0)
         }
-        "native_gdb_command_run" => {
-            result.get("error").is_some_and(Value::is_null) && result.get("result").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s != "error"))
+        ("project_show", ToolOutput::Value(result)) => {
+            matches!(result.get("status").and_then(Value::as_str), Some("inspecting" | "building" | "checking"))
         }
-        "native_rizin_session_command_run" => result.get("errors").and_then(Value::as_array).is_some_and(Vec::is_empty),
+        ("web_standin_show", ToolOutput::Value(result)) => result.get("servers").and_then(Value::as_array).is_some_and(|s| !s.is_empty()),
+        ("native_gdb_session_show", ToolOutput::Value(result)) => gdb_session_active(result),
+        ("native_rizin_session_show", ToolOutput::Value(result)) => rizin_session_active(result),
+        ("native_cutter_command_run", ToolOutput::Evidence(_)) => true,
+        ("game_pak_extract", ToolOutput::Evidence(ev)) => ev.result.get("taken").and_then(Value::as_u64).is_some_and(|n| n > 0),
+        ("native_source_folder_write", ToolOutput::Evidence(ev)) => ev.result.get("written_now").and_then(Value::as_u64).is_some_and(|n| n > 0),
+        ("frida_session_show", ToolOutput::Evidence(ev)) => {
+            ev.result.get("console_alive").and_then(Value::as_bool) == Some(true) || ev.result.get("more_output").and_then(Value::as_bool) == Some(true)
+        }
+        ("native_gdb_command_run", ToolOutput::Evidence(ev)) => {
+            ev.result.get("timed_out").and_then(Value::as_bool) != Some(true)
+                && ev.result.get("error").is_some_and(Value::is_null)
+                && ev.result.get("result").is_some_and(|v| v.is_null() || v.as_str().is_some_and(|s| s != "error"))
+        }
+        ("native_rizin_session_command_run", ToolOutput::Evidence(ev)) => {
+            ev.result.get("timed_out").and_then(Value::as_bool) != Some(true) && ev.result.get("errors").and_then(Value::as_array).is_some_and(Vec::is_empty)
+        }
         _ => false,
     }
 }
@@ -1709,11 +1739,17 @@ pub(crate) mod tests {
                 "look" => Some(Toolset::Core),
                 "build_command_run"
                 | "rebuild_status"
+                | "rebuild_activity_show"
+                | "project_show"
+                | "web_standin_show"
                 | "game_pak_extract"
                 | "native_source_folder_write"
                 | "frida_session_show"
+                | "native_gdb_session_show"
                 | "native_gdb_command_run"
-                | "native_rizin_session_command_run" => Some(Toolset::Core),
+                | "native_rizin_session_show"
+                | "native_rizin_session_command_run"
+                | "native_cutter_command_run" => Some(Toolset::Core),
                 "danger" => Some(Toolset::Runtime),
                 _ => None,
             }
@@ -1736,6 +1772,9 @@ pub(crate) mod tests {
             }
             if id == "rebuild_status" {
                 return Ok(ToolOutput::Value(input.get("status").cloned().unwrap_or_else(|| json!({"running": true, "queued": null}))));
+            }
+            if let Some(result) = input.get("value_result") {
+                return Ok(ToolOutput::Value(result.clone()));
             }
             if let Some(result) = input.get("evidence_result") {
                 use craft_anything_evidence::{Environment, EvidenceBuilder, Subject};
@@ -2135,25 +2174,79 @@ pub(crate) mod tests {
     #[test]
     fn spin_guard_uses_structured_progress_and_command_errors() {
         let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
-        for (name, good, bad) in [
-            ("game_pak_extract", json!({"taken": 1, "left": 3}), json!({"taken": 0, "left": 3})),
-            ("native_source_folder_write", json!({"written_now": 1, "finished": false}), json!({"written_now": 0, "finished": true})),
-            ("frida_session_show", json!({"console_alive": false, "more_output": true}), json!({"console_alive": false, "more_output": false})),
-            ("native_gdb_command_run", json!({"error": null, "result": "done"}), json!({"error": "failed", "result": "error"})),
-            ("native_rizin_session_command_run", json!({"errors": []}), json!({"errors": ["failed"]})),
+        for (name, result, stops) in [
+            ("game_pak_extract", json!({"taken": 1, "left": 3}), false),
+            ("game_pak_extract", json!({"taken": 0, "left": 3}), true),
+            ("native_source_folder_write", json!({"written_now": 1, "finished": false}), false),
+            ("native_source_folder_write", json!({"written_now": 0, "finished": true}), true),
+            ("frida_session_show", json!({"console_alive": false, "more_output": true}), false),
+            ("frida_session_show", json!({"console_alive": false, "more_output": false}), true),
+            ("native_gdb_command_run", json!({"timed_out": false, "error": null, "result": "done"}), false),
+            ("native_gdb_command_run", json!({"timed_out": false, "error": "failed", "result": "error"}), true),
+            ("native_gdb_command_run", json!({"timed_out": false, "error": null, "result": "error"}), true),
+            ("native_gdb_command_run", json!({"timed_out": true, "error": null, "result": null}), true),
+            ("native_rizin_session_command_run", json!({"timed_out": false, "errors": []}), false),
+            ("native_rizin_session_command_run", json!({"timed_out": false, "errors": ["failed"]}), true),
+            ("native_rizin_session_command_run", json!({"timed_out": true, "errors": []}), true),
+            ("native_cutter_command_run", json!({"output": "0x1000"}), false),
         ] {
-            for (result, stops) in [(good, false), (bad, true)] {
-                let calls =
-                    (0..limit + 2).map(|i| Block::ToolUse { id: format!("c{i}"), name: name.into(), input: json!({"evidence_result": result}) }).collect();
-                let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
-                let (events, _) = spin_run(vec![turn(calls, StopReason::ToolUse), done], None);
-                assert_eq!(
-                    events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))),
-                    stops,
-                    "{name}: {events:?}"
-                );
-                assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), if stops { limit } else { limit + 2 });
-            }
+            let calls = (0..limit + 2).map(|i| Block::ToolUse { id: format!("c{i}"), name: name.into(), input: json!({"evidence_result": result}) }).collect();
+            let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+            let (events, _) = spin_run(vec![turn(calls, StopReason::ToolUse), done], None);
+            assert_eq!(
+                events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))),
+                stops,
+                "{name} {result}: {events:?}"
+            );
+            assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), if stops { limit } else { limit + 2 });
+        }
+    }
+
+    #[test]
+    fn spin_guard_checks_live_polling_and_terminal_queries() {
+        let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
+        for (name, result, stops) in [
+            ("project_show", json!({"status": "inspecting"}), false),
+            ("project_show", json!({"status": "building"}), false),
+            ("project_show", json!({"status": "checking"}), false),
+            ("project_show", json!({"status": "ready"}), true),
+            ("project_show", json!({"status": "stopped"}), true),
+            ("project_show", json!({"status": "new"}), true),
+            ("project_show", json!({"status": "needs_you"}), true),
+            ("rebuild_activity_show", json!({"lines": [], "total_lines_read": 0}), true),
+            ("rebuild_activity_show", json!({"lines": ["same line"], "total_lines_read": 1}), true),
+            ("web_standin_show", json!({"servers": [{"id": "s1", "port": 8080}]}), false),
+            ("web_standin_show", json!({"servers": []}), true),
+            ("native_gdb_session_show", json!({"alive": true, "state": "running"}), false),
+            ("native_gdb_session_show", json!({"sessions": [{"alive": true, "state": "running"}], "count": 1}), false),
+            (
+                "native_gdb_session_show",
+                json!({"alive": true, "state": "stopped", "new_output": {"console": "hit\n", "log": "", "target_output": "", "events": []}, "dropped_lines": 0}),
+                false,
+            ),
+            (
+                "native_gdb_session_show",
+                json!({"alive": true, "state": "stopped", "new_output": {"console": "", "log": "", "target_output": "", "events": []}, "dropped_lines": 0}),
+                true,
+            ),
+            ("native_gdb_session_show", json!({"alive": false, "state": "exited"}), true),
+            ("native_gdb_session_show", json!({"sessions": [], "count": 0}), true),
+            ("native_rizin_session_show", json!({"alive": true, "busy": true}), false),
+            ("native_rizin_session_show", json!({"sessions": [{"alive": true, "busy": true}], "count": 1}), false),
+            ("native_rizin_session_show", json!({"alive": true, "busy": false, "new_output": {"output": "0x1000\n", "errors": []}, "dropped_lines": 0}), false),
+            ("native_rizin_session_show", json!({"alive": true, "busy": false, "new_output": {"output": "", "errors": []}, "dropped_lines": 0}), true),
+            ("native_rizin_session_show", json!({"alive": false, "busy": false}), true),
+            ("native_rizin_session_show", json!({"sessions": [], "count": 0}), true),
+        ] {
+            let calls = (0..limit + 2).map(|i| Block::ToolUse { id: format!("c{i}"), name: name.into(), input: json!({"value_result": result}) }).collect();
+            let done = turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn);
+            let (events, _) = spin_run(vec![turn(calls, StopReason::ToolUse), done], None);
+            assert_eq!(
+                events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))),
+                stops,
+                "{name} {result}: {events:?}"
+            );
+            assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), if stops { limit } else { limit + 2 });
         }
     }
 
@@ -2163,6 +2256,7 @@ pub(crate) mod tests {
         for (status, stops) in [
             (json!({"running": true, "queued": null}), false),
             (json!({"running": false, "queued": 1}), false),
+            (json!({"running": false, "queued": 0}), true),
             (json!({"running": false, "queued": null}), true),
         ] {
             let calls =
@@ -2177,18 +2271,41 @@ pub(crate) mod tests {
     #[test]
     fn spin_guard_resets_between_steps() {
         let limit = MAX_IDENTICAL_TOOL_CALLS as usize;
-        let turns = vec![turn(spin_batch("look", limit), StopReason::ToolUse), turn(spin_batch("look", limit), StopReason::ToolUse)];
+        let turns = vec![
+            // Step 1: stops below the limit and finishes cleanly (does NOT trip spin_guard).
+            turn(spin_batch("look", limit - 1), StopReason::ToolUse),
+            turn(vec![Block::Text { text: "step 1 done".into() }], StopReason::EndTurn),
+            // Step 2: repeats the same call limit - 1 times; fails if step 1's count carried over.
+            turn(spin_batch("look", limit - 1), StopReason::ToolUse),
+            turn(vec![Block::Text { text: "step 2 done".into() }], StopReason::EndTurn),
+            // Step 3: trips spin_guard at the limit.
+            turn(spin_batch("look", limit), StopReason::ToolUse),
+            // Step 4: after a spin-guard stop, the conversation continues cleanly.
+            turn(vec![Block::Text { text: "recovered".into() }], StopReason::EndTurn),
+        ];
         let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
         let script = Scripted { turns: VecDeque::from(turns), seen: Arc::default() };
         let slot =
             ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 40, context_tokens: 0, tools: Default::default() };
         let mut c = ApiConversation::start(host, vec![slot], LoopConfig::default()).unwrap();
-        for message in ["inspect it", "try again"] {
+
+        for (message, expected) in [("step 1", "step 1 done"), ("step 2", "step 2 done")] {
             c.send(message);
             let events = drain_until_done(&mut c, |_, _| {});
-            assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))), "{events:?}");
-            assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit);
+            assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{message}: {events:?}");
+            assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == expected)), "{message}: {events:?}");
+            assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit - 1, "{message}");
         }
+
+        c.send("trip it");
+        let events = drain_until_done(&mut c, |_, _| {});
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("times in a row"))), "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::ToolFinished { .. })).count(), limit);
+
+        c.send("continue cleanly");
+        let events = drain_until_done(&mut c, |_, _| {});
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "recovered")), "{events:?}");
     }
 
     /// A build that failed is left to [`MAX_FAILED_BUILDS`]; one that succeeds or can't run counts.

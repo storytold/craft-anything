@@ -486,10 +486,11 @@ Every round spends the person's money or quota. One that can't do anything shoul
       9.4M tokens in 19 minutes of the first stage, never compiled). Try again carries on
 - [x] A step on an API backend stops as soon as the same tool is called 5 times in a row with the
       same input, runs nothing else from that reply and says so (`MAX_IDENTICAL_TOOL_CALLS` in
-      `agent.rs`). Some successful calls that follow work or operate on live sessions don't count;
-      build status and Frida polling count once work is no longer active or pending. Extraction and
-      export calls count unless they report progress, and debugger command errors count. Builds that
-      ran and failed use `MAX_FAILED_BUILDS` instead
+      `agent.rs`). Successful polling calls (`rebuild_status`, `project_show`, `web_standin_show`,
+      `frida_session_show`, and GDB/Rizin session status) don't count only while work or a session
+      remains active or returns new output. Extraction and export calls count unless they report
+      progress, and debugger command errors or timeouts count (Cutter commands remain exempt while
+      the session succeeds). Builds that ran and failed use `MAX_FAILED_BUILDS` instead
 - [x] An unreadable `usage.json` no longer reads as all zeros, which could show $0 for a build that
       spent money. `ProjectUsage::read` tells a missing file (nothing used) from one that can't be
       read or parsed (`UsageRead::Unreadable`, read through the capped regular-file reader); the
