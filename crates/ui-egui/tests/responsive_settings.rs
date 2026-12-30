@@ -3,6 +3,8 @@
 //! craft-anything-ui-egui --test responsive_settings -- --nocapture
 
 use craft_anything_engine::Mode;
+use craft_anything_ui_egui::detect_tabs::DetectTab;
+use craft_anything_ui_egui::model_pick::{Ask, Poll};
 use craft_anything_ui_egui::state::SettingsTab;
 use craft_anything_ui_egui::{CraftApp, demo, i18n, settings_ui, theme};
 use egui_kittest::Harness;
@@ -45,7 +47,7 @@ fn harness(mode: Mode, size: egui::Vec2, zoom: f32, lang: &str) -> Harness<'stat
 }
 
 fn modal(h: &Harness<'_, CraftApp>) -> egui::Rect {
-    h.ctx.memory(|m| m.area_rect(egui::Id::new("settings-window"))).expect("Settings area")
+    h.ctx.memory(|m| m.area_rect(egui::Id::unique("settings-window"))).expect("Settings area")
 }
 
 fn screenshot(h: &mut Harness<'_, CraftApp>, name: &str) {
@@ -72,6 +74,7 @@ fn settings_fits_and_remains_usable_in_each_viewport_and_language() {
         focused_tabs_survive_resizing(mode, &mut failures);
         server_model_choices_fit(mode, &mut failures);
         translated_key_rows_fit(mode, &mut failures);
+        columns_keep_their_width_in_every_language(mode, &mut failures);
         repeated_errors_return_into_view(mode, &mut failures);
         settings_errors_have_one_visible_copy(mode, &mut failures);
         // The harness receives window points at native scale 1; egui's real zoom then halves
@@ -286,16 +289,20 @@ fn server_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
         for (name, size, zoom) in [("small", egui::vec2(760.0, 520.0), 2.0), ("desktop", egui::vec2(1440.0, 900.0), 1.0)] {
             let mut h = harness(mode, size, zoom, lang);
             h.state_mut().state.settings_tab = SettingsTab::Ai;
+            h.state_mut().state.detect_tab = Some(DetectTab::Custom);
             h.run_steps(4);
             let original = modal(&h);
             let long = format!("local/{}", "a-very-long-model-name-".repeat(10));
             let form = &mut h.state_mut().server_form;
             form.address = "http://127.0.0.1:11434/v1".into();
-            form.choices = Some((form.address.clone(), vec![long.clone(), "small-model".into()]));
-            form.model = long.clone();
-            form.picked = Some((form.address.clone(), long.clone()));
+            // Seed a completed listing for this form without sending a request.
+            let ask = Ask { kind: craft_anything_ai::providers::services()[0].kind, base_url: Some(form.address.clone()), key: String::new() };
+            assert!(matches!(form.choice.step(0.0, Some(ask.clone())), Poll::Wait(_)));
+            assert_eq!(form.choice.step(1.0, Some(ask.clone())), Poll::Fire(ask));
+            form.choice.apply(Ok(vec![long.clone(), "small-model".into()]));
+            form.choice.picked = long.clone();
             h.run_steps(4);
-            let label = i18n::tr("Choose a model");
+            let label = i18n::tr("Model");
             h.get_by_label(&label).scroll_to_me();
             h.run_steps(4);
             let rect = h.get_by_label(&label).rect();
@@ -316,16 +323,49 @@ fn server_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
                 screenshot(&mut h, &format!("review-{lang}-{name}-server-model-menu"));
                 h.get_by_label("small-model").click();
                 h.run_steps(3);
-                assert_eq!(h.state().server_form.model, "small-model");
+                assert_eq!(h.state().server_form.choice.chosen(), "small-model");
                 h.get_by_label(&label).click();
                 h.run_steps(4);
                 h.get_by_label(&long).click();
                 h.run_steps(3);
-                assert_eq!(h.state().server_form.model, long, "ellipsis must not change the saved model identifier");
-                assert_eq!(h.state().server_form.picked.as_ref().unwrap().1, long);
+                assert_eq!(h.state().server_form.choice.chosen(), long, "ellipsis must not change the saved model identifier");
+                assert_eq!(h.state().server_form.choice.picked, long);
             }
         }
     }
+}
+
+/// The dialog and the column the General page's controls start in are sized by the layout, not
+/// by translated text (#2857): a long row title wraps, and a drop-down keeps the row's control
+/// width. Every drop-down on the page (Language among them) keeps English's place and width.
+fn columns_keep_their_width_in_every_language(mode: Mode, failures: &mut Vec<String>) {
+    let layout = |h: &Harness<'_, CraftApp>| {
+        let combos: Vec<egui::Rect> = h.query_all_by_role(egui::accesskit::Role::ComboBox).map(|n| n.rect()).collect();
+        (modal(h), combos)
+    };
+    let moved = |a: egui::Rect, b: egui::Rect| (a.left() - b.left()).abs() > 0.5 || (a.width() - b.width()).abs() > 0.5;
+    // The languages the report names first, then every other catalog.
+    let named = ["en", "de", "ru", "ja", "th"];
+    let langs = named.into_iter().chain(i18n::LANGUAGES.iter().map(|l| l.code).filter(|c| !named.contains(c)));
+    let sizes = [("desktop", egui::vec2(1440.0, 900.0)), ("normal", egui::vec2(900.0, 600.0))];
+    let english: Vec<_> = sizes.iter().map(|(_, size)| layout(&harness(mode, *size, 1.0, "en"))).collect();
+    for lang in langs {
+        for ((name, size), (modal_en, combos_en)) in sizes.iter().zip(&english) {
+            let (dialog, combos) = layout(&harness(mode, *size, 1.0, lang));
+            if moved(dialog, *modal_en) {
+                failures.push(format!("columns/{lang}/{name}: dialog {dialog:?}, English {modal_en:?}"));
+            }
+            if combos.len() != combos_en.len() || combos.is_empty() {
+                failures.push(format!("columns/{lang}/{name}: {} drop-downs, English {}", combos.len(), combos_en.len()));
+            }
+            for (i, (rect, en)) in combos.iter().zip(combos_en).enumerate() {
+                if moved(*rect, *en) {
+                    failures.push(format!("columns/{lang}/{name}: drop-down {i} at {rect:?}, English {en:?}"));
+                }
+            }
+        }
+    }
+    i18n::set_language("en");
 }
 
 fn translated_key_rows_fit(mode: Mode, failures: &mut Vec<String>) {
@@ -344,13 +384,13 @@ fn translated_key_rows_fit(mode: Mode, failures: &mut Vec<String>) {
                     theme::apply(ui.ctx(), app.theme_kind());
                     ui.set_width(width);
                     let bounds = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 480.0));
-                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("key-row-bounds"), bounds));
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("key-row-bounds"), bounds));
                     craft_anything_ui_egui::engine_ui::assets_settings(app, ui);
                 },
                 app,
             );
             h.run_steps(4);
-            let bounds = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("key-row-bounds"))).unwrap();
+            let bounds = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("key-row-bounds"))).unwrap();
             let save = h.get_by_label(&i18n::tr("Save")).rect();
             if !bounds.contains_rect(save) {
                 failures.push(format!("review/key/{lang}/{width}: Save {save:?} exceeds {bounds:?}"));
@@ -571,7 +611,7 @@ fn navigation_and_editing(mode: Mode) {
     // value's persisted representation under a temporary path; exit_settings covers the worker.
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
-    h.state().settings.save_to(&config).unwrap();
+    h.state().settings.clone().save_to(&config).unwrap();
     assert_eq!(craft_anything_engine::Settings::load_from(&config).theme, "studio-light");
     assert_eq!(h.get_by_label("Close").rect(), close, "content scrolling leaves Close in place");
     screenshot(&mut h, "en-small-2x-scrolled-theme");
@@ -693,8 +733,11 @@ fn configured_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
     h.run_steps(2);
     h.key_press(egui::Key::Space);
     h.run_steps(4);
+    fn menu_choice<'a>(h: &'a Harness<'static, CraftApp>, label: &'a str) -> Option<egui_kittest::Node<'a>> {
+        h.query_all_by_label(label).find(|node| node.accesskit_node().role() == egui::accesskit::Role::Button)
+    }
     for model in [&long, &other] {
-        if let Some(choice) = h.query_by_label(model) {
+        if let Some(choice) = menu_choice(&h, model) {
             if !h.ctx.content_rect().contains_rect(choice.rect()) {
                 failures.push(format!("{mode:?}/configured-menu: full accessible model choice exceeds the viewport"));
             }
@@ -703,8 +746,8 @@ fn configured_model_choices_fit(mode: Mode, failures: &mut Vec<String>) {
         }
     }
     screenshot(&mut h, "followup-configured-menu");
-    if h.query_by_label(&other).is_some_and(|choice| h.ctx.content_rect().contains_rect(choice.rect())) {
-        h.get_by_label(&other).click();
+    if menu_choice(&h, &other).is_some_and(|choice| h.ctx.content_rect().contains_rect(choice.rect())) {
+        menu_choice(&h, &other).unwrap().click();
         h.run_steps(3);
         // The choice saves on a worker to the demo's isolated config, with no server request.
         // Wait for completion rather than assuming a fixed number of frames finishes file I/O.

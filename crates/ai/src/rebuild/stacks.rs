@@ -78,7 +78,12 @@ struct Table {
 /// stack gets the generic instruction instead of the app failing; a test keeps it parsing.
 fn table() -> &'static Table {
     static TABLE: OnceLock<Table> = OnceLock::new();
-    TABLE.get_or_init(|| parse(include_str!("stacks.toml")).unwrap_or_default())
+    TABLE.get_or_init(|| {
+        parse(include_str!("stacks.toml")).unwrap_or_else(|e| {
+            log::error!("The built-in stack table does not parse: {:?}", e.span());
+            Table::default()
+        })
+    })
 }
 
 pub fn catalogue() -> &'static [Stack] {
@@ -118,6 +123,12 @@ pub fn words(request: &str) -> String {
     format!(" {} ", read.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
 }
 
+/// Whether a stack makes a console program ("Rust (console)"): an app on it opens no window, so
+/// it's never pictured and never asked for a picture option.
+pub fn is_console(stack: &str) -> bool {
+    words(stack).contains(" console ")
+}
+
 pub fn get(name: &str) -> Option<&'static Stack> {
     catalogue().iter().find(|s| s.name == name)
 }
@@ -138,8 +149,14 @@ pub fn resolve(name: &str) -> Option<&'static Stack> {
 
 /// The first stack whose phrases appear in `words` (a request through [`words`]).
 pub fn asked_for(words: &str) -> Option<&'static Stack> {
+    asked_for_among(words, |_| true)
+}
+
+/// [`asked_for`], among the stacks `of` picks: a request can name another library too.
+pub fn asked_for_among(words: &str, of: impl Fn(&Stack) -> bool) -> Option<&'static Stack> {
     // A port names its source too ("from csharp to java"): its destination's phrase goes first.
-    let find = |ports: bool| catalogue().iter().find(|s| s.asked_by.iter().any(|p| (!ports || p.contains(" to ")) && words.contains(p.as_str())));
+    let find =
+        |ports: bool| catalogue().iter().filter(|s| of(s)).find(|s| s.asked_by.iter().any(|p| (!ports || p.contains(" to ")) && words.contains(p.as_str())));
     find(true).or_else(|| find(false))
 }
 
@@ -148,6 +165,37 @@ pub fn asked_for(words: &str) -> Option<&'static Stack> {
 pub fn used_in(app: &std::path::Path) -> Option<&'static Stack> {
     let deps = craft_anything_engine::outputs::npm_dependencies(app);
     catalogue().iter().find(|s| s.uses.iter().any(|d| deps.contains(d)))
+}
+
+/// The stack to record once a build shows what it uses. The Rust game default names only an
+/// engine (`--build-with rust`), so a build that wrote another Rust library (eframe, Bevy) is
+/// recorded under that library. Other game engines keep their stack (their editor is found for
+/// it), and a stack whose non-Node language's files are still in `app` keeps its name (a
+/// Cargo.toml left before a move, #1837). Everything else is read from package.json, as before.
+/// Rust dependencies are read only for the Rust game default: a named stack's Cargo.toml may be
+/// left from before a move to another language, so it never replaces that stack.
+pub fn recorded_after_build(recorded: &str, app: &std::path::Path) -> Option<&'static Stack> {
+    use craft_anything_engines::game::Builder;
+    let game = Builder::from_stack(recorded);
+    if game == Some(Builder::Rust) {
+        return rust_stack_in(app);
+    }
+    if game.is_some() || holds_its_language(recorded, app) {
+        return None;
+    }
+    used_in(app)
+}
+
+/// Whether `stack` is written in Rust.
+pub fn is_rust(stack: &Stack) -> bool {
+    stack.toolchains.iter().any(|t| t == "Rust")
+}
+
+/// The Rust stack whose library `app`'s Cargo.toml lists, the first in table order; None when it
+/// lists none the table knows.
+fn rust_stack_in(app: &std::path::Path) -> Option<&'static Stack> {
+    let deps = craft_anything_engine::outputs::cargo_dependencies(app);
+    catalogue().iter().find(|s| is_rust(s) && s.uses.iter().any(|d| deps.contains(d)) && s.needs.iter().all(|d| deps.contains(d)))
 }
 
 /// The toolchains `stack` can be written with whose files are in `app` (a manifest, or a launch
@@ -198,7 +246,7 @@ pub type LanguageFiles = Vec<(&'static str, Option<Vec<(std::path::PathBuf, u64,
 
 pub fn language_files(app: &std::path::Path) -> LanguageFiles {
     let stat = |p: std::path::PathBuf| {
-        let meta = std::fs::metadata(&p).ok();
+        let meta = crate::fsio::present(std::fs::metadata(&p), "Reading the size of a project file");
         let (len, time) = (meta.as_ref().map_or(0, std::fs::Metadata::len), meta.and_then(|m| m.modified().ok()));
         (p, len, time)
     };
@@ -210,9 +258,13 @@ pub fn language_files(app: &std::path::Path) -> LanguageFiles {
 /// deleted file or an old `main.py` left as it was isn't a move), with its own dependencies when
 /// it has some (a package.json for Next.js isn't Electron), and it is written in another language
 /// than `stack`. Within one language (a Vite site that mentions Electron) the recorded stack
-/// stays. A folder too big to read whole can't show a move. Returns the stack and the toolchain
-/// the turn wrote, to check the build with.
+/// stays. A folder too big to read whole can't show a move. "In Rust" names a language, which the
+/// kinds read as the Rust game default, so it moves to the stack whose library Cargo.toml lists
+/// (eframe for an app); one that lists none the table knows isn't a move, since no Rust stack
+/// describes it. Returns the stack and the toolchain the turn wrote, to check the build with.
 pub fn moved_to(stack: &str, asked: &'static str, app: &std::path::Path, before: &LanguageFiles) -> Option<(&'static str, &'static str)> {
+    use craft_anything_engines::game::Builder;
+    let asked = if Builder::from_stack(asked) == Some(Builder::Rust) { rust_stack_in(app)?.name.as_str() } else { asked };
     let now = language_files(app);
     let files = |all: &LanguageFiles, name: &str| all.iter().find(|(n, _)| *n == name).map_or(Some(Vec::new()), |(_, f)| f.clone());
     let wrote = |t: &&Toolchain| match (files(&now, &t.name), files(before, &t.name)) {
@@ -248,7 +300,10 @@ pub fn found_in(dir: &std::path::Path) -> Option<&'static Stack> {
 
 fn has_file(dir: &std::path::Path, name: &str) -> bool {
     match name.strip_prefix('*') {
-        Some(ending) => std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(ending)),
+        Some(ending) => {
+            let listing = crate::fsio::present(std::fs::read_dir(dir), "Listing a project folder");
+            listing.into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().ends_with(ending))
+        }
         None => dir.join(name).is_file(),
     }
 }
@@ -282,6 +337,46 @@ pub fn steps(stack: &str, editor: Option<&std::path::Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_stacks_are_told_from_windowed_ones() {
+        for console in ["Rust (console)", "C# Console App", "Go (console)"] {
+            assert!(is_console(console), "{console}");
+        }
+        for windowed in ["Rust + egui (eframe)", "Unity", "Tauri client", "", "Rust (consoles game)", "Python CLI"] {
+            assert!(!is_console(windowed), "{windowed}");
+        }
+    }
+
+    #[test]
+    fn recording_bevy_keeps_the_kind_of_a_rust_game() {
+        use super::super::{KindRegistry, TargetRef, Workspace};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(root.path(), "Falling Blocks", "Make Falling Blocks", TargetRef::None).unwrap();
+        ws.manifest.stack = "Rust + macroquad".into();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("Cargo.toml"), "[package]\nname = \"falling-blocks\"\nversion = \"0.1.0\"\n\n[dependencies]\nbevy = \"0.15\"\n")
+            .unwrap();
+
+        let kinds = KindRegistry::built_in();
+        let classify = |w: &Workspace| {
+            let m = &w.manifest;
+            let kind = kinds.detect(&m.request, &m.target, &m.stack).unwrap();
+            (kind.id(), kind.words().button)
+        };
+        let before = classify(&ws);
+        assert_eq!(before, ("game", "Play the game"));
+        let stack = recorded_after_build(&ws.manifest.stack, &ws.app_dir()).unwrap();
+        assert_eq!(stack.name, "Bevy");
+        ws.manifest.stack = stack.name.clone();
+        ws.save().unwrap();
+        let reopened = Workspace::open(&ws.root).unwrap();
+        let after = classify(&reopened);
+        let with_game_word = kinds.detect("Make a falling blocks game", &reopened.manifest.target, "Bevy").unwrap();
+        assert_eq!(with_game_word.id(), "game");
+        assert_eq!(after, before);
+    }
 
     #[test]
     fn a_folder_says_what_it_is_built_with() {
@@ -383,6 +478,47 @@ mod tests {
         std::fs::write(d.path().join("package.json"), r#"{"dependencies": {"astro": "5"}}"#).unwrap();
         assert!(used_in(d.path()).is_none(), "a stack the table doesn't know stays the builder's choice");
         assert_eq!(libraries_for("use shadcn", BUILDERS_CHOICE).len(), 1, "a library works with the builder's choice too");
+    }
+
+    /// #1398: the Rust game default names only an engine (`--build-with rust`), so a build that
+    /// wrote eframe instead is recorded as eframe. A macroquad game with an egui overlay stays
+    /// macroquad, and another engine with an editor keeps its stack.
+    #[test]
+    fn a_rust_game_default_is_recorded_under_the_library_it_used() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path();
+        let recorded = |stack: &str| recorded_after_build(stack, app).map(|s| s.name.as_str());
+        assert_eq!(recorded("Rust + macroquad"), None, "nothing built yet: the recorded stack stays");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\neframe = \"0.37\"\negui_extras = \"0.37\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "the build wrote eframe");
+        // A library Cargo selects only for this build target counts; one for another doesn't.
+        let (active, inactive) = if cfg!(windows) { ("cfg(windows)", "cfg(unix)") } else { ("cfg(unix)", "cfg(windows)") };
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{active}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "the active target's eframe counts");
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{inactive}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "another target's eframe doesn't");
+        // Cargo also selects a target table by `target_abi`: empty on most targets, `eabihf`
+        // on embedded ones, `macabi` for Mac Catalyst.
+        let abi = if cfg!(target_abi = "") { "cfg(target_abi = \"\")" } else { "cfg(not(target_abi = \"\"))" };
+        let other_abi = if cfg!(target_abi = "") { "cfg(not(target_abi = \"\"))" } else { "cfg(target_abi = \"\")" };
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{abi}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + egui (eframe)"), "an ABI-selected eframe counts");
+        std::fs::write(app.join("Cargo.toml"), format!("[target.'{other_abi}'.dependencies]\neframe = \"0.37\"\n")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "another ABI's eframe doesn't");
+        assert_eq!(recorded("Unity"), None, "an engine with an editor keeps its stack");
+        assert_eq!(recorded("Unreal Engine"), None);
+        assert_eq!(recorded("Godot"), None);
+        assert_eq!(recorded("Rust (console)"), None, "a stack the request named keeps its name");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\nmacroquad = \"0.4\"\negui = \"0.37\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Rust + macroquad"), "a game with an egui overlay stays one");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\nbevy = \"0.15\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), Some("Bevy"), "another Rust library is recorded");
+        std::fs::write(app.join("Cargo.toml"), "[dependencies]\nphaser = \"0.1\"\n").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "a Rust crate named phaser isn't a Phaser build");
+        std::fs::write(app.join("Cargo.toml"), "not [ toml").unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "a broken Cargo.toml is no stack, not a crash");
+        std::fs::remove_file(app.join("Cargo.toml")).unwrap();
+        assert_eq!(recorded("Rust + macroquad"), None, "no Cargo.toml: nothing to change");
     }
 
     /// #1837: a Rust project rewritten in Python still holds its Cargo.toml until it's moved out.
@@ -546,6 +682,28 @@ mod tests {
         assert_eq!(toolchain_for("Java", None, d.path()).map(|t| t.name.as_str()), Some("Maven"), "a tie falls back to the table's order");
         assert_eq!(toolchain_for("Java", Some("Gradle"), d.path()).map(|t| t.name.as_str()), Some("Gradle"), "the recorded one wins");
         assert_eq!(toolchain_for("Rust + macroquad", Some("Gradle"), d.path()).map(|t| t.name.as_str()), Some("Rust"), "not another stack's");
+    }
+
+    /// "Rewrite it in Rust" names a language, not a library: the move is recorded under the one the
+    /// turn wrote, whatever the project was before, and not at all when the table has no stack for it.
+    #[test]
+    fn a_rewrite_in_rust_is_recorded_under_the_library_it_used() {
+        use super::super::{KindRegistry, TargetRef};
+        let named = |request: &str| KindRegistry::built_in().named(request, &TargetRef::None);
+        let asked = named("Rewrite it in Rust").unwrap();
+        for request in ["Port it to Rust", "Rewrite this from Python to Rust."] {
+            assert_eq!(named(request), Some(asked), "{request}");
+        }
+        assert_eq!(named("Add an old car left to rust"), None);
+        for (dependencies, stack) in
+            [("eframe = \"0.37\"", Some("Rust + egui (eframe)")), ("macroquad = \"0.4\"\negui = \"0.37\"", Some("Rust + macroquad")), ("clap = \"4\"", None)]
+        {
+            let d = tempfile::tempdir().unwrap();
+            std::fs::write(d.path().join("package.json"), r#"{"devDependencies": {"electron": "39"}}"#).unwrap();
+            let before = language_files(d.path());
+            std::fs::write(d.path().join("Cargo.toml"), format!("[dependencies]\n{dependencies}\n")).unwrap();
+            assert_eq!(moved_to("Electron", asked, d.path(), &before), stack.map(|s| (s, "Rust")), "{dependencies}");
+        }
     }
 
     /// Review of #2099: what shows a move, and what mustn't undo one.

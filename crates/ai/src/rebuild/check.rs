@@ -8,6 +8,12 @@ use std::ffi::OsStr;
 /// Run a step of a project's build in `app`, with `env` set for it on top of ours: whether it
 /// succeeded, and what it printed.
 fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
+    run_in_noting(app, prog, args, minutes, stop, env).map(|(ok, out, _)| (ok, out))
+}
+
+/// [`run_in`], also saying whether what it printed was cut at the limit, so that part of it is
+/// gone.
+fn run_in_noting(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String, bool), ToolError> {
     // A round with a time limit (the builder's own checks) cuts a step that would run past it,
     // instead of waiting out the step's own, much longer, deadline.
     let limit = Duration::from_secs(minutes * 60);
@@ -30,7 +36,7 @@ fn run_in(app: &Path, prog: &Path, args: &[String], minutes: u64, stop: &CheckSt
         .run()
         .map(|o| {
             let (stdout, stderr) = if o.success { (o.stdout_text(), o.stderr_text()) } else { (o.stdout_end_text(), o.stderr_end_text()) };
-            (o.success, format!("{stdout}{stderr}"))
+            (o.success, format!("{stdout}{stderr}"), o.stdout_truncated || o.stderr_truncated)
         })
 }
 
@@ -75,10 +81,22 @@ fn run_tool(
     stop: &CheckStop,
     env: &[(&str, &OsStr)],
 ) -> Result<(bool, String), ToolError> {
+    run_tool_noting(app, tool, command, minutes, stop, env).map(|(ok, out, _)| (ok, out))
+}
+
+/// [`run_tool`], also saying whether what it printed was cut (see [`run_in_noting`]).
+fn run_tool_noting(
+    app: &Path,
+    tool: &stacks::Toolchain,
+    command: &[String],
+    minutes: u64,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<(bool, String, bool), ToolError> {
     let Some((program, args)) = tool.command(app, command) else {
         return Err(ToolError::invalid(format!("{} has no such command.", tool.name)));
     };
-    run_in(app, &program, &args, minutes, stop, env)
+    run_in_noting(app, &program, &args, minutes, stop, env)
 }
 
 /// What a Unity without a licence prints, and what to tell the person.
@@ -131,31 +149,85 @@ fn own_build(app: &Path, tool: &stacks::Toolchain, stop: &CheckStop, env: &[(&st
     }
 }
 
-/// A person's own project: run its tests. Output that says none ran isn't a failure, and neither
-/// is a project we know no way to test, and the note says so.
-pub(super) fn own_tests_check(app: &Path, tool: Option<&stacks::Toolchain>, stop: &CheckStop, env: &[(&str, &OsStr)]) -> Result<(bool, String), ToolError> {
-    let Some(tool) = tool else { return Ok((true, "No tests ran: Craft Anything doesn't know how to test this kind of project.".into())) };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnTestsOutcome {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+impl OwnTestsOutcome {
+    /// What a recorded result of the tests' check says.
+    pub(super) fn of(result: &CheckResult) -> OwnTestsOutcome {
+        match (result.skipped, result.passed) {
+            (true, _) => OwnTestsOutcome::Skipped,
+            (false, true) => OwnTestsOutcome::Passed,
+            (false, false) => OwnTestsOutcome::Failed,
+        }
+    }
+}
+
+/// What running a person's own tests came to.
+pub(super) struct OwnTestsRun {
+    pub outcome: OwnTestsOutcome,
+    /// What to tell the person and the builder about it.
+    pub note: String,
+    /// What the tests printed (the end of it, where a run sums up what failed), kept when they
+    /// failed after running to the end, and only when none of it was cut: the way to read which
+    /// tests did.
+    pub output: String,
+    /// The tests ran and said how they did. Not so when they couldn't be started or were cut
+    /// short (a time limit): a failed outcome then says nothing about which tests failed.
+    pub finished: bool,
+}
+
+/// Run a person's own tests for at most `minutes`, distinguishing an intentional skip from a
+/// pass or failure.
+pub(super) fn own_tests_run(
+    app: &Path,
+    tool: Option<&stacks::Toolchain>,
+    minutes: u64,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<OwnTestsRun, ToolError> {
+    let says = |outcome, note: String, output: String, finished| OwnTestsRun { outcome, note, output, finished };
+    let skipped = |note: String| says(OwnTestsOutcome::Skipped, note, String::new(), true);
+    let Some(tool) = tool else { return Ok(skipped("No tests ran: Craft Anything doesn't know how to test this kind of project.".into())) };
     let says_none = |text: &str| tool.no_tests.iter().find(|n| text.contains(n.as_str())).cloned();
     if let Some(name) = &tool.test_script {
         // shortcut: `workspaces=true` in .npmrc can give a root with no script tests; they aren't
         // run, and the note says so. Read .npmrc if that turns up.
         let script = craft_anything_engine::outputs::npm_script(app, name).unwrap_or_default();
         if script.is_empty() || tool.no_tests.iter().any(|n| n == script.trim()) {
-            return Ok((true, format!("No tests ran: package.json has no `{name}` script to run.")));
+            return Ok(skipped(format!("No tests ran: package.json has no `{name}` script to run.")));
         }
     }
-    match run_tool(app, tool, &tool.test, 30, stop, env) {
-        Ok((true, _)) => Ok((true, format!("`{}` passed.", tool.test.join(" ")))),
-        Ok((false, out)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
-            Some(why) => Ok((true, format!("No tests ran: {}.", why.trim_end_matches('.')))),
-            None => Ok((false, format!("The project's tests failed:\n{}", last_lines(&out, 20)))),
+    match run_tool_noting(app, tool, &tool.test, minutes, stop, env) {
+        Ok((true, _, _)) => Ok(says(OwnTestsOutcome::Passed, format!("`{}` passed.", tool.test.join(" ")), String::new(), true)),
+        Ok((false, out, cut)) => match says_none(&out).filter(|_| tool.test_script.is_none()) {
+            Some(why) => Ok(skipped(format!("No tests ran: {}.", why.trim_end_matches('.')))),
+            // Output that was cut has lost some of its failures: no names are read from it.
+            None => {
+                Ok(says(OwnTestsOutcome::Failed, format!("The project's tests failed:\n{}", last_lines(&out, 20)), if cut { String::new() } else { out }, true))
+            }
         },
-        Err(e) => step_error("tests", e),
+        Err(e) => step_error("tests", e).map(|(_, note)| says(OwnTestsOutcome::Failed, note, String::new(), false)),
     }
 }
 
+/// [`own_tests_run`] with the usual time limit, for the tests of this module.
+#[cfg(test)]
+pub(super) fn own_tests_check(
+    app: &Path,
+    tool: Option<&stacks::Toolchain>,
+    stop: &CheckStop,
+    env: &[(&str, &OsStr)],
+) -> Result<(OwnTestsOutcome, String), ToolError> {
+    own_tests_run(app, tool, 30, stop, env).map(|run| (run.outcome, run.note))
+}
+
 /// The last `n` lines with something on them: where a test run sums up what failed.
-fn last_lines(out: &str, n: usize) -> String {
+pub(super) fn last_lines(out: &str, n: usize) -> String {
     let mut lines: Vec<&str> = out.lines().rev().filter(|l| !l.trim().is_empty()).take(n).collect();
     lines.reverse();
     lines.join("\n")
@@ -182,14 +254,14 @@ pub(super) fn build_check(
     let result: Result<(bool, String), ToolError> = match (engine_for(stack, app), editor) {
         (Some(game::Builder::Unity), Some(ed)) => {
             if !app.join("Assets").is_dir() {
-                return Ok((false, missing(app, place, format!("No Unity project found in {place} yet."))));
+                return Ok((false, missing(app, place, stack, format!("No Unity project found in {place} yet."))));
             }
             let args = ["-batchmode", "-quit", "-nographics", "-projectPath", &app_s, "-executeMethod", "CraftBuild.Build", "-logFile", "-"].map(String::from);
             run(ed, &args, 4 * 60).map(|(ok, out)| if out.contains(UNITY_NO_LICENCE) { (false, UNITY_LICENCE_FIX.into()) } else { (ok && built(), out) })
         }
         (Some(game::Builder::Unreal), Some(ed)) => {
             let Some(uproject) = uproject(app) else {
-                return Ok((false, missing(app, place, format!("No Unreal project (.uproject) found in {place} yet."))));
+                return Ok((false, missing(app, place, stack, format!("No Unreal project (.uproject) found in {place} yet."))));
             };
             // The editor is <engine>/Engine/Binaries/<platform>/UnrealEditor; its packager is beside it.
             let Some(root) = ed.ancestors().nth(4) else {
@@ -226,7 +298,7 @@ pub(super) fn build_check(
         }
         (Some(game::Builder::Godot), Some(ed)) => {
             if !app.join("project.godot").is_file() {
-                return Ok((false, missing(app, place, format!("No Godot project (project.godot) found in {place} yet."))));
+                return Ok((false, missing(app, place, stack, format!("No Godot project (project.godot) found in {place} yet."))));
             }
             let import = ["--headless", "--path", &app_s, "--import"].map(String::from);
             let play = ["--headless", "--path", &app_s, "--quit-after", "120"].map(String::from);
@@ -246,13 +318,13 @@ pub(super) fn build_check(
                     if static_site(app) {
                         Ok((true, "Nothing to build: a static site.".into()))
                     } else {
-                        Ok((false, missing(app, place, format!("No project to build found in {place} yet."))))
+                        Ok((false, missing(app, place, stack, format!("No project to build found in {place} yet."))))
                     }
                 },
                 |tool| own_build(app, tool, stop, env),
             );
         }
-        _ => return Ok((false, missing(app, place, format!("No project to build found in {place} yet.")))),
+        _ => return Ok((false, missing(app, place, stack, format!("No project to build found in {place} yet.")))),
     };
     match result {
         Ok((true, _)) => Ok((true, "Build succeeded.".into())),
@@ -282,11 +354,12 @@ fn static_site(app: &Path) -> bool {
 }
 
 /// A missing-project note, saying where a project is when one was made a folder down (`cargo new
-/// app` run inside app/ makes app/app/), so the builder can move it instead of starting again.
+/// app` or `dotnet new console -n app` run inside app/ makes app/app/), so the builder can move it
+/// instead of starting again.
 /// Only app/, which is the build's own, is told the files belong in it: a person's own project
 /// folder, edited in place, may hold projects of its own below it.
-fn missing(app: &Path, place: &str, none: String) -> String {
-    let Some((dir, manifest)) = nested_project(app) else { return none };
+fn missing(app: &Path, place: &str, stack: &str, none: String) -> String {
+    let Some((dir, manifest)) = nested_project(app, stack) else { return none };
     if place.ends_with('/') {
         format!("{none} There's a {manifest} one folder down, in {place}{dir}/, but the build runs in {place} itself: its files belong there.")
     } else {
@@ -294,15 +367,20 @@ fn missing(app: &Path, place: &str, none: String) -> String {
     }
 }
 
-/// The first folder directly inside `app` (by name, of the first 256 entries) that holds a cargo or
-/// npm project, and that project's manifest.
-fn nested_project(app: &Path) -> Option<(String, &'static str)> {
+/// The first folder directly inside `app` (by name, of the first 256 entries) with a project
+/// toolchains.toml knows, and the file that says so. One of `stack`'s own comes before any other:
+/// the package.json of a docs site beside a Go project isn't the project.
+fn nested_project(app: &Path, stack: &str) -> Option<(String, String)> {
+    use craft_anything_engine::toolchains::{Toolchain, catalogue};
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(app).ok()?.flatten().take(256).map(|e| e.path()).filter(|p| p.is_dir()).collect();
     dirs.sort();
-    dirs.iter().find_map(|d| {
-        let manifest = ["Cargo.toml", "package.json"].into_iter().find(|m| d.join(m).is_file())?;
-        Some((d.file_name()?.to_string_lossy().into_owned(), manifest))
-    })
+    let named = stacks::get(stack).map(|s| s.toolchains.as_slice()).unwrap_or_default();
+    let (own, other): (Vec<_>, Vec<_>) = catalogue().iter().partition(|t| named.contains(&t.name));
+    let first = |of: &[&Toolchain], file: fn(&Toolchain, &Path) -> Option<PathBuf>| dirs.iter().find_map(|d| of.iter().find_map(|t| file(t, d)));
+    // A project file before a script on its own (main.py), as when `app` itself is looked at.
+    let manifest = [own, other].iter().find_map(|of| first(of, Toolchain::marker_in).or_else(|| first(of, Toolchain::entrypoint_in)))?;
+    let name = |p: &Path| Some(p.file_name()?.to_string_lossy().into_owned());
+    Some((name(manifest.parent()?)?, name(&manifest)?))
 }
 
 /// The Unreal project file in `app`, if there is one.
@@ -368,13 +446,13 @@ func TestAnswer(t *testing.T) {
         let build = || own_build_check(app, "the project folder", stacks::BUILDERS_CHOICE, None, None, &stop, &env).unwrap();
         let test = || own_tests_check(app, Some(tool), &stop, &env).unwrap();
         assert_eq!(build(), (true, "`go build ./...` passed.".into()));
-        assert_eq!(test(), (true, "`go test ./...` passed.".into()));
+        assert_eq!(test(), (OwnTestsOutcome::Passed, "`go test ./...` passed.".into()));
         assert!(cache.join("README").is_file(), "Go's build cache is the test's own");
 
         std::fs::write(&tests, passing_test.replace("!= 42", "!= 43")).unwrap();
         assert!(build().0, "a test assertion must not fail the build");
-        let (passed, note) = test();
-        assert!(!passed && note.contains("unexpected answer"), "{note}");
+        let (outcome, note) = test();
+        assert!(outcome == OwnTestsOutcome::Failed && note.contains("unexpected answer"), "{note}");
 
         std::fs::write(app.join("main.go"), "package main\nfunc main(\n").unwrap();
         let (passed, note) = build();
@@ -386,17 +464,17 @@ func TestAnswer(t *testing.T) {
     fn a_persons_own_tests_decide_and_no_tests_is_no_failure() {
         let (d, stop) = (tempfile::tempdir().unwrap(), CheckStop::default());
         let tests = |tool: &stacks::Toolchain| own_tests_check(d.path(), Some(tool), &stop, &[]);
-        assert!(tests(&stand_in("exit 0", &[])).unwrap().0);
-        let (passed, note) = tests(&stand_in("echo 'adds: 4 is not 5'; echo; echo '1 failed'; exit 1", &[])).unwrap();
-        assert!(!passed && note.ends_with("adds: 4 is not 5\n1 failed"), "the summary, not only lines saying error: {note}");
-        let (passed, note) = tests(&stand_in("echo no tests here; exit 5", &["no tests here"])).unwrap();
-        assert!(passed && note.starts_with("No tests ran"), "{note}");
+        assert_eq!(tests(&stand_in("exit 0", &[])).unwrap().0, OwnTestsOutcome::Passed);
+        let (outcome, note) = tests(&stand_in("echo 'adds: 4 is not 5'; echo; echo '1 failed'; exit 1", &[])).unwrap();
+        assert!(outcome == OwnTestsOutcome::Failed && note.ends_with("adds: 4 is not 5\n1 failed"), "the summary, not only lines saying error: {note}");
+        let (outcome, note) = tests(&stand_in("echo no tests here; exit 5", &["no tests here"])).unwrap();
+        assert!(outcome == OwnTestsOutcome::Skipped && note.starts_with("No tests ran"), "{note}");
         let missing = stacks::Toolchain { test: vec!["no-such-program-here".into()], ..Default::default() };
         let err = tests(&missing).unwrap_err();
         assert_eq!(err.code, ErrorCode::EngineMissing, "{err:?}");
         assert!(err.message.starts_with("Couldn't run the tests"), "{err:?}");
-        let (passed, note) = own_tests_check(d.path(), None, &stop, &[]).unwrap();
-        assert!(passed && note.starts_with("No tests ran"), "{note}");
+        let (outcome, note) = own_tests_check(d.path(), None, &stop, &[]).unwrap();
+        assert!(outcome == OwnTestsOutcome::Skipped && note.starts_with("No tests ran"), "{note}");
     }
 
     #[cfg(unix)]
@@ -407,8 +485,8 @@ func TestAnswer(t *testing.T) {
         std::fs::write(d.path().join("own-sh.bat"), "not for this system").unwrap();
         let test = ["no-such-program-here", "-c", "echo 'error: from its own copy'; exit 1"].map(String::from).to_vec();
         let tool = stacks::Toolchain { test, local_programs: vec!["not-here".into(), "own-sh.bat".into(), "own-sh".into()], ..Default::default() };
-        let (passed, note) = own_tests_check(d.path(), Some(&tool), &stop, &[]).unwrap();
-        assert!(!passed && note.contains("from its own copy"), "{note}");
+        let (outcome, note) = own_tests_check(d.path(), Some(&tool), &stop, &[]).unwrap();
+        assert!(outcome == OwnTestsOutcome::Failed && note.contains("from its own copy"), "{note}");
     }
 
     /// The table's own words, on what the real make (3.81; 4.x quotes alike) and npm (11) print.
@@ -426,14 +504,18 @@ func TestAnswer(t *testing.T) {
             own_tests_check(d.path(), Some(&stacks::Toolchain { test, ..tool.clone() }), &stop, &[]).unwrap().0
         };
         let (make, node) = (named_by("Makefile"), named_by("package.json"));
-        assert!(printing(make, "make: *** No rule to make target `test'.  Stop."));
-        assert!(printing(make, "make: *** No rule to make target 'test'.  Stop."));
-        assert!(!printing(make, "make: *** No rule to make target `fixture.txt', needed by `test'.  Stop."), "a prerequisite is a failure");
-        assert!(!printing(make, "make: *** No rule to make target 'fixture.txt', needed by 'test'.  Stop."));
-        assert!(!printing(make, "make[1]: *** No rule to make target `test'.  Stop."), "a make it runs is a failure");
+        assert_eq!(printing(make, "make: *** No rule to make target `test'.  Stop."), OwnTestsOutcome::Skipped);
+        assert_eq!(printing(make, "make: *** No rule to make target 'test'.  Stop."), OwnTestsOutcome::Skipped);
+        assert_eq!(
+            printing(make, "make: *** No rule to make target `fixture.txt', needed by `test'.  Stop."),
+            OwnTestsOutcome::Failed,
+            "a prerequisite is a failure"
+        );
+        assert_eq!(printing(make, "make: *** No rule to make target 'fixture.txt', needed by 'test'.  Stop."), OwnTestsOutcome::Failed);
+        assert_eq!(printing(make, "make[1]: *** No rule to make target `test'.  Stop."), OwnTestsOutcome::Failed, "a make it runs is a failure");
         std::fs::write(d.path().join("package.json"), r#"{"scripts":{"test":"npm test --workspaces"}}"#).unwrap();
-        assert!(!printing(node, "npm error Missing script: \"test\""), "one package of several, maybe beside a real failure");
-        assert!(!printing(node, "npm error Missing script: \"verify\""), "a script its tests call is a failure");
+        assert_eq!(printing(node, "npm error Missing script: \"test\""), OwnTestsOutcome::Failed, "one package of several, maybe beside a real failure");
+        assert_eq!(printing(node, "npm error Missing script: \"verify\""), OwnTestsOutcome::Failed, "a script its tests call is a failure");
     }
 
     #[test]
@@ -445,8 +527,8 @@ func TestAnswer(t *testing.T) {
         let node = stacks::Toolchain { test: vec!["no-such-program-here".into()], windows_program: None, ..table.clone() };
         for json in [r#"{"name":"x"}"#, r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#] {
             std::fs::write(d.path().join("package.json"), json).unwrap();
-            let (passed, note) = own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap();
-            assert!(passed && note.starts_with("No tests ran"), "nothing is started: {note}");
+            let (outcome, note) = own_tests_check(d.path(), Some(&node), &stop, &[]).unwrap();
+            assert!(outcome == OwnTestsOutcome::Skipped && note.starts_with("No tests ran"), "nothing is started: {note}");
         }
         let real = r#"{"scripts":{"test":"jest && echo 'no test specified for integration'"}}"#;
         std::fs::write(d.path().join("package.json"), real).unwrap();
@@ -484,7 +566,7 @@ func TestAnswer(t *testing.T) {
         let tool = stand_in(r#"test "$CRAFT_PROBE" = given"#, &[]);
         let env = [("CRAFT_PROBE", OsStr::new("given"))];
         assert!(own_build(d.path(), &tool, &stop, &env).unwrap().0);
-        assert!(own_tests_check(d.path(), Some(&tool), &stop, &env).unwrap().0);
+        assert_eq!(own_tests_check(d.path(), Some(&tool), &stop, &env).unwrap().0, OwnTestsOutcome::Passed);
         assert!(!own_build(d.path(), &tool, &stop, &[]).unwrap().0, "nothing is set without being given");
     }
 
@@ -611,6 +693,34 @@ func TestAnswer(t *testing.T) {
         let unity = Path::new("C:/Engines/Unity/Editor/Unity.exe");
         let note = build_check(app, "app/", "Unity", None, Some(unity), &stop, &[]).unwrap().1;
         assert!(note.starts_with("No Unity project found in app/ yet. There's a Cargo.toml one folder down, in app/app/"), "{note}");
+    }
+
+    /// `dotnet new` and Maven's archetypes make a folder of their own as `cargo new` does, so the
+    /// note finds a project in every language the check can build, not its docs site beside it.
+    #[test]
+    fn a_project_one_folder_down_is_named_in_any_language() {
+        for (stack, manifest) in [("Go", "go.mod"), ("C# (.NET)", "Notes.csproj"), ("Java", "pom.xml"), ("Python", "pyproject.toml"), ("Python", "main.py")] {
+            let app = tempfile::tempdir().unwrap();
+            for (dir, file) in [("docs", "package.json"), ("notes", manifest)] {
+                std::fs::create_dir(app.path().join(dir)).unwrap();
+                std::fs::write(app.path().join(dir).join(file), "").unwrap();
+            }
+            let (ok, note) = build_check(app.path(), "app/", stack, None, None, &CheckStop::default(), &[]).unwrap();
+            assert!(!ok && note.contains(manifest) && note.contains("app/notes/"), "{stack}: {note}");
+        }
+    }
+
+    /// Without a language to look for, the first folder by name counts, and a script on its own only
+    /// when no folder has a project file.
+    #[test]
+    fn the_first_project_one_folder_down_is_named() {
+        let app = tempfile::tempdir().unwrap();
+        for (dir, file) in [("a", "main.py"), ("b", "package.json"), ("c", "Cargo.toml")] {
+            std::fs::create_dir(app.path().join(dir)).unwrap();
+            std::fs::write(app.path().join(dir).join(file), "").unwrap();
+        }
+        let (ok, note) = build_check(app.path(), "app/", "Anything", None, None, &CheckStop::default(), &[]).unwrap();
+        assert!(!ok && note.contains("package.json") && note.contains("app/b/"), "{note}");
     }
 
     /// A relative project must give an engine build absolute project paths: the child already

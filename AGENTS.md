@@ -70,12 +70,13 @@ Craft Anything is a native, pure-Rust app that shows anyone how a piece of softw
 - `crates/`: layers L0-L6, lowest first: evidence and formats (L0), disasm and js (L1), analysis and platform (L2), engines (L3), engine (L4), ai, mcp and setup (L5), ui-egui (L6, the only crate that uses egui, eframe, winit or rfd); testkit has test helpers. `cargo xtask layers` enforces the layering, and new crates are registered in `xtask/src/main.rs`. The full map is in [docs/extending.md](docs/extending.md).
 - `apps/`: `craft-anything` (desktop), `craft-anything-cli` (CLI and `mcp`), `craft-anything-web` (browser viewer).
 - User-visible behaviour is a `ToolSpec` in `crates/engine/src/tools/<area>.rs`; the UI, CLI, MCP and the AI agent dispatch by id. Where each kind of addition goes: [docs/extending.md](docs/extending.md).
+- Headless parity: every app action is a row in `crates/ui-egui/tests/headless_parity.rs` (`Tool`, `Cli`, `Pending` or `UiOnly`). That table is the app's [RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md) `headless:` column: `Tool` (and `Cli` `tool <id>`) is `yes`, any other `Cli` row is `partial` (`engine-gap`: the MCP server has no tool for it), `Pending` is `no` (`engine-gap`), `UiOnly` is `no` (`window`); the mapping is written there.
 - The plan is `docs/ROADMAP.md` (open work: `cargo xtask pending`; items have ids `R<milestone>.<n>`, an owner role and `- [ ]` pending changes). Status: `docs/STATUS.md`, `docs/tool-status.md`. Past mistakes and their fixes: [docs/pitfalls.md](docs/pitfalls.md). Private plans may live in `plan/` (gitignored).
 
 ## Conventions
 
 - Branches are named `feature/`, `bugfix/`, `hotfix/`, `refactor/`, `docs/`, `test/` or `chore/`, then the roadmap id (`feature/r1.1-target-kind`). PRs are squash-merged, so the title is the commit message.
-- `unsafe_code = "forbid"` workspace-wide; no module allows `unsafe`.
+- `unsafe_code = "forbid"` workspace-wide, except one module: `crates/platform/src/win_handles.rs` (Windows only) allows `unsafe` to keep our standard handles out of the programs we start (#207). The platform crate copies the workspace lints with `unsafe_code = "deny"`; `cargo test -p xtask` keeps that copy in step and refuses `unsafe_code` in any other file.
 - External programs run through `craft_anything_platform::process`, and locks use `craft_anything_platform::sync::Mutex` (clippy refuses `std::sync::Mutex`; `cargo xtask locks` checks session reads).
 - Clean room mode: `session.clean_room()` is true unless Deep mode is on; the tools it allows are listed in `crates/engine/src/clean_room.rs`.
 - `cargo xtask secrets` checks what git would commit; `git config core.hooksPath .githooks` enables its hook.

@@ -106,12 +106,15 @@ impl Default for MakeDraft {
 
 pub use craft_anything_ai::rebuild::feed::{FeedItem, PlanStatus, PlanStep, UserItem};
 
-/// The first-run steps. Never more than four.
+/// The first-run steps. Never more than five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FirstRunStep {
     #[default]
     Welcome,
     Brain,
+    /// The builds' limits (R5.3): the command time limit, and the spending limit for a builder
+    /// billed to an API key.
+    Limits,
     Purpose,
     Done,
 }
@@ -121,8 +124,9 @@ impl FirstRunStep {
         match self {
             FirstRunStep::Welcome => 0,
             FirstRunStep::Brain => 1,
-            FirstRunStep::Purpose => 2,
-            FirstRunStep::Done => 3,
+            FirstRunStep::Limits => 2,
+            FirstRunStep::Purpose => 3,
+            FirstRunStep::Done => 4,
         }
     }
 }
@@ -178,6 +182,26 @@ pub enum ChatItem {
     AddBrain,
 }
 
+/// A saved item attached to the next chat message: the record it's in and, when one was picked,
+/// the row within it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachment {
+    pub evidence_id: String,
+    pub operation: String,
+    /// What the person sees on the chip (the item's name, or the record's summary).
+    pub label: String,
+    /// The row within the record (a function, a string), when the item is one.
+    #[serde(default)]
+    pub item: Option<String>,
+}
+
+impl ChatAttachment {
+    /// What the AI is sent with the message.
+    pub fn for_ai(&self) -> String {
+        craft_anything_engine::tools::evidence_groups::attachment_text(&self.evidence_id, &self.operation, self.item.as_deref())
+    }
+}
+
 /// Left-rail sections in Experienced mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 pub enum RailKind {
@@ -190,10 +214,12 @@ pub enum RailKind {
     Classes,
     Modules,
     Resources,
+    /// What studies already found, from the saved evidence (`core_evidence_groups_list`).
+    Saved,
 }
 
 impl RailKind {
-    pub const ALL: [RailKind; 8] = [
+    pub const ALL: [RailKind; 9] = [
         RailKind::Targets,
         RailKind::Functions,
         RailKind::Strings,
@@ -202,6 +228,7 @@ impl RailKind {
         RailKind::Classes,
         RailKind::Modules,
         RailKind::Resources,
+        RailKind::Saved,
     ];
 
     pub fn title(self) -> &'static str {
@@ -214,6 +241,7 @@ impl RailKind {
             RailKind::Classes => "Classes",
             RailKind::Modules => "Modules",
             RailKind::Resources => "Resources",
+            RailKind::Saved => "Saved findings",
         }
     }
 
@@ -227,6 +255,7 @@ impl RailKind {
             RailKind::Classes => "boxes",
             RailKind::Modules => "package",
             RailKind::Resources => "folder-open",
+            RailKind::Saved => "history",
         }
     }
 
@@ -247,6 +276,7 @@ impl RailKind {
             },
             RailKind::Modules => &["js_app_map"],
             RailKind::Resources => &["native_pe_resources_list"],
+            RailKind::Saved => &[craft_anything_engine::tools::evidence_groups::GROUPS_TOOL],
         }
     }
 }
@@ -320,6 +350,8 @@ pub enum BottomTab {
     Agent,
     Jobs,
     Log,
+    /// Each agent's raw stream (#547), when Settings shows it.
+    Raw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -357,6 +389,7 @@ pub enum Fill {
 /// A friendly modal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Modal {
+    Requests,
     ComingSoon {
         title: String,
         body: String,
@@ -429,6 +462,26 @@ pub struct UiState {
     /// The row picked in a rail list (JSON of the row).
     pub selection: Option<Value>,
     pub selected_evidence: Option<String>,
+    /// Which kind of saved findings the Saved findings list shows.
+    #[serde(default)]
+    pub saved_group: craft_anything_engine::tools::evidence_groups::Group,
+    /// The saved item the next message to the AI is about (from "Ask about this").
+    #[serde(default)]
+    pub chat_attachment: Option<ChatAttachment>,
+    /// Put the keyboard in the agent's prompt box on the next frame.
+    #[serde(skip)]
+    pub focus_composer: bool,
+    /// The ledger size the Saved findings list was last read at; it reads again when it changes.
+    #[serde(skip)]
+    pub saved_seen: Option<usize>,
+    /// Where the page of Saved findings asked for last starts, counted from the newest record.
+    #[serde(skip)]
+    pub saved_offset: usize,
+    /// The Saved findings list was turned to other records, so it starts at its top once they're
+    /// read. True when that was without the mouse: the focus goes to the first control then, as the
+    /// link that was pressed is gone.
+    #[serde(skip)]
+    pub saved_turned: Option<bool>,
     pub palette: PaletteState,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
@@ -479,6 +532,15 @@ pub struct UiState {
     /// The Game files screen.
     #[serde(default)]
     pub game: GameFiles,
+    /// The console has a Raw tab with each agent's raw stream (#547). Off until turned on.
+    #[serde(default)]
+    pub show_raw: bool,
+    /// The Raw tab's kinds of entry the person turned off.
+    #[serde(default)]
+    pub raw_hidden: std::collections::BTreeSet<craft_anything_ai::raw::RawFilter>,
+    /// The agent whose raw stream is showing; `None`: the newest.
+    #[serde(skip)]
+    pub raw_agent: Option<String>,
 }
 
 /// The Game files screen: a game's folder, its archives, the one open and its rows.
@@ -659,6 +721,12 @@ impl Default for UiState {
             bottom_open: true,
             selection: None,
             selected_evidence: None,
+            saved_group: Default::default(),
+            chat_attachment: None,
+            focus_composer: false,
+            saved_seen: None,
+            saved_offset: 0,
+            saved_turned: None,
             palette: PaletteState::default(),
             settings_open: false,
             settings_tab: SettingsTab::General,
@@ -680,6 +748,9 @@ impl Default for UiState {
             plugin_form: PluginForm::default(),
             remote_commands: BTreeMap::new(),
             game: GameFiles::default(),
+            show_raw: false,
+            raw_hidden: Default::default(),
+            raw_agent: None,
         }
     }
 }
