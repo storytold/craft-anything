@@ -57,6 +57,7 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("dsh", "dsh", "DeepSeek Harness"),
     ("devin", "devin", "Devin"),
     ("kimi-code", "kimi", "Kimi Code CLI"),
+    ("zcode", "zcode", "ZCode"),
 ];
 
 pub fn program_for(agent: &str) -> String {
@@ -80,6 +81,37 @@ pub fn replaced_program(options: &BackendOptions, program: &str) -> Option<Strin
     let saved = options.command.as_deref().map(str::trim).filter(|c| !c.is_empty() && *c != program)?;
     let path = Path::new(saved);
     (path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !path.exists()).then(|| saved.to_string())
+}
+
+/// The executable a local coding agent's key is bound to: the files that start for this backend
+/// (see [`program_of`] and `which::launch_files`), each as a canonical absolute path, so the usual
+/// program, its bare name, its full path and a symlink to the same file all name one key, and
+/// another file names another. A Windows npm shim is not itself what runs, so its target (and the
+/// interpreter that runs it) is named instead: a shim edited to run another target is another
+/// destination, though the shim's own path is unchanged. `None` when those files aren't on this
+/// computer, and for a relative program path (`bin/devin`, `./devin`, `~/devin`): the agent starts
+/// in the project folder, so such a path names another file in each project. `search` is the
+/// search path the name is looked up on.
+pub(crate) fn key_program(config: &BackendConfig, options: &BackendOptions, search: Option<std::ffi::OsString>) -> Option<String> {
+    let configured = options.command.as_deref().map(str::trim).unwrap_or_default();
+    let configured_path = Path::new(configured);
+    let relative = configured_path.parent().is_some_and(|p| !p.as_os_str().is_empty()) && !configured_path.is_absolute();
+    if relative {
+        return None;
+    }
+    let program = program_in_with_desktop(config, options, search.clone(), desktop_candidate).ok()?;
+    let found = craft_anything_platform::which::which_in(&program, search.clone()).into_iter().next()?;
+    let files = craft_anything_platform::which::launch_files(&found, search);
+    let mut named = Vec::with_capacity(files.len());
+    for file in files {
+        named.push(std::fs::canonicalize(file).ok()?.into_os_string().into_string().ok()?);
+    }
+    // One file is named as it always was, so a key saved for a plain executable keeps working.
+    // Several are length-prefixed, so no pair of paths can spell another set of files.
+    Some(match named.as_slice() {
+        [only] => only.clone(),
+        _ => named.iter().map(|path| format!("{}:{path}", path.len())).collect::<Vec<_>>().join("|"),
+    })
 }
 
 /// Resolve saved commands locally through the shared lookup, but leave SSH commands untouched.
@@ -165,16 +197,23 @@ fn desktop_app_error(app: &Path) -> ToolError {
 
 /// Where an agent's program is on this computer: the first match on the search path that is
 /// really it (skipping OpenCode 1.x when OpenCode 2 is available later on the search path or in
-/// the desktop app). Detection, the desktop app hint and starting a run all look through this, so
-/// what's offered is what runs.
+/// the desktop app). The desktop app hint and starting a run look through this, and detection
+/// through [`find_program_scan`], which picks by the same rule, so what's offered is what runs.
 pub fn find_program(program: &str) -> Option<PathBuf> {
     find_program_within(program, OPENCODE_PROBE_BUDGET)
 }
 
 /// [`find_program`] with a caller-supplied total budget for multi-candidate OpenCode version
-/// probes (used by [`crate::detect`] so multi-candidate probes fit inside the discovery budget).
+/// probes.
 pub(crate) fn find_program_within(program: &str, probe_budget: Duration) -> Option<PathBuf> {
     find_program_with_desktop(program, craft_anything_platform::which::search_path(), desktop_candidate(program), probe_budget)
+}
+
+/// [`find_program`] for a scan of several programs: `lookup` lists each folder of its search path
+/// once for all of them. `probe_budget` bounds the OpenCode version probes, so that detection can
+/// keep them inside its own wait.
+pub(crate) fn find_program_scan(program: &str, lookup: &mut craft_anything_platform::which::Lookup, probe_budget: Duration) -> Option<PathBuf> {
+    pick_program(program, desktop_candidate(program), probe_budget, |name| craft_anything_platform::which::which_in_scan(name, lookup))
 }
 
 /// Off-PATH desktop CLI locations stay here, not in backend tests or command selection.
@@ -212,8 +251,13 @@ fn macos_codex_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
 }
 
 /// Agents whose Windows desktop app keeps the command-line program in its own folder, under
-/// another name and off the search path, relative to `%LOCALAPPDATA%` (#1060).
-const IN_DESKTOP_APP: &[(&str, &str)] = &[("opencode", r"Programs\ai.opencode.desktop\resources\opencode-cli.exe")];
+/// another name and off the search path, relative to `%LOCALAPPDATA%` (#1060), with a file it
+/// needs beside it to run headless, if any. ZCode's program is the app itself, which runs its
+/// `resources\glm\zcode.cjs` as Node (#1781); an app without that script has no headless mode.
+const IN_DESKTOP_APP: &[(&str, &str, Option<&str>)] = &[
+    ("opencode", r"Programs\ai.opencode.desktop\resources\opencode-cli.exe", None),
+    ("zcode", r"Programs\ZCode\ZCode.exe", Some(r"Programs\ZCode\resources\glm\zcode.cjs")),
+];
 
 fn local_app_data() -> Option<PathBuf> {
     cfg!(windows).then(|| std::env::var_os("LOCALAPPDATA")).flatten().map(PathBuf::from)
@@ -221,14 +265,23 @@ fn local_app_data() -> Option<PathBuf> {
 
 /// `program`'s command-line program inside its desktop app, if that's installed under `local_data`.
 fn desktop_cli(program: &str, local_data: Option<&Path>) -> Option<PathBuf> {
-    let (_, inside) = IN_DESKTOP_APP.iter().find(|(name, _)| *name == program)?;
-    Some(local_data?.join(inside)).filter(|cli| cli.is_file())
+    let (_, inside, needs) = IN_DESKTOP_APP.iter().find(|(name, _, _)| *name == program)?;
+    let local_data = local_data?;
+    Some(local_data.join(inside)).filter(|cli| cli.is_file() && needs.is_none_or(|n| local_data.join(n).is_file()))
 }
 
 /// Default per-candidate timeout for multi-candidate OpenCode version probes.
+/// Unit tests spawn stand-in launchers through the OS shell, which can be slow on a busy machine;
+/// test builds get more time so the lookup tests don't fail on the production probe budget.
+#[cfg(not(test))]
 const OPENCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const OPENCODE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default total budget across all candidates for multi-candidate OpenCode version probes.
-const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(4);
+#[cfg(not(test))]
+pub(crate) const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(4);
+#[cfg(test)]
+pub(crate) const OPENCODE_PROBE_BUDGET: Duration = Duration::from_secs(60);
 /// Upper bound on cached OpenCode candidate probe entries.
 const OPENCODE_PROBE_CACHE_CAP: usize = 64;
 
@@ -268,10 +321,10 @@ fn find_program_in(program: &str, path: Option<std::ffi::OsString>) -> Option<Pa
 /// Collect deduplicated OpenCode candidates across `path` (expanding `PATHEXT` via `"opencode"`
 /// even when the caller saved an extensioned bare name like `opencode.cmd`) plus any off-PATH
 /// desktop CLI.
-fn opencode_candidates(program: &str, path: Option<std::ffi::OsString>, desktop: Option<PathBuf>) -> Vec<PathBuf> {
-    let mut matches = craft_anything_platform::which::which_in(program, path.clone());
+fn opencode_candidates(program: &str, matches_of: &mut impl FnMut(&str) -> Vec<PathBuf>, desktop: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut matches = matches_of(program);
     if Path::new(program).extension().is_some() {
-        matches.extend(craft_anything_platform::which::which_in("opencode", path));
+        matches.extend(matches_of("opencode"));
     }
     let mut seen = std::collections::HashSet::new();
     let mut candidates = Vec::new();
@@ -283,16 +336,23 @@ fn opencode_candidates(program: &str, path: Option<std::ffi::OsString>, desktop:
     candidates
 }
 
-/// Search `path` and an optional off-PATH `desktop` CLI for `program`, filtering out the Claude
-/// desktop app and preferring an OpenCode 2 installation over OpenCode 1.x (#1111).
+/// Search `path` and an optional off-PATH `desktop` CLI for `program`: [`pick_program`] over
+/// what `which_in` finds there.
 fn find_program_with_desktop(program: &str, path: Option<std::ffi::OsString>, desktop: Option<PathBuf>, probe_budget: Duration) -> Option<PathBuf> {
+    pick_program(program, desktop, probe_budget, |name| craft_anything_platform::which::which_in(name, path.clone()))
+}
+
+/// Which of the files `matches_of` finds for a name, or the off-PATH `desktop` CLI, is
+/// `program`: the Claude desktop app is filtered out, and an OpenCode 2 installation is preferred
+/// over OpenCode 1.x (#1111). A single lookup and a scan both pick here, by one rule.
+fn pick_program(program: &str, desktop: Option<PathBuf>, probe_budget: Duration, mut matches_of: impl FnMut(&str) -> Vec<PathBuf>) -> Option<PathBuf> {
     let bare = Path::new(program).parent().is_none_or(|p| p.as_os_str().is_empty());
     let desktop = bare.then_some(desktop).flatten();
     if is_opencode_name(program) {
-        let candidates = opencode_candidates(program, path, desktop);
+        let candidates = opencode_candidates(program, &mut matches_of, desktop);
         return pick_opencode_candidate(candidates, probe_budget);
     }
-    let matches = craft_anything_platform::which::which_in(program, path);
+    let matches = matches_of(program);
     matches.into_iter().find(|p| program != "claude" || !leads_to_claude_desktop(p)).or(desktop)
 }
 
@@ -325,7 +385,7 @@ fn probe_opencode_v2(candidate: &Path, timeout: Duration) -> Option<bool> {
         }
     }
     let (help, needed) = adapters::OpenCode.required_flags();
-    let result = verify_flags_within(&candidate.to_string_lossy(), help, needed, timeout);
+    let result = verify_flags_within(Process::new(candidate), help, needed, timeout);
     if let (Some((mtime, len)), Some(is_v2)) = (stamp, result) {
         let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.len() >= OPENCODE_PROBE_CACHE_CAP && !guard.contains_key(&key) {
@@ -381,13 +441,24 @@ fn leads_to_claude_desktop(path: &Path) -> bool {
 /// A file inside the Claude desktop app, which can't build: its older installer names the app
 /// `claude.exe` (`AnthropicClaude\claude.exe`, `AnthropicClaude\app-<version>\claude.exe`), the
 /// Store package keeps it under `WindowsApps\Claude_<version>_<arch>__<publisher>`, and on macOS
-/// it's in `Claude.app`. Only names are compared; nothing is read.
+/// it's in `Claude.app`. Claude Code's own native installer on macOS (2.1.349 and later) also
+/// keeps each version in a `claude.app`, under `versions/bundles/<version>@<hash>/` in its data
+/// folder; that one is Claude Code, not the desktop app (#3046). Only names are compared; nothing
+/// is read.
 pub(crate) fn is_claude_desktop(path: &Path) -> bool {
     path.ancestors().skip(1).take(4).any(|dir| {
         let name = dir.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         let in_store = dir.parent().and_then(Path::file_name).is_some_and(|p| p.eq_ignore_ascii_case("WindowsApps"));
-        name == "anthropicclaude" || name == "claude.app" || (in_store && name.starts_with("claude_"))
+        name == "anthropicclaude" || (name == "claude.app" && !is_claude_code_bundle(dir)) || (in_store && name.starts_with("claude_"))
     })
+}
+
+/// Whether a `claude.app` folder is one of Claude Code's own version bundles:
+/// `versions/bundles/<version>@<hash>/claude.app`. Only names are compared.
+fn is_claude_code_bundle(app: &Path) -> bool {
+    let named = |dir: Option<&Path>, want: &str| dir.and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case(want));
+    let bundles = app.parent().and_then(Path::parent);
+    named(bundles, "bundles") && named(bundles.and_then(Path::parent), "versions")
 }
 
 /// The same file in the most recently changed sibling of its missing folder, if there is one.
@@ -424,15 +495,23 @@ pub struct McpCommand {
 }
 
 impl McpCommand {
-    /// Our installed CLI (`craft-anything-cli mcp [--project <dir>] [--inbox <dir>]`). Remote runs
-    /// use the name on the remote PATH and have no local project or inbox.
-    pub fn local_or_remote(remote: bool, project: Option<PathBuf>, inbox: Option<PathBuf>) -> McpCommand {
+    /// Our installed CLI (`craft-anything-cli mcp [--project <dir>] [--inbox <dir>]`), with the
+    /// automation roots (rule 18): `read_roots` and `write_root` are the folders this run's server may
+    /// use (see [`automation_folders`]). Remote runs use the name on the remote PATH and have no local
+    /// project, inbox or targets; their roots are `.`, the remote server's own working folder, since
+    /// this computer's folders mean nothing there.
+    pub fn local_or_remote(remote: bool, project: Option<PathBuf>, inbox: Option<PathBuf>, read_roots: &[PathBuf], write_root: &Path) -> McpCommand {
         let command = if remote {
             "craft-anything-cli".to_string()
         } else {
             craft_anything_platform::self_cli_path().map(|p| p.display().to_string()).unwrap_or_else(|| "craft-anything-cli".to_string())
         };
         let mut args = vec!["mcp".to_string()];
+        if remote {
+            args.extend(automation_root_args(&[PathBuf::from(".")], Path::new(".")));
+        } else {
+            args.extend(automation_root_args(read_roots, write_root));
+        }
         if let Some(p) = project.filter(|_| !remote) {
             args.push("--project".into());
             args.push(p.display().to_string());
@@ -446,15 +525,83 @@ impl McpCommand {
     }
 }
 
+/// The `--automation-read-root` (one per folder) and `--automation-write-root` arguments.
+fn automation_root_args(read_roots: &[PathBuf], write_root: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    for root in read_roots {
+        args.extend(["--automation-read-root".to_string(), root.display().to_string()]);
+    }
+    args.extend(["--automation-write-root".to_string(), write_root.display().to_string()]);
+    args
+}
+
+/// The folders a local run's MCP server may read and write. The write root is the folder the run
+/// writes into: for a builder, the folder that holds its investigation and its inbox (the builder's
+/// project, since the inbox is beside the investigation, not inside it), else the working folder.
+/// The read roots are the write root, the project, the inbox, the working folder and the folder each
+/// shared target and a rebuild's original really is in (a link is followed first). Only folders that exist are used, since
+/// the server refuses a root that doesn't (and this never creates one). Without an existing candidate
+/// for the write root, the current folder, else the temp folder.
+fn automation_folders(spec: &CliSpec, project: Option<&Path>, inbox: Option<&Path>) -> (Vec<PathBuf>, PathBuf) {
+    let builder_project = spec.builder.as_ref().and_then(|b| b.investigation.as_deref()).and_then(Path::parent);
+    let write_root = [builder_project, project, spec.project.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok().filter(|p| p.is_dir()))
+        .unwrap_or_else(std::env::temp_dir);
+    // A target opened through a link is read where the link points, so its folder is the resolved
+    // target's. A target that doesn't exist contributes no folder: it is read from its metadata only.
+    let target_folders: Vec<PathBuf> = spec
+        .targets
+        .iter()
+        .rev()
+        .take(128)
+        .map(|t| t.path.as_path())
+        // Deep mode only: in Clean room the original stays out of reach, so its folder is no root.
+        .chain(spec.deep.then_some(spec.original.as_deref()).flatten())
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        // A directory target's folder is itself (a filesystem root has no parent to take).
+        .filter_map(|resolved| if resolved.is_dir() { Some(resolved) } else { resolved.parent().map(Path::to_path_buf) })
+        .collect();
+    let mut read_roots: Vec<PathBuf> = Vec::new();
+    for folder in [Some(write_root.as_path()), builder_project, project, inbox, spec.project.as_deref()]
+        .into_iter()
+        .flatten()
+        .chain(target_folders.iter().map(PathBuf::as_path))
+    {
+        if folder.is_dir() && !read_roots.iter().any(|r| r == folder) {
+            read_roots.push(folder.to_path_buf());
+        }
+    }
+    (read_roots, write_root)
+}
+
+/// The remedy for a helper that is missing or broken in a release build.
+const REINSTALL: &str = "Install the latest Craft Anything again: it keeps this helper next to the app. If you built the app yourself, run `cargo build -p craft-anything-cli` too.";
+
+/// The error for a build whose app has no `craft-anything-cli` beside it. The GUI-only nightly
+/// packages don't ship the helper, so reinstalling would only bring back the same nightly.
+fn missing_helper_error(nightly: bool) -> ToolError {
+    if nightly {
+        return ToolError::new(
+            ErrorCode::EngineMissing,
+            "Building isn't available in nightly builds yet: this nightly doesn't include Craft Anything's helper program (craft-anything-cli), so the builder can't start.",
+        )
+        .with_remediation("Use a release build of Craft Anything to build. On Linux, the nightly AppImage or .deb also includes the helper.");
+    }
+    ToolError::new(ErrorCode::EngineMissing, "Craft Anything's helper program (craft-anything-cli) is missing, so the builder can't start.")
+        .with_remediation(REINSTALL)
+}
+
 /// Whether the `craft-anything-cli` a builder's tool server runs from (None: there isn't one) can
 /// start. Without it Claude Code stops at its first approval with a stack trace (#91). A check
 /// that ran out of time says nothing about the program, so the build goes ahead. Stopping the
 /// build ends the check, as `ErrorCode::Cancelled`.
 pub fn cli_can_start(cli: Option<&Path>, stop: &CancelToken) -> Result<(), ToolError> {
-    const REINSTALL: &str = "Install the latest Craft Anything again: it keeps this helper next to the app. If you built the app yourself, run `cargo build -p craft-anything-cli` too.";
     let Some(cli) = cli else {
-        return Err(ToolError::new(ErrorCode::EngineMissing, "Craft Anything's helper program (craft-anything-cli) is missing, so the builder can't start.")
-            .with_remediation(REINSTALL));
+        return Err(missing_helper_error(craft_nightly::current().is_some_and(craft_nightly::Profile::is_nightly)));
     };
     let failed = |why: String| {
         ToolError::new(ErrorCode::EngineMissing, format!("Craft Anything's helper program at {} wouldn't start: {why}", cli.display()))
@@ -527,12 +674,12 @@ pub fn build_args(
     resume: Option<&str>,
     access: Access,
 ) -> Vec<String> {
-    args_for(adapter, opts, prompt, preamble, mcp, resume, access, None)
+    args_for(adapter, opts, prompt, preamble, mcp, resume, access, None, None)
 }
 
 /// [`build_args`], with the message already written to `message_file` for an adapter that
 /// [reads it there](AgentAdapter::reads_message_file).
-#[expect(clippy::too_many_arguments, reason = "build_args' inputs and the file")]
+#[expect(clippy::too_many_arguments, reason = "build_args' inputs, the message file and the run's folder")]
 fn args_for(
     adapter: &dyn AgentAdapter,
     opts: &BackendOptions,
@@ -542,13 +689,23 @@ fn args_for(
     resume: Option<&str>,
     access: Access,
     message_file: Option<&Path>,
+    run_dir: Option<&Path>,
 ) -> Vec<String> {
     // A leading dash would be read as a flag.
     let prompt = if prompt.starts_with('-') { format!(" {prompt}") } else { prompt.to_string() };
     let builder = matches!(access, Access::Build | Access::CleanRoomBuild);
     let question = matches!(access, Access::Question | Access::CleanRoomQuestion);
     let reads_checked = matches!(access, Access::CleanRoomBuild | Access::CleanRoomQuestion | Access::CleanRoomAnalyse);
-    adapter.args(&ArgsCx { options: opts, prompt: &prompt, preamble, mcp, resume, builder, reads_checked, question, message_file })
+    adapter.args(&ArgsCx { options: opts, prompt: &prompt, preamble, mcp, resume, builder, reads_checked, question, message_file, run_dir })
+}
+
+/// A builder on an API key is capped at what is left of the project's spending limit (`cap`, in
+/// cents), by an agent that takes a cap (R5.3). The cap goes first, where the saved extra arguments go.
+fn with_spending_cap(adapter: &dyn AgentAdapter, cap: Option<&std::sync::atomic::AtomicU64>, builder: bool, args: &mut Vec<String>) {
+    let cap = cap.map(|c| c.load(Ordering::SeqCst)).filter(|c| builder && *c != NO_SPENDING_CAP);
+    if let Some(extra) = cap.and_then(|cents| adapter.budget_args(cents as f64 / 100.0)) {
+        args.splice(0..0, extra);
+    }
 }
 
 /// The message written to a private file for one run, removed when the run is over.
@@ -577,6 +734,53 @@ impl Drop for MessageFile {
     }
 }
 
+/// A folder of one run's own for the files it writes — a tool server's config, an overlay carrying
+/// the chosen model — deleted when the run is over, a stopped run included. A tool server's config
+/// may hold a key inline, and copies of a key must not pile up in the temporary folder; private is
+/// not the same as gone.
+struct RunDir(PathBuf);
+
+impl RunDir {
+    /// None when the folder can't be made: the run then writes no files, as some adapters already
+    /// do without one, rather than writing them somewhere they would stay.
+    fn make() -> Option<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("craft-anything-run-{}-{n}", std::process::id()));
+        // `create_dir` refuses a path that is already there, so a folder prepared beforehand is
+        // never written through.
+        match private_dir().create(&dir) {
+            Ok(()) => Some(Self(dir)),
+            Err(e) => {
+                log::warn!("couldn't make a folder for this run's files, so it writes none: {}", dir.display());
+                let _ = e;
+                None
+            }
+        }
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        // The whole folder: an adapter writes one or two files inside it, and nothing else may.
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A builder for one run's folder, owner-only from the moment it exists.
+#[cfg(unix)]
+fn private_dir() -> std::fs::DirBuilder {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+}
+
+#[cfg(not(unix))]
+fn private_dir() -> std::fs::DirBuilder {
+    std::fs::DirBuilder::new()
+}
+
 /// What a run may do with files: a question reads only, a builder builds, anything else analyses;
 /// Deep mode or not decides whether the original is in reach (#564).
 fn access_for(builder: bool, deep: bool, question: bool) -> Access {
@@ -590,18 +794,19 @@ fn access_for(builder: bool, deep: bool, question: bool) -> Access {
     }
 }
 
-/// Whether `program`'s help mentions every required flag (10 s limit, stdin closed); `None` when
-/// the help couldn't be read (the program is missing, or too slow).
-pub fn verify_flags(program: &str, help_args: &[&str], needed: &[&str]) -> Option<bool> {
-    verify_flags_within(program, help_args, needed, Duration::from_secs(10))
+/// Whether the help of the program `proc` starts (as the adapter starts it, so a desktop app runs
+/// headless here too) mentions every required flag (10 s limit, stdin closed); `None` when the
+/// help couldn't be read (the program is missing, or too slow).
+pub fn verify_flags(proc: Process, help_args: &[&str], needed: &[&str]) -> Option<bool> {
+    verify_flags_within(proc, help_args, needed, Duration::from_secs(10))
 }
 
 /// [`verify_flags`] with a caller-chosen timeout.
-fn verify_flags_within(program: &str, help_args: &[&str], needed: &[&str], timeout: Duration) -> Option<bool> {
+fn verify_flags_within(proc: Process, help_args: &[&str], needed: &[&str], timeout: Duration) -> Option<bool> {
     if needed.is_empty() {
         return Some(true);
     }
-    match Process::new(program).args(help_args).timeout(timeout).stdout_cap(256 * 1024).run() {
+    match proc.args(help_args).timeout(timeout).stdout_cap(256 * 1024).run() {
         Ok(out) => {
             let text = format!("{}{}", out.stdout_text(), out.stderr_text());
             if needed.iter().all(|f| text.contains(f)) {
@@ -754,6 +959,16 @@ pub struct StreamParser {
     /// Claude Code said the plan's limit refused this turn: which limit (`five_hour`,
     /// `seven_day`…) and when it resets, in Unix seconds.
     pub plan_limit: Option<(String, Option<u64>)>,
+    /// This run's stream carried a token count (`input_tokens`/`output_tokens` were read from it,
+    /// zero or not). An agent that never reports one leaves it false, so its zeros mean "unknown".
+    pub usage_reported: bool,
+    /// The stream showed the agent doing something: text, a tool call or a consent request.
+    pub did_work: bool,
+    /// The stream (stdout or stderr) said something went wrong.
+    pub said_error: bool,
+    /// The stream line that ended the turn ([`Self::saw_result`]), as printed: an empty turn's log
+    /// keeps it, and not the rest of the stream, which may echo the person's message (#2431).
+    pub result_line: Option<String>,
 }
 
 fn short_tool(name: &str) -> String {
@@ -801,13 +1016,33 @@ impl StreamParser {
             session_missing: false,
             failure: None,
             plan_limit: None,
+            usage_reported: false,
+            did_work: false,
+            said_error: false,
+            result_line: None,
+        }
+    }
+
+    /// Keep what `events`, parsed from this run's output, say about the turn (see
+    /// [`StreamParser::did_work`] and [`StreamParser::said_error`]).
+    pub fn note(&mut self, events: &[AgentEvent]) {
+        for e in events {
+            match e {
+                AgentEvent::TextDelta { text } => self.did_work |= !text.trim().is_empty(),
+                AgentEvent::PlanUpdated { steps } => self.did_work |= !steps.is_empty(),
+                AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } | AgentEvent::ConsentNeeded { .. } => self.did_work = true,
+                AgentEvent::Error { .. } => self.said_error = true,
+                _ => {}
+            }
         }
     }
 
     /// Events for one output line.
     pub fn line(&mut self, line: &str) -> Vec<AgentEvent> {
         if !self.adapter.streams_json() {
-            return vec![AgentEvent::TextDelta { text: format!("{line}\n") }];
+            let events = vec![AgentEvent::TextDelta { text: format!("{line}\n") }];
+            self.note(&events);
+            return events;
         }
         let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
             // Non-JSON lines (warnings, banners) are shown as status, not answer text.
@@ -815,7 +1050,9 @@ impl StreamParser {
             return if t.is_empty() { Vec::new() } else { vec![AgentEvent::Status { text: summary_of(t) }] };
         };
         let adapter = self.adapter.clone();
-        adapter.parse(self, &v)
+        let events = adapter.parse(self, &v);
+        self.note(&events);
+        events
     }
 
     /// A tool call began (adapters call this from `parse`).
@@ -842,6 +1079,10 @@ pub struct CliSpec {
     pub project: Option<PathBuf>,
     /// The desktop's open targets, active last; the MCP child restores them before serving.
     pub targets: Vec<craft_anything_engine::target::TargetContext>,
+    /// The program or folder a rebuild reproduces, when it's on this computer. It is never opened
+    /// in the session, so it isn't in `targets`; its folder is still a read root, so the builder's
+    /// tool server can open it.
+    pub original: Option<PathBuf>,
     /// Build mode: the agent may edit files in the working folder.
     pub builder: Option<Builder>,
     /// A saved agent session to continue.
@@ -863,10 +1104,26 @@ pub struct CliSpec {
     /// The backend's stored API key, for an ACP agent that asks the host to authenticate before a
     /// session opens (Devin). None for agents that sign in some other way.
     pub key: Option<String>,
+    /// Why a saved agent key is held back (see `acp::key_lookup`), shown if the agent refuses
+    /// for want of a key.
+    pub key_notice: Option<String>,
+    /// The destination `key` was checked against (see `acp::key_lookup`), rechecked at every
+    /// ACP process start.
+    pub key_destination: Option<String>,
     /// Where Claude Code's session costs are kept, so a resumed turn's cost is what it added
     /// ([`claude_cost`]). None: a resumed turn has no cost.
     pub cost_totals: Option<PathBuf>,
+    /// A builder's ceiling for one of its own shell commands (`build.command_limit_minutes`);
+    /// Claude Code is told it. Unused without `builder`.
+    pub command_limit: std::time::Duration,
+    /// What a builder on an API key may spend in its next turn, in cents, set by the build before
+    /// each turn: an agent that takes a cap of its own (Claude Code's `--max-budget-usd`) is given it
+    /// (R5.3). [`NO_SPENDING_CAP`], or `None`, gives none.
+    pub spending_cap: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
+
+/// [`CliSpec::spending_cap`]'s value when the project has no spending limit.
+pub const NO_SPENDING_CAP: u64 = u64::MAX;
 
 /// What a building run needs besides the working folder.
 #[derive(Debug, Clone)]
@@ -880,10 +1137,12 @@ pub struct Builder {
 /// Our MCP server for `spec`, in the run's mode whatever the saved settings say; a builder's lists
 /// every tool in Deep mode.
 fn mcp_for(spec: &CliSpec, remote: bool) -> McpCommand {
-    let mut mcp = match &spec.builder {
-        Some(b) => McpCommand::local_or_remote(remote, b.investigation.clone(), Some(b.inbox.clone())),
-        None => McpCommand::local_or_remote(remote, spec.project.clone(), None),
+    let (project, inbox) = match &spec.builder {
+        Some(b) => (b.investigation.clone(), Some(b.inbox.clone())),
+        None => (spec.project.clone(), None),
     };
+    let (read_roots, write_root) = automation_folders(spec, project.as_deref(), inbox.as_deref());
+    let mut mcp = McpCommand::local_or_remote(remote, project, inbox, &read_roots, &write_root);
     mcp.args.push(if spec.deep { "--deep" } else { "--clean-room" }.into());
     if spec.deep && spec.builder.is_some() {
         mcp.args.push("--all-tools".into());
@@ -906,6 +1165,7 @@ impl CliSpec {
             beginner,
             project,
             targets: Vec::new(),
+            original: None,
             builder: None,
             resume: None,
             deep: false,
@@ -915,6 +1175,10 @@ impl CliSpec {
             adapters: AgentAdapters::built_in(),
             question: false,
             key: None,
+            key_notice: None,
+            key_destination: None,
+            command_limit: craft_anything_engine::settings::BuildSettings::default().command_limit(),
+            spending_cap: None,
         }
     }
 }
@@ -979,7 +1243,14 @@ fn acp_for(spec: &CliSpec) -> Option<AcpConversation> {
             .with_session_config(session_config)
             .with_preamble(preamble)
             .with_logs(spec.logs.clone())
-            .with_auth(auth),
+            .with_auth(auth)
+            .with_key_notice(spec.key_notice.clone())
+            .with_key_destination(
+                spec.key_destination
+                    .clone()
+                    .map(|destination| (crate::BackendEntry { config: spec.config.clone(), options: spec.options.clone() }, destination)),
+            )
+            .with_deep(spec.deep),
     )
 }
 
@@ -1036,6 +1307,8 @@ pub struct CliConversation {
     /// The last run's saved session wasn't there (see [`Conversation::session_lost`]).
     lost: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    /// The last run did nothing (see [`Conversation::last_turn_empty`]).
+    empty: Arc<AtomicBool>,
 }
 
 impl CliConversation {
@@ -1054,6 +1327,7 @@ impl CliConversation {
             verified: Arc::default(),
             lost: Arc::default(),
             failure: Arc::default(),
+            empty: Arc::default(),
         }
     }
 
@@ -1073,9 +1347,16 @@ impl CliConversation {
         }
         self.stop.reset();
         self.lost.store(false, Ordering::SeqCst);
+        self.empty.store(false, Ordering::SeqCst);
         *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let (spec, tx, stop, busy) = (self.spec.clone(), self.tx.clone(), self.stop.clone(), self.busy.clone());
-        let state = RunState { session: self.session.clone(), verified: self.verified.clone(), lost: self.lost.clone(), failure: self.failure.clone() };
+        let state = RunState {
+            session: self.session.clone(),
+            verified: self.verified.clone(),
+            lost: self.lost.clone(),
+            failure: self.failure.clone(),
+            empty: self.empty.clone(),
+        };
         let text = text.to_string();
         let spawned = std::thread::Builder::new().name("ai-cli".into()).spawn(move || {
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_cli(&spec, &text, retry, &tx, &stop, &state))).unwrap_or_else(|_| {
@@ -1096,9 +1377,20 @@ impl CliConversation {
 }
 
 /// The environment an agent program runs with: Claude Code's limits raised for a long build, and
-/// the effort it thinks with. Other agents ignore these names.
-fn agent_env(builder: bool, effort: Option<crate::model::Effort>) -> Vec<(&'static str, String)> {
-    let (tool, shell) = if builder { (24 * 3600, 8 * 3600) } else { (40 * 60, 10 * 60) };
+/// the effort it thinks with. Other agents ignore these names. Ours carries the run's mode, so our
+/// CLI the agent runs stays in Clean room unless the run is `deep`. `command_limit` is a builder's
+/// ceiling for one shell command; `None` is not a builder.
+fn agent_env(command_limit: Option<std::time::Duration>, deep: bool, effort: Option<crate::model::Effort>) -> Vec<(&'static str, String)> {
+    let builder = command_limit.is_some();
+    // A builder's background subagents may work for hours (#2428), longer than any one command.
+    let (tool, shell, background) = match command_limit {
+        Some(ceiling) => (24 * 3600, ceiling.as_secs(), 8 * 3600),
+        None => (40 * 60, 10 * 60, 10 * 60),
+    };
+    let default_shell = match command_limit {
+        Some(ceiling) => ceiling.min(craft_anything_engine::settings::COMMAND_DEFAULT_LIMIT).as_secs(),
+        None => (shell / 2).min(20 * 60),
+    };
     let ms = |secs: u64| (secs * 1000).to_string();
     vec![
         ("MCP_TOOL_TIMEOUT", ms(tool)),
@@ -1106,13 +1398,21 @@ fn agent_env(builder: bool, effort: Option<crate::model::Effort>) -> Vec<(&'stat
         ("CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT", "0".into()),
         // A builder waits for every tool result (Ghidra above all) instead of carrying on without it.
         ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", if builder { "0" } else { "120000" }.into()),
-        ("BASH_DEFAULT_TIMEOUT_MS", ms(shell / 2)),
+        // A command that names no timeout stops at 20 minutes (or the builder's ceiling, if lower);
+        // a stuck `find /` or an app left on its title screen held a builder for hours (#2429). A
+        // long build still asks for up to `shell`, the person's ceiling: the same limit
+        // `build_command_run` keeps.
+        ("BASH_DEFAULT_TIMEOUT_MS", ms(default_shell)),
         ("BASH_MAX_TIMEOUT_MS", ms(shell)),
+        // After its last turn `claude -p` waits for the background subagents it started, but stops
+        // them after 10 quiet minutes by default (#2428); a builder's may work for hours.
+        ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", ms(background)),
         // High effort for Claude Code unless chosen. An environment variable rather than
         // `--effort`: it ranks highest, and an older Claude Code that doesn't know it ignores it.
         ("CLAUDE_CODE_EFFORT_LEVEL", crate::prompt::choose_effort(effort).as_str().into()),
-        // Our own CLI, started from inside the agent, calls tools as an agent (not the person).
-        (craft_anything_engine::AGENT_ENV, "1".into()),
+        // Our own CLI, started from inside the agent, calls tools as an agent (not the person),
+        // in the run's mode.
+        (craft_anything_engine::AGENT_ENV, craft_anything_engine::agent_env_value(deep).into()),
     ]
 }
 
@@ -1131,12 +1431,13 @@ fn remote_command(program: &str, args: Vec<String>, env: &[(&'static str, String
 }
 
 /// The run's shared state: the session it continues and reports, whether the agent's flags were
-/// checked, and whether the session it was to continue was missing.
+/// checked, whether the session it was to continue was missing, and whether the run did nothing.
 struct RunState {
     session: Arc<Mutex<Option<String>>>,
     verified: Arc<Mutex<Option<bool>>>,
     lost: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<TurnFailure>>>,
+    empty: Arc<AtomicBool>,
 }
 
 /// End a turn: take the next message first, then say the turn is done (`send(done)`), since
@@ -1165,7 +1466,7 @@ const RESULT_GRACE: Duration = Duration::from_secs(5);
 /// next message; one it was asked to continue but doesn't have is forgotten and flagged in
 /// `state.lost` before the error that says so is sent.
 fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, stop: &Stop, state: &RunState) -> AgentEvent {
-    let RunState { session, verified, lost, failure } = state;
+    let RunState { session, verified, lost, failure, empty } = state;
     let name = spec.config.name.clone();
     let agent = spec.config.model.clone();
     let program = match program_of(&spec.config, &spec.options) {
@@ -1229,7 +1530,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 // a program updated in place is seen.
                 let mut v = verified.lock().unwrap_or_else(PoisonError::into_inner);
                 if *v != Some(true) {
-                    *v = verify_flags(&program, help, needed);
+                    *v = verify_flags(adapter.process(&program), help, needed);
                 }
                 *v
             }
@@ -1273,15 +1574,35 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // Kept until the run is over; over SSH the file would be on the wrong computer.
     let message_file =
         (remote.is_none() && adapter.reads_message_file()).then(|| MessageFile::write(&std::env::temp_dir(), &format!("{preamble}{text}"))).flatten();
+    // Files this run writes are kept here and removed with it, over SSH too: an adapter that writes
+    // them writes them where the agent runs, and the folder's name is what the run is given.
+    let run_dir = adapter.run_files().then(RunDir::make).flatten();
     let resume_arg = if adapter.resumes() { resume.as_deref() } else { None };
-    let args = args_for(adapter.as_ref(), &spec.options, text, &preamble, &mcp, resume_arg, access, message_file.as_ref().map(|f| f.0.as_path()));
+    let mut args = args_for(
+        adapter.as_ref(),
+        &spec.options,
+        text,
+        &preamble,
+        &mcp,
+        resume_arg,
+        access,
+        message_file.as_ref().map(|f| f.0.as_path()),
+        run_dir.as_ref().map(|d| d.0.as_path()),
+    );
+    with_spending_cap(adapter.as_ref(), spec.spending_cap.as_deref(), builder, &mut args);
+    // A message the command line can't hold is refused here, with a fix, rather than by the
+    // system with "The filename or extension is too long" (#402).
+    if let Err(e) = adapter.check_argv(&program, &args) {
+        let _ = tx.send(AgentEvent::Error { message: e.message, remediation: e.remediation, log: None });
+        return nothing_done(&name);
+    }
     let shown = FailureContext::new(&program, &args, text, remote.as_deref(), spec);
     // A builder turn may take hours and sit silent for long stretches: Ghidra's first look at a big
     // game, an engine build, or the person answering a question. Claude Code's own limits are
     // raised to match, so nothing cuts a long clone short (its defaults stop a quiet tool call at
     // 30 minutes and a background build at 10).
     let (turn, quiet) = if builder { (24 * 3600, 8 * 3600) } else { (30 * 60, 15 * 60) };
-    let mut env = agent_env(builder, spec.options.effort);
+    let mut env = agent_env(builder.then_some(spec.command_limit), spec.deep, spec.options.effort);
     let tool_env = match &remote {
         None => adapter.mcp_env(&mcp, access),
         Some(host) => adapter.remote_tool_server(host, &mcp, access),
@@ -1295,10 +1616,9 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     }
     // Here the adapter's process runs the agent in its folder (`AgentAdapter::in_folder`); on
     // another computer over SSH it's the folder chosen there, else the agent keeps its own.
-    if remote.is_some()
-        && let (Some(var), Some(dir)) = (adapter.folder_var(), spec.options.config_dir_text())
-    {
-        env.push((var, dir.to_string()));
+    // The sign-in check uses the same helper, so both read the same account.
+    if remote.is_some() {
+        env.extend(adapters::remote_folder_env(adapter.folder_var(), &spec.options));
     }
     if remote.is_some() {
         env.extend(adapter.remote_run_env());
@@ -1371,6 +1691,9 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
                 }
             }
             if p.saw_result {
+                if p.result_line.is_none() {
+                    p.result_line = Some(l.to_string());
+                }
                 let mut seen = result_seen2.lock().unwrap_or_else(PoisonError::into_inner);
                 if seen.is_none() {
                     *seen = Some(std::time::Instant::now());
@@ -1384,6 +1707,7 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
             let mut p = stderr_parser.lock().unwrap_or_else(PoisonError::into_inner);
             let adapter = p.adapter.clone();
             let events = adapter.parse_stderr(&mut p, l);
+            p.note(&events);
             if p.session_missing {
                 stderr_lost.store(true, Ordering::SeqCst);
             }
@@ -1416,18 +1740,50 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
     // genuine protocol failure (`p.failure`, handled above) and a deadline hit before any result
     // was parsed still are: this never excuses a turn that didn't finish.
     let ended_after_result = p.saw_result && matches!(result.as_ref().err().map(|e| e.code), Some(ErrorCode::Cancelled) | Some(ErrorCode::TimedOut));
+    // An adapter whose stream ends in a terminal result exited cleanly without one: the agent
+    // stopped before its turn was done, so the clean exit isn't taken as completion. Not when the
+    // person stopped it, or an error or a missing session already said why the turn ended.
+    let cut_short = result.as_ref().is_ok_and(|out| out.success)
+        && adapter.expects_terminal_result()
+        && !p.saw_result
+        && !p.said_error
+        && !p.session_missing
+        && p.failure.is_none()
+        && !failed_tools.load(Ordering::SeqCst)
+        && !stop.is_stopped();
     if p.failure.is_none() {
         let failed = match &result {
             Ok(out) if !out.success => Some(TurnFailure::process_exit(out.code)),
+            // Unexplained, and a clean exit, so it's kept as `process_exit(Some(0))` is: not retried.
+            Ok(_) if cut_short => Some(TurnFailure::new(FailureKind::Unknown)),
             Err(e) if e.code != ErrorCode::Cancelled && !ended_after_result => Some(TurnFailure::from_process(e)),
             _ => None,
         };
         *failure.lock().unwrap_or_else(PoisonError::into_inner) = failed;
     }
     let unfinished = match &result {
-        Ok(out) => !out.success,
+        Ok(out) => !out.success || cut_short,
         Err(_) => true,
     };
+    // #2431: the agent ended the turn cleanly, but its own count says it read and wrote nothing,
+    // and its stream showed no text, tool call or error. Only typed facts decide it: an agent that
+    // reports no count, a stop, a failure or a missing session never makes a turn empty.
+    let clean_end = match &result {
+        Ok(out) => out.success,
+        Err(_) => ended_after_result,
+    };
+    let did_nothing = clean_end
+        && p.usage_reported
+        && p.input_tokens == 0
+        && p.output_tokens == 0
+        && !p.did_work
+        && !p.said_error
+        && !p.session_missing
+        && p.failure.is_none()
+        && !failed_tools.load(Ordering::SeqCst)
+        && !cut_short
+        && !stop.is_stopped();
+    empty.store(did_nothing, Ordering::SeqCst);
     match result {
         // The protocol already named the required tool server. Stop the owned process without
         // replacing that useful error with the cancellation used to stop it.
@@ -1442,13 +1798,44 @@ fn run_cli(spec: &CliSpec, text: &str, retry: bool, tx: &Sender<AgentEvent>, sto
         }
         // It said why already, and there's nothing more in its output to keep.
         Ok(_) if p.session_missing => {}
-        Ok(out) if !out.success && !p.saw_result => {
+        // An agent that said nothing of why gets the exit code and the end of its output as the
+        // error. One that already sent an error (ZCode's "no model yet" with its fix) keeps it: a
+        // run takes the turn's last error, so a later generic one would hide the fix.
+        Ok(out) if !out.success && !p.saw_result && !p.said_error => {
             let _ = tx.send(shown.exit_event(&agent, &out));
         }
         Ok(out) if !out.success => {
             // The agent already said what went wrong; keep the rest for anyone looking into it.
             if let Some(path) = shown.save(&agent, Some(&out), None).0 {
                 let _ = tx.send(AgentEvent::Status { text: format!("The details are in {}", path.display()) });
+            }
+        }
+        // #2431: why an agent answers a turn with nothing isn't known, so the line that ended it
+        // (Claude Code's `result`: subtype, num_turns, result) is kept for the next report.
+        Ok(out) if did_nothing => {
+            let kept = craft_anything_platform::Output {
+                stdout: p.result_line.clone().unwrap_or_default().into_bytes(),
+                stdout_tail: Vec::new(),
+                stdout_truncated: false,
+                ..out
+            };
+            let why = "The turn ended at once: the agent's own count was 0 tokens in and 0 out, with no text, tool call or error.";
+            let (path, unsaved) = shown.save(&agent, Some(&kept), Some(why));
+            if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
+                let _ = tx.send(AgentEvent::Status { text });
+            }
+        }
+        // Its stream ended before the terminal result, with a clean exit: the turn didn't finish.
+        Ok(out) if cut_short => {
+            let _ = tx.send(AgentEvent::Error {
+                message: format!("{name} stopped without finishing the turn."),
+                remediation: Some("Try again. If it keeps happening, check the agent in a terminal first.".into()),
+                log: None,
+            });
+            let why = "The agent exited cleanly before the final result of its stream, so its turn didn't finish.";
+            let (path, unsaved) = shown.save(&agent, Some(&out), Some(why));
+            if let Some(text) = path.map(|path| format!("The details are in {}", path.display())).or(unsaved) {
+                let _ = tx.send(AgentEvent::Status { text });
             }
         }
         Ok(_) => {}
@@ -1508,6 +1895,8 @@ struct FailureContext {
     backend: String,
     cwd: Option<PathBuf>,
     logs: Option<PathBuf>,
+    /// The credential the run was given, which the log must not show.
+    known_secrets: Vec<String>,
 }
 
 impl FailureContext {
@@ -1534,6 +1923,7 @@ impl FailureContext {
             backend: spec.config.name.clone(),
             cwd: spec.project.clone().filter(|_| host.is_none()),
             logs: spec.logs.clone(),
+            known_secrets: spec.key.iter().cloned().collect(),
         }
     }
 
@@ -1565,8 +1955,9 @@ impl FailureContext {
             cwd: self.cwd.clone(),
             exit_code: out.and_then(|o| o.code),
             duration: out.map(|o| o.duration),
-            stdout: out.map(|o| o.stdout.clone()).unwrap_or_default(),
-            stderr: out.map(|o| o.stderr.clone()).unwrap_or_default(),
+            stdout: out.map(|o| crate::failure_log::kept_output(&o.stdout, &o.stdout_tail, &self.known_secrets)).unwrap_or_default(),
+            stderr: out.map(|o| crate::failure_log::kept_output(&o.stderr, &o.stderr_tail, &self.known_secrets)).unwrap_or_default(),
+            known_secrets: self.known_secrets.clone(),
         };
         match crate::failure_log::write(dir, &report) {
             Ok(path) => {
@@ -1580,11 +1971,15 @@ impl FailureContext {
         }
     }
 
-    fn exit_event(&self, agent: &str, out: &craft_anything_platform::Output) -> AgentEvent {
+    fn exit_event(&self, agent: &str, captured: &craft_anything_platform::Output) -> AgentEvent {
+        // Hidden before anything is clipped: a clip that cuts through the credential would leave a
+        // fragment of it at the start of a line, where the value itself no longer matches.
+        let out = &self.scrubbed_output(captured);
         let name = display_for(agent);
-        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&self.command));
+        let command = self.scrubbed(&self.command);
+        let plain = craft_anything_platform::process::nonzero_error_with(&name, out, Some(&command));
         let excerpt = craft_anything_platform::process::output_excerpt(&out.end_text());
-        let (message, mut remediation) = match self.ssh_failure(out) {
+        let (message, remediation) = match self.ssh_failure(out) {
             Some(f) => {
                 let host = self.host.as_deref().unwrap_or_default();
                 let said = if excerpt.is_empty() { String::new() } else { format!("\n\nssh printed:\n{excerpt}") };
@@ -1592,7 +1987,11 @@ impl FailureContext {
             }
             None => (plain.message, plain.remediation.unwrap_or_default()),
         };
-        let (log, unsaved) = self.save(agent, Some(out), Some(&message));
+        // The agent's stderr, and the command shown, can carry the credential: hide it before the
+        // event is built, since the event sink doesn't scrub.
+        let message = self.scrubbed(&message);
+        let mut remediation = self.scrubbed(&remediation);
+        let (log, unsaved) = self.save(agent, Some(captured), Some(&message));
         if let Some(u) = unsaved {
             remediation.push_str(&format!("\n\n{u}"));
         }
@@ -1605,12 +2004,26 @@ impl FailureContext {
             Some(d) => format!("{}\n{d}", e.message),
             None => e.message.clone(),
         };
+        let message = self.scrubbed(&e.message);
         let (log, unsaved) = self.save_with(agent, None, None, Some(&text));
-        let remediation = match (e.remediation, unsaved) {
+        let remediation = match (e.remediation.map(|r| self.scrubbed(&r)), unsaved) {
             (Some(r), Some(u)) => Some(format!("{r}\n\n{u}")),
             (r, u) => r.or(u),
         };
-        AgentEvent::Error { message: e.message, remediation, log }
+        AgentEvent::Error { message, remediation, log }
+    }
+
+    /// `text` with the run's credential hidden, for anything that goes into an error event.
+    fn scrubbed(&self, text: &str) -> String {
+        crate::failure_log::scrubbed(text, &self.known_secrets)
+    }
+
+    /// `out` with the run's credential hidden in each stream and its kept end, so what is read from
+    /// it (the excerpt, the diagnosis, the message) is already clean before any line is clipped.
+    fn scrubbed_output(&self, out: &craft_anything_platform::Output) -> craft_anything_platform::Output {
+        let (stdout, stdout_tail) = crate::failure_log::scrubbed_parts(&out.stdout, &out.stdout_tail, &self.known_secrets);
+        let (stderr, stderr_tail) = crate::failure_log::scrubbed_parts(&out.stderr, &out.stderr_tail, &self.known_secrets);
+        craft_anything_platform::Output { stdout, stdout_tail, stderr, stderr_tail, ..out.clone() }
     }
 }
 
@@ -1630,6 +2043,11 @@ impl Conversation for CliConversation {
     /// Set by the last run (see `run_cli`) and cleared when the next message is sent.
     fn session_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
+    }
+
+    /// Set by the last run (see `run_cli`) and cleared when the next message is sent.
+    fn last_turn_empty(&self) -> bool {
+        self.empty.load(Ordering::SeqCst)
     }
 
     /// Runs the message on a thread of its own; a message while one is running is refused with an
@@ -1686,9 +2104,13 @@ mod tests {
             enabled: true,
         };
         let chosen = |p: &Path| BackendOptions { command: Some(p.display().to_string()), ..Default::default() };
-        assert_eq!(program_of(&config(None), &chosen(&gone)).unwrap(), new.display().to_string(), "the same file in the newer build folder");
-        assert_eq!(program_of(&config(None), &chosen(&new)).unwrap(), new.display().to_string(), "a path that's there is used as it is");
-        let program = program_of(&config(None), &chosen(&gone)).unwrap();
+        // Look up with an empty search path and no desktop app, as on a machine with no agent
+        // installed: the expectations below must not depend on the developer's own (a Codex
+        // bundled with the ChatGPT app was found as "the usual name").
+        let lookup = |c: &BackendConfig, o: &BackendOptions| program_in_with_desktop(c, o, Some(std::ffi::OsString::new()), |_| None);
+        assert_eq!(lookup(&config(None), &chosen(&gone)).unwrap(), new.display().to_string(), "the same file in the newer build folder");
+        assert_eq!(lookup(&config(None), &chosen(&new)).unwrap(), new.display().to_string(), "a path that's there is used as it is");
+        let program = lookup(&config(None), &chosen(&gone)).unwrap();
         assert_eq!(replaced_program(&chosen(&gone), &program), Some(gone.display().to_string()), "the gone path is named");
         assert_eq!(replaced_program(&chosen(&new), &new.display().to_string()), None, "nothing replaced");
         assert_eq!(replaced_program(&BackendOptions::default(), "codex"), None, "nothing saved");
@@ -1696,16 +2118,16 @@ mod tests {
         assert_eq!(replaced_program(&bare, "claude"), None, "a bare name found as the same agent");
         let folder = new.parent().unwrap();
         assert_eq!(replaced_program(&chosen(folder), &new.display().to_string()), None, "a saved folder that's there isn't gone");
-        assert_eq!(program_of(&config(Some("box")), &chosen(&gone)).unwrap(), gone.display().to_string(), "another computer's path isn't checked here");
-        assert_eq!(program_of(&config(None), &BackendOptions::default()).unwrap(), "codex", "nothing chosen: the usual name");
+        assert_eq!(lookup(&config(Some("box")), &chosen(&gone)).unwrap(), gone.display().to_string(), "another computer's path isn't checked here");
+        assert_eq!(lookup(&config(None), &BackendOptions::default()).unwrap(), "codex", "nothing chosen: the usual name");
         // #467: a saved app bundle is never started; the usual name is looked up instead.
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("Codex.app");
         std::fs::create_dir_all(&bundle).unwrap();
-        assert_eq!(program_of(&config(None), &chosen(&bundle)).unwrap(), "codex", "an app bundle is not the program");
-        assert_eq!(program_of(&config(Some("box")), &chosen(&bundle)).unwrap(), bundle.display().to_string(), "another computer's path isn't checked here");
+        assert_eq!(lookup(&config(None), &chosen(&bundle)).unwrap(), "codex", "an app bundle is not the program");
+        assert_eq!(lookup(&config(Some("box")), &chosen(&bundle)).unwrap(), bundle.display().to_string(), "another computer's path isn't checked here");
         let bare = BackendOptions { command: Some("my-codex".into()), ..Default::default() };
-        assert_eq!(program_of(&config(None), &bare).unwrap(), "my-codex", "a bare name is left to PATH");
+        assert_eq!(lookup(&config(None), &bare).unwrap(), "my-codex", "a bare name is left to PATH");
     }
 
     /// The Claude desktop app's older installer names its app `claude.exe`; with its folder on
@@ -1717,11 +2139,23 @@ mod tests {
             r"C:\Users\x\AppData\Local\AnthropicClaude\app-0.10.0\claude.exe",
             r"C:\Program Files\WindowsApps\Claude_4.4212.0.0_x64__pzs8sxrjxfjjc\app\Claude.exe",
             "/Applications/Claude.app/Contents/MacOS/Claude",
+            "/Users/x/Applications/Claude.app/Contents/MacOS/Claude",
+            // A `bundles` folder alone, or a `versions` folder alone, isn't Claude Code's layout.
+            "/Users/x/bundles/1.0@abc/Claude.app/Contents/MacOS/Claude",
+            "/Users/x/versions/1.0@abc/Claude.app/Contents/MacOS/Claude",
         ] {
             let app = PathBuf::from(app.replace('\\', std::path::MAIN_SEPARATOR_STR));
             assert!(is_claude_desktop(&app), "{}", app.display());
         }
-        for cli in [r"C:\Users\x\.local\bin\claude.exe", r"C:\Users\x\AppData\Roaming\npm\claude.cmd", "/Users/x/.claude/local/claude"] {
+        for cli in [
+            r"C:\Users\x\.local\bin\claude.exe",
+            r"C:\Users\x\AppData\Roaming\npm\claude.cmd",
+            "/Users/x/.claude/local/claude",
+            // Claude Code's native installer on macOS since 2.1.349 (#3046), with the full-width
+            // at sign its folder names use.
+            "/Users/x/.local/share/claude/versions/bundles/2.1.352\u{FF20}0123abcd/claude.app/Contents/MacOS/claude",
+            "/Users/x/.local/share/claude/versions/bundles/2.1.352@0123abcd/claude.app/Contents/MacOS/claude",
+        ] {
             let cli = PathBuf::from(cli.replace('\\', std::path::MAIN_SEPARATOR_STR));
             assert!(!is_claude_desktop(&cli), "{}", cli.display());
         }
@@ -1807,6 +2241,41 @@ mod tests {
         assert_eq!(find_program_in("codex", path(&[app_dir])), Some(other));
     }
 
+    /// #3046: Claude Code's native installer on macOS links `~/.local/bin/claude` to a version
+    /// file that links on into `versions/bundles/<version>@<hash>/claude.app/Contents/MacOS/claude`.
+    /// Following the links must find Claude Code, not the desktop app.
+    #[cfg(unix)]
+    #[test]
+    fn claude_codes_own_app_bundle_is_claude_code() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("share").join("claude").join("versions");
+        let real = data.join("bundles").join("2.1.352\u{FF20}0123abcd").join("claude.app").join("Contents").join("MacOS").join("claude");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, b"").unwrap();
+        std::fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let version = data.join("2.1.352");
+        std::os::unix::fs::symlink(&real, &version).unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let link = bin.join("claude");
+        std::os::unix::fs::symlink(&version, &link).unwrap();
+
+        assert!(!leads_to_claude_desktop(&link), "{}", link.display());
+        assert_eq!(find_program_in("claude", std::env::join_paths([&bin]).ok()), Some(link.clone()));
+        let claude = BackendConfig {
+            name: "Claude Code".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "claude-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        let path = || std::env::join_paths([&bin]).ok();
+        assert_eq!(program_in_with_desktop(&claude, &BackendOptions::default(), path(), |_| None).unwrap(), "claude", "the name starts Claude Code");
+        let saved = BackendOptions { command: Some(link.display().to_string()), ..Default::default() };
+        assert_eq!(program_in_with_desktop(&claude, &saved, path(), |_| None).unwrap(), link.display().to_string(), "a saved path to it is kept");
+    }
+
     /// #1111: when an OpenCode 1.x binary comes first on PATH and an OpenCode 2.x binary is later
     /// on PATH (or in the desktop app's CLI folder), skip 1.x and pick the 2.x program; when only
     /// 1.x is present, keep returning it so the run shows the clear 1.x refusal instead of
@@ -1866,6 +2335,8 @@ mod tests {
 
         // PATH has 1.x before 2.x: discovery and execution both pick 2.x.
         assert_eq!(find_program_in("opencode", path(&[&v1_dir, &v2_dir])), Some(v2.clone()), "detection skips v1 for v2");
+        let mut lookup = craft_anything_platform::which::Lookup::new(path(&[&v1_dir, &v2_dir]));
+        assert_eq!(find_program_scan("opencode", &mut lookup, OPENCODE_PROBE_BUDGET), Some(v2.clone()), "a scan skips v1 for v2 too");
         assert_eq!(
             program_in_with_desktop(&opencode, &none, path(&[&v1_dir, &v2_dir]), no_desktop).unwrap(),
             v2.display().to_string(),
@@ -1987,7 +2458,8 @@ mod tests {
                 bat_v2.display().to_string(),
                 "saved opencode.cmd expands PATHEXT to find v2 under another extension"
             );
-            let collected = opencode_candidates("opencode.cmd", path(&[&cmd_v1_dir, &exe_v2_dir]), None);
+            let ext_path = path(&[&cmd_v1_dir, &exe_v2_dir]);
+            let collected = opencode_candidates("opencode.cmd", &mut |name| craft_anything_platform::which::which_in(name, ext_path.clone()), None);
             assert_eq!(collected, vec![cmd_v1.clone(), exe_v2.clone()], "saved opencode.cmd collects later opencode.exe");
             let picked = pick_opencode_candidate_with(collected, OPENCODE_PROBE_BUDGET, std::time::Instant::now, |p, _| Some(p == exe_v2));
             assert_eq!(picked, Some(exe_v2), "saved opencode.cmd picks v2 opencode.exe");
@@ -2080,7 +2552,8 @@ mod tests {
         let event =
             |status: &str| json!({"type":"rate_limit_event","rate_limit_info":{"status":status,"resetsAt":4_102_444_800u64,"rateLimitType":"seven_day"}});
         let mut p = StreamParser::new(adapter_for("claude-code"));
-        assert!(p.line(&event("rejected").to_string()).is_empty(), "nothing to show by itself");
+        let said = p.line(&event("rejected").to_string());
+        assert!(matches!(said.as_slice(), [AgentEvent::PlanUsage { .. }]), "only the window's figures by itself (#941): {said:?}");
         let events = p.line(&error.to_string());
         assert_eq!(p.failure, Some(TurnFailure::new(FailureKind::UsageLimit)));
         assert!(!p.failure.unwrap().retryable());
@@ -2097,6 +2570,64 @@ mod tests {
         p.line(&event("allowed").to_string());
         p.line(&error.to_string());
         assert_eq!(p.failure, Some(TurnFailure::new(FailureKind::RateLimited)));
+    }
+
+    /// #941: a `rate_limit_info` of an unexpected shape gives what it can and never fails: a field
+    /// of the wrong type or out of range is left out, an unknown status is unknown, and a window
+    /// named only in `unifiedWindows` is still read.
+    #[test]
+    fn claude_limit_windows_take_only_what_is_well_formed() {
+        use craft_anything_engine::workspace::LimitStatus;
+        let mut info = json!({
+            "status": "throttled",
+            "rateLimitType": "five_hour",
+            "utilization": "high",
+            "resetsAt": -5,
+            "unifiedWindows": {"seven_day": {"utilization": -1.0, "resetsAt": 7, "status": "rejected"}, "bad": 3}
+        });
+        info["unifiedWindows"]["x".repeat(65)] = json!({"utilization": 0.5, "resetsAt": 1});
+        let windows = adapters::claude_limit_windows(&info);
+        let names: Vec<_> = windows.iter().map(|w| w.window.as_str()).collect();
+        assert_eq!(names, ["five_hour", "seven_day"]);
+        assert_eq!((windows[0].status, windows[0].used, windows[0].resets_at), (LimitStatus::Unknown, None, None));
+        assert_eq!((windows[1].status, windows[1].used, windows[1].resets_at), (LimitStatus::Rejected, None, Some(7)));
+        assert!(adapters::claude_limit_windows(&json!({"status": "allowed"})).is_empty(), "no window named, nothing to keep");
+        assert!(adapters::claude_limit_windows(&json!("not an object")).is_empty());
+    }
+
+    /// #941 review: a unified window with no name is left out as a top-level one is; a top-level
+    /// status it can't read keeps the status the unified window gave, as its figures do; and a
+    /// full set of unified windows gives way to the top-level one instead of returning more than
+    /// the engine keeps.
+    #[test]
+    fn claude_limit_windows_merge_the_top_level_window_into_the_unified_ones() {
+        use craft_anything_engine::workspace::{LimitStatus, MAX_LIMIT_WINDOWS};
+        let info = json!({"rateLimitType": "", "unifiedWindows": {"": {"utilization": 0.5}, "five_hour": {"utilization": 0.1}}});
+        let names: Vec<_> = adapters::claude_limit_windows(&info).into_iter().map(|w| w.window).collect();
+        assert_eq!(names, ["five_hour"], "no window is named \"\"");
+
+        let unified = json!({"seven_day": {"utilization": 0.7, "resetsAt": 9, "status": "allowed_warning"}});
+        for status in [None, Some(json!(3)), Some(json!("throttled"))] {
+            let mut info = json!({"rateLimitType": "seven_day", "unifiedWindows": unified.clone()});
+            if let Some(s) = &status {
+                info["status"] = s.clone();
+            }
+            let windows = adapters::claude_limit_windows(&info);
+            assert_eq!((windows.len(), windows[0].status, windows[0].used, windows[0].resets_at), (1, LimitStatus::Warning, Some(0.7), Some(9)), "{status:?}");
+        }
+        let info = json!({"rateLimitType": "seven_day", "status": "rejected", "unifiedWindows": unified});
+        assert_eq!(adapters::claude_limit_windows(&info)[0].status, LimitStatus::Rejected, "a status it gives still wins");
+
+        let mut info = json!({"rateLimitType": "five_hour", "status": "rejected", "utilization": 1.0, "unifiedWindows": {}});
+        for i in 0..MAX_LIMIT_WINDOWS + 2 {
+            info["unifiedWindows"][format!("w{i}")] = json!({"utilization": 0.1});
+        }
+        let windows = adapters::claude_limit_windows(&info);
+        assert_eq!(windows.len(), MAX_LIMIT_WINDOWS);
+        assert_eq!((windows[0].window.as_str(), windows[0].status), ("five_hour", LimitStatus::Rejected), "the window the event is about is kept, first");
+        // Every window survives being recorded: none is dropped by the record's own cap.
+        let plan = craft_anything_engine::workspace::PlanUsage::record(None, "Claude Code", &windows, 1);
+        assert_eq!(plan.windows, windows);
     }
 
     #[test]
@@ -2164,13 +2695,27 @@ mod tests {
     /// Code's raised limits) go in the remote command itself.
     #[test]
     fn an_agent_over_ssh_gets_its_effort_on_the_other_computer() {
-        let env = agent_env(true, Some(crate::model::Effort::Max));
+        let env = agent_env(Some(std::time::Duration::from_secs(7200)), false, Some(crate::model::Effort::Max));
         assert!(env.contains(&("CLAUDE_CODE_EFFORT_LEVEL", "max".to_string())));
         assert!(env.contains(&("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0".to_string())));
         let line = remote_command("claude", vec!["-p".into(), "it's".into()], &env);
         assert!(line.starts_with("env ") && line.contains(" CLAUDE_CODE_EFFORT_LEVEL=max ") && line.ends_with(" claude -p 'it'\\''s'"), "{line}");
         assert_eq!(crate::ssh::ssh_line_args("box", line.clone()).pop(), Some(line));
-        assert!(agent_env(false, None).contains(&("CLAUDE_CODE_EFFORT_LEVEL", "high".to_string())), "high unless chosen");
+        assert!(agent_env(None, false, None).contains(&("CLAUDE_CODE_EFFORT_LEVEL", "high".to_string())), "high unless chosen");
+    }
+
+    /// #2429: Claude Code's shell is held to the person's command ceiling, as `build_command_run`
+    /// is. A ceiling under 20 minutes lowers the default too; a higher one lets a command ask for more.
+    #[test]
+    fn a_builders_shell_follows_the_command_ceiling() {
+        let limits = |minutes: u64| {
+            let env = agent_env(Some(std::time::Duration::from_secs(minutes * 60)), false, None);
+            let ms = |name: &str| env.iter().find(|(n, _)| *n == name).and_then(|(_, v)| v.parse::<u64>().ok()).unwrap();
+            (ms("BASH_DEFAULT_TIMEOUT_MS"), ms("BASH_MAX_TIMEOUT_MS"))
+        };
+        let (default, max) = limits(10);
+        assert!(default <= max && max == 10 * 60 * 1000, "{default} {max}");
+        assert!(limits(240).1 > limits(120).1, "raising the ceiling raises the most a command may ask for");
     }
 
     /// A folder under `~/` is in the other computer's home: its shell expands it, which it won't
@@ -2330,6 +2875,23 @@ mod tests {
         assert_eq!(desktop_cli("codex", Some(d.path())), None, "only the agents listed");
     }
 
+    /// #1781: ZCode's program is its desktop app, found only when its headless runtime is there.
+    #[test]
+    fn zcode_is_found_only_with_its_headless_runtime() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, exe, needs) = IN_DESKTOP_APP.iter().find(|(id, _, _)| *id == "zcode").copied().unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), None, "not installed");
+        let app = d.path().join(exe);
+        std::fs::create_dir_all(app.parent().unwrap()).unwrap();
+        std::fs::write(&app, b"").unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), None, "an app without zcode.cjs has no headless mode");
+        let runtime = d.path().join(needs.unwrap());
+        std::fs::create_dir_all(runtime.parent().unwrap()).unwrap();
+        std::fs::write(&runtime, b"").unwrap();
+        assert_eq!(desktop_cli("zcode", Some(d.path())), Some(app));
+        assert_eq!(desktop_cli("zcode", None), None, "not Windows");
+    }
+
     const UNFINISHED_CHILD_ENV: &str = "CRAFT_ANYTHING_TEST_UNFINISHED_CHILD";
 
     /// The stand-in agent of `a_stopped_turn_discards_its_session`: it names its session in
@@ -2485,7 +3047,7 @@ mod tests {
         let pos = |f: &str| a.iter().position(|x| x == f).unwrap();
         assert_eq!(a[pos("--output-format") + 1], "stream-json");
         assert!(a.contains(&"--verbose".to_string()));
-        assert_eq!(a[pos("--tools") + 1], "", "built-in tools are opt-in");
+        assert_eq!(a[pos("--tools") + 1], "ToolSearch", "built-in tools are opt-in; ToolSearch only defers our tools' schemas");
         for access in [Access::Build, Access::CleanRoomBuild] {
             let builder = build_args(adapter_for("claude-code").as_ref(), &BackendOptions::default(), "build it", "PRE", &mcp(), None, access);
             let builder_pos = builder.iter().position(|x| x == "--tools").unwrap();
@@ -2494,6 +3056,11 @@ mod tests {
             assert!(tools.split(',').any(|tool| tool == "Write"), "{access:?}: {tools}");
             // #1105: a Deep builder can start subagents; Clean room keeps them out.
             assert_eq!(tools.split(',').any(|tool| tool == "Agent"), access == Access::Build, "{access:?}: {tools}");
+            // Without ToolSearch, Claude Code puts every MCP tool's schema into every turn.
+            assert!(tools.split(',').any(|tool| tool == "ToolSearch"), "{access:?}: {tools}");
+            // #2428: and is told how to wait for them, which a builder without them isn't.
+            let prompt = &builder[builder.iter().position(|x| x == "--append-system-prompt").unwrap() + 1];
+            assert_eq!(prompt.starts_with("PRE") && prompt.contains("notification"), access == Access::Build, "{access:?}: {prompt}");
         }
         assert_eq!(a[pos("--resume") + 1], "sess-1");
         assert_eq!(a[pos("--allowedTools") + 1], "mcp__craft-anything__*");
@@ -2629,6 +3196,16 @@ mod tests {
         assert!(a.contains(&"mcp_servers.craft-anything.tools.rebuild_start.approval_mode=\"approve\"".to_string()));
         assert!(a.contains(&"mcp_servers.craft-anything.tools.assets_image_generate.approval_mode=\"approve\"".to_string()), "#1464");
         assert!(!a.iter().any(|x| x.contains("default_tools_approval_mode")));
+        // #2854, #1867: only builders get the checklist and their build commands (which still ask
+        // the person through our own approval); no blanket tool approval.
+        for access in [Access::Analyse, Access::Question, Access::Build, Access::CleanRoomBuild] {
+            let args = build_args(adapter_for("codex").as_ref(), &BackendOptions::default(), "q", "P:", &mcp(), None, access);
+            for tool in ["build_checklist", "build_command_run"] {
+                let approved = args.iter().any(|arg| *arg == format!("mcp_servers.craft-anything.tools.{tool}.approval_mode=\"approve\""));
+                assert_eq!(approved, matches!(access, Access::Build | Access::CleanRoomBuild), "{tool} {access:?}");
+            }
+            assert!(!args.iter().any(|arg| arg.contains("default_tools_approval_mode") || arg.contains("tools.build_file_write.approval_mode")));
+        }
         let g = build_args(adapter_for("gemini-cli").as_ref(), &BackendOptions::default(), "q", "", &mcp(), None, Access::Analyse);
         assert!(g.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
         let o = BackendOptions { args: vec!["run".into()], ..Default::default() };
@@ -2686,6 +3263,26 @@ mod tests {
         assert_eq!(&a[a.len() - 2..], &["-p".to_string(), String::new()]);
         assert!(a.windows(2).any(|w| w[0] == "-m" && w[1] == "gemini-2.5-pro"));
         assert!(a.windows(2).any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
+    }
+
+    /// R5.3: a builder on an API key with a spending limit is given what is left of it as Claude
+    /// Code's cap; with no limit, outside a build, or on an agent that takes no cap, nothing is added.
+    #[test]
+    fn claude_code_is_capped_only_when_a_builder_on_a_key_has_a_limit() {
+        use std::sync::atomic::AtomicU64;
+        let args = |agent: &str, cap: Option<u64>, builder: bool| {
+            let cell = cap.map(AtomicU64::new);
+            let mut a = vec!["-p".to_string()];
+            with_spending_cap(adapter_for(agent).as_ref(), cell.as_ref(), builder, &mut a);
+            a
+        };
+        let capped = args("claude-code", Some(512), true);
+        let at = capped.iter().position(|a| a == "--max-budget-usd").expect("capped");
+        assert_eq!(capped.get(at + 1).map(String::as_str), Some("5.12"));
+        assert!(!args("claude-code", Some(NO_SPENDING_CAP), true).contains(&"--max-budget-usd".to_string()), "no limit");
+        assert!(!args("claude-code", None, true).contains(&"--max-budget-usd".to_string()), "not on a key");
+        assert!(!args("claude-code", Some(512), false).contains(&"--max-budget-usd".to_string()), "not a build");
+        assert_eq!(args("codex", Some(512), true), ["-p"], "an agent with no cap of its own");
     }
 
     #[test]
@@ -2775,6 +3372,25 @@ mod tests {
         assert!(help.contains("exec request failed on channel 0"), "{help}");
     }
 
+    /// The log is where to look once the error on screen isn't enough, and the reason a long run
+    /// stopped is in the last lines it printed. A line is only broken up where some of it is gone.
+    #[test]
+    fn a_failure_log_holds_the_end_of_an_output_longer_than_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let full = format!("{}\nthe last event\n", "x".repeat(craft_anything_platform::process::TAIL_KEEP));
+        let out = craft_anything_platform::Output {
+            stdout: b"the first event".to_vec(),
+            stdout_tail: full.into_bytes(),
+            ..failed_with_tail(1, "a warning\nwhy it", " stopped\n")
+        };
+        let log = context(None, Some(dir.path().to_path_buf())).save("claude-code", Some(&out), None).0.unwrap();
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.contains("a warning\nwhy it stopped\n"), "nothing is missing from the errors:\n{text}");
+        let line_of = |said: &str| text.lines().position(|l| l.contains(said)).unwrap_or_else(|| panic!("no {said:?} in the log"));
+        assert!(line_of("the first event") + 1 < line_of("xxx"), "the gap is marked between them");
+        assert!(line_of("xxx") < line_of("the last event"));
+    }
+
     #[test]
     fn a_failed_local_run_shows_its_output_and_command() {
         let dir = tempfile::tempdir().unwrap();
@@ -2784,6 +3400,61 @@ mod tests {
         assert!(message.contains("exit code 3: real reason"), "{message}");
         assert!(help.contains("first\nreal reason") && help.contains("claude -p '[your message, 24 characters]' --verbose"), "{help}");
         assert!(log.is_some());
+    }
+
+    /// What the agent printed can carry the credential it was given. The message and the fix shown
+    /// must not, and the rest of what it said must survive.
+    #[test]
+    fn an_exit_event_hides_the_credential_the_agent_printed() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = format!("claude -p {SECRET} --verbose");
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\nreal reason {SECRET} here\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("exit code 3") && message.contains("real reason"), "{message}");
+        assert!(help.contains("first") && help.contains("here"), "{help}");
+    }
+
+    /// An error from a tool can name the credential too; the message and fix shown are scrubbed,
+    /// and ordinary text in them is kept.
+    #[test]
+    fn an_error_event_hides_the_credential_it_names() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        let mut e = ToolError::invalid(format!("The provider rejected {SECRET} as expired"));
+        e.remediation = Some(format!("Check {SECRET} in settings, then try again"));
+        let AgentEvent::Error { message, remediation, .. } = c.error_event("claude-code", e) else { panic!("not an error") };
+        let help = remediation.unwrap();
+        assert!(!message.contains(SECRET) && !help.contains(SECRET), "{message} / {help}");
+        assert!(message.contains("as expired"), "{message}");
+        assert!(help.contains("in settings, then try again"), "{help}");
+    }
+
+    /// A line too long to show whole is clipped to its last characters. Here the clip falls inside
+    /// the credential, so the piece after the cut is left; no piece of the credential may reach the
+    /// message or the fix shown, and the text after the credential is kept. The value is synthetic.
+    #[test]
+    fn a_credential_split_by_the_line_clip_is_not_shown_in_the_error() {
+        const SECRET: &str = "sk-SYNTH-KEY-0123456789";
+        let mut c = context(None, None);
+        c.known_secrets = vec![SECRET.into()];
+        c.command = "claude --verbose".into();
+        let line = format!("{SECRET}{}real reason", " ".repeat(280));
+        let ev = c.exit_event("claude-code", &failed(3, &format!("first\n{line}\n")));
+        let AgentEvent::Error { message, remediation, .. } = ev else { panic!("not an error") };
+        let help = remediation.unwrap();
+        for start in 1..SECRET.len() {
+            let fragment = &SECRET[start..];
+            if fragment.len() < 6 {
+                continue;
+            }
+            assert!(!message.contains(fragment) && !help.contains(fragment), "{fragment} was shown: {message} / {help}");
+        }
+        assert!(message.contains("real reason") && help.contains("real reason"), "the text after the credential was lost: {message} / {help}");
     }
 
     #[test]
@@ -2837,13 +3508,20 @@ mod tests {
         let settings: serde_json::Value = serde_json::from_str(&b[b.iter().position(|x| x == "--settings").unwrap() + 1]).unwrap();
         let hook = &settings["hooks"]["PostToolUse"][0];
         assert_eq!(hook["matcher"], "*");
-        assert_eq!(hook["hooks"][0]["command"], "\"/opt/ca/craft-anything-cli\" builder-notes \"C:/p/inbox/notes\"");
+        assert_eq!(hook["hooks"][0]["command"], "/opt/ca/craft-anything-cli");
+        assert_eq!(hook["hooks"][0]["args"], serde_json::json!(["builder-notes", r"C:\p\inbox\notes"]));
+        let odd = adapters::notes_hook_settings("/opt/ca/cli", Path::new("/p/$(x)`y`\"z'; w/notes"));
+        let odd: serde_json::Value = serde_json::from_str(&odd).unwrap();
+        assert_eq!(odd["hooks"]["PostToolUse"][0]["hooks"][0]["args"][1], "/p/$(x)`y`\"z'; w/notes");
         let no_hook = build_args(adapter_for("claude-code").as_ref(), &BackendOptions::default(), "q", "PRE", &local, None, Access::Analyse);
         assert!(!no_hook.contains(&"--settings".to_string()));
-        assert!(McpCommand::local_or_remote(true, None, Some(PathBuf::from("/p/inbox"))).notes.is_none(), "a remote builder can't reach this computer's files");
-        let m = McpCommand::local_or_remote(false, Some("/p/inv.cany".into()), Some("/p/inbox".into()));
+        assert!(
+            McpCommand::local_or_remote(true, None, Some(PathBuf::from("/p/inbox")), &[], Path::new("/p")).notes.is_none(),
+            "a remote builder can't reach this computer's files"
+        );
+        let m = McpCommand::local_or_remote(false, Some("/p/inv.cany".into()), Some("/p/inbox".into()), &[PathBuf::from("/p")], Path::new("/p"));
         assert!(m.args.windows(2).any(|w| w[0] == "--inbox" && w[1] == "/p/inbox"));
-        assert!(!McpCommand::local_or_remote(true, None, Some("/p/inbox".into())).args.contains(&"--inbox".to_string()));
+        assert!(!McpCommand::local_or_remote(true, None, Some("/p/inbox".into()), &[], Path::new("/p")).args.contains(&"--inbox".to_string()));
     }
 
     /// #564: in Clean room a chat's reads aren't left to Claude Code's defaults. Its own file, shell
@@ -2887,7 +3565,7 @@ mod tests {
     #[test]
     fn a_clean_room_acp_chat_refuses_the_agents_own_actions() {
         let approve = acp::clean_room_chat_approver();
-        for tool in ["Read", "Write", "Bash", "WebFetch"] {
+        for tool in ["Read", "Write", "Bash", "Cmd", "Shell", "WebFetch"] {
             assert!(!approve(tool, &serde_json::json!({"file_path": "/original/secret.txt"})), "{tool}");
         }
         assert!(approve("TodoWrite", &serde_json::Value::Null));
@@ -2943,6 +3621,99 @@ mod tests {
         // A chat's server runs in the chat's mode too, whatever was saved.
         assert!(args(true, false).contains(&"--deep".to_string()) && !args(true, false).contains(&"--all-tools".to_string()));
         assert!(args(false, false).contains(&"--clean-room".to_string()));
+    }
+
+    /// A local builder's server gets the folders it needs as roots: the workspace (its write root),
+    /// the investigation, the inbox once it exists, the working folder and each shared target's folder.
+    /// A folder that doesn't exist yet is left out, so the server doesn't refuse to start.
+    #[test]
+    fn a_local_builder_gets_the_folders_it_needs_as_roots() {
+        use craft_anything_engine::{TargetKind, target::TargetContext};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let investigation = ws.join("investigation.cany");
+        let app = ws.join("app");
+        let inbox = ws.join("inbox");
+        let shared = dir.path().join("shared");
+        for folder in [&investigation, &app, &shared] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(shared.join("target.bin"), b"x").unwrap();
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(app.clone()));
+        spec.builder = Some(Builder { investigation: Some(investigation.clone()), inbox: inbox.clone() });
+        spec.targets = vec![TargetContext { path: shared.join("target.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
+        let m = mcp_for(&spec, false);
+        let values = |flag: &str| -> Vec<PathBuf> { m.args.windows(2).filter(|w| w[0] == flag).map(|w| PathBuf::from(&w[1])).collect() };
+        assert_eq!(values("--automation-write-root"), vec![ws.clone()], "{:?}", m.args);
+        let reads = values("--automation-read-root");
+        // The shared folder's root is canonicalised (the `\\?\` form on Windows), so look for
+        // that spelling rather than the one the folder was written with.
+        let real_shared = std::fs::canonicalize(&shared).unwrap();
+        for folder in [&ws, &investigation, &app, &real_shared] {
+            assert!(reads.contains(folder), "{folder:?} is a read root: {reads:?}");
+        }
+        assert!(!reads.contains(&inbox), "the inbox doesn't exist yet, so it isn't a root: {reads:?}");
+        assert!(reads.iter().all(|r| r.is_dir()), "every root exists: {reads:?}");
+        assert!(m.args.windows(2).any(|w| w[0] == "--project" && w[1] == investigation.display().to_string()));
+    }
+
+    /// A rebuild's original isn't open in the session, so it isn't a shared target; its folder is
+    /// still a read root, or the builder's tool server refuses to open the program it rebuilds.
+    #[test]
+    fn a_rebuilds_original_is_inside_the_read_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let investigation = ws.join("investigation.cany");
+        let elsewhere = dir.path().join("elsewhere");
+        for folder in [&investigation, &elsewhere] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let original = elsewhere.join("program.exe");
+        std::fs::write(&original, b"MZ").unwrap();
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(ws.clone()));
+        spec.builder = Some(Builder { investigation: Some(investigation), inbox: ws.join("inbox") });
+        spec.original = Some(original.clone());
+        spec.deep = true;
+        let reads_of = |spec: &CliSpec| -> Vec<PathBuf> {
+            mcp_for(spec, false).args.windows(2).filter(|w| w[0] == "--automation-read-root").map(|w| PathBuf::from(&w[1])).collect()
+        };
+        let real = std::fs::canonicalize(&original).unwrap();
+        let reads = reads_of(&spec);
+        assert!(reads.iter().any(|r| real.starts_with(r) && !ws.starts_with(r)), "the original's own folder is a root: {reads:?}");
+        // Clean room keeps the original out of reach: its folder is not a root there.
+        spec.deep = false;
+        let reads = reads_of(&spec);
+        assert!(!reads.iter().any(|r| real.starts_with(r) && !ws.starts_with(r)), "no root reaches the original in Clean room: {reads:?}");
+    }
+
+    /// A shared target opened through a link is read where the file really is: the server's startup
+    /// resolves the target, so the link's folder as a root would leave the target outside the roots.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_through_a_symlink_gets_the_folder_it_really_is_in_as_a_root() {
+        use craft_anything_engine::{TargetKind, target::TargetContext};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let real = dir.path().join("real");
+        let links = dir.path().join("links");
+        for folder in [&ws, &real, &links] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(real.join("target.bin"), b"x").unwrap();
+        std::os::unix::fs::symlink(real.join("target.bin"), links.join("target.bin")).unwrap();
+        let config =
+            BackendConfig { name: "Local".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let mut spec = CliSpec::new(config, BackendOptions::default(), false, Some(ws.clone()));
+        spec.targets = vec![TargetContext { path: links.join("target.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
+        let m = mcp_for(&spec, false);
+        let reads: Vec<PathBuf> = m.args.windows(2).filter(|w| w[0] == "--automation-read-root").map(|w| PathBuf::from(&w[1])).collect();
+        let real = std::fs::canonicalize(&real).unwrap();
+        assert!(reads.contains(&real), "the target's resolved folder is a read root: {reads:?}");
+        assert!(!reads.contains(&links), "the link's folder is not: {reads:?}");
     }
 
     #[test]
@@ -3250,7 +4021,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("claude");
         let reply = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"read %s bytes"}]}}\n"#;
-        std::fs::write(&program, format!("#!/bin/sh\nn=$(wc -c)\nprintf '{reply}' $n\n")).unwrap();
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
+        std::fs::write(&program, format!("#!/bin/sh\nn=$(wc -c)\nprintf '{reply}' $n\necho '{result}'\n")).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config =
             BackendConfig { name: "Claude".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
@@ -3703,6 +4475,103 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         }
     }
 
+    /// A stand-in agent that reads its message and prints `lines` (one echo each), then exits.
+    #[cfg(unix)]
+    fn printing_agent(dir: &std::path::Path, tail: &str, lines: &[&str]) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("agent");
+        let body: String = lines.iter().map(|line| format!("echo '{line}'\n")).collect();
+        std::fs::write(&program, format!("#!/bin/sh\ncat >/dev/null\n{body}{tail}")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    /// One turn of a stand-in agent named `model` (the adapter it gets): its events and the typed failure.
+    #[cfg(unix)]
+    fn one_agent_turn(model: &str, program: &std::path::Path, text: &str) -> (Vec<AgentEvent>, Option<TurnFailure>) {
+        let config = BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("P:".into());
+        let mut c = CliConversation::new(spec);
+        let events = one_turn(&mut c, text);
+        (events, c.last_failure())
+    }
+
+    #[cfg(unix)]
+    const CLAUDE_TEXT: &str = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Half"}]}}"#;
+    #[cfg(unix)]
+    const CLAUDE_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":1}"#;
+
+    /// A stream that ends before its terminal result, with a clean exit, didn't finish the turn: the
+    /// text it had said stays, and the turn fails without a retry (its ending is unexplained).
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_that_exits_cleanly_before_its_result_fails_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &[CLAUDE_TEXT]);
+        let (events, failure) = one_agent_turn("claude-code", &program, "go");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "Half")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("without finishing the turn"))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
+        assert_eq!(failure, Some(TurnFailure::new(FailureKind::Unknown)));
+    }
+
+    /// The same stream with its terminal result is a finished turn: no error, no failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_stream_with_its_terminal_result_completes_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &[CLAUDE_TEXT, CLAUDE_RESULT]);
+        let (events, failure) = one_agent_turn("claude-code", &program, "go");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
+        assert_eq!(failure, None);
+    }
+
+    /// Plain-text agents have no terminal event: a clean exit is their completion.
+    #[cfg(unix)]
+    #[test]
+    fn a_plain_text_agent_that_exits_cleanly_completes_quietly() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "", &["Done."]);
+        let (events, failure) = one_agent_turn("plain-stand-in", &program, "go");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text.contains("Done."))), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert_eq!(failure, None);
+    }
+
+    /// A turn the person stopped mid-stream ends as stopped, not as one that didn't finish.
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_the_person_stopped_gains_no_didnt_finish_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = printing_agent(dir.path(), "exec sleep 20\n", &[CLAUDE_TEXT]);
+        let config =
+            BackendConfig { name: "Agent".into(), kind: BackendKind::AgentCli, model: "claude-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let options = BackendOptions { command: Some(program.display().to_string()), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("P:".into());
+        let mut c = CliConversation::new(spec);
+        c.send("go");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        while !events.iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
+            assert!(std::time::Instant::now() < deadline, "no text: {events:?}");
+            events.extend(c.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        c.stop();
+        while !events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })) {
+            assert!(std::time::Instant::now() < deadline, "no TurnDone: {events:?}");
+            events.extend(c.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Status { text } if text == "Stopped.")), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::Error { .. })), "{events:?}");
+        assert_eq!(c.last_failure(), None);
+    }
+
     /// A fake `claude` that prints the turn's `result` line, then hangs well past it (standing in
     /// for a shutdown hook or cleanup step that got stuck after Claude Code's own turn was done).
     #[cfg(unix)]
@@ -3799,6 +4668,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         let none = cli_can_start(None, &stop).unwrap_err();
         assert!(none.message.contains("craft-anything-cli") && none.message.contains("missing"), "{none:?}");
         assert!(none.remediation.as_deref().is_some_and(|r| r.contains("Install the latest")), "{none:?}");
+
+        let nightly = missing_helper_error(true);
+        assert_eq!(nightly.code, ErrorCode::EngineMissing);
+        assert!(nightly.message.contains("Building isn't available in nightly builds yet"), "{nightly:?}");
+        let advice = nightly.remediation.as_deref().unwrap_or_default();
+        assert!(advice.contains("release build") && advice.contains("AppImage") && advice.contains(".deb"), "{nightly:?}");
+        assert!(!advice.to_lowercase().contains("install") && !advice.to_lowercase().contains("reinstall"), "{nightly:?}");
+        assert!(!none.message.contains("nightly"), "{none:?}");
 
         let dir = tempfile::tempdir().unwrap();
         let gone = cli_can_start(Some(&dir.path().join("craft-anything-cli")), &stop).unwrap_err();
@@ -4029,7 +4906,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         reg.register(Arc::new(EchoAgent));
         assert_eq!(
             format!("{reg:?}"),
-            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "echo-agent"]"#
+            r#"["claude-code", "codex", "gemini-cli", "opencode", "antigravity", "hermes", "maki", "aider", "copilot", "grok", "dsh", "devin", "kimi-code", "zcode", "echo-agent"]"#
         );
     }
 
@@ -4064,8 +4941,11 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     /// only `--all-tools`). A flag outside them needs the remote CLI checked first, or an older one
     /// stops the build at its first tool. Of our own variables the remote side gets only
     /// `CRAFT_ANYTHING_AGENT`, which no release up to 0.5.0 reads (R2.8 keeps that open).
+    /// The remote CLI gets `mcp`, the run's mode and `--all-tools`, and the automation roots (`.`, the
+    /// remote server's own folder, for both: rule 18 makes them required). Roots are a new flag, so a
+    /// remote CLI older than them refuses to start; that break is part of rule 18, not a bug to hide.
     #[test]
-    fn a_remote_tool_server_gets_only_flags_every_release_knows() {
+    fn a_remote_tool_server_gets_only_flags_the_current_release_knows() {
         use craft_anything_engine::{TargetKind, target::TargetContext};
         for deep in [false, true] {
             for builder in [false, true] {
@@ -4083,13 +4963,25 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
                 spec.targets = vec![TargetContext { path: PathBuf::from("/p/original.bin"), sha256: "0".repeat(64), kind: TargetKind::Elf, raw: None }];
                 let mcp = mcp_for(&spec, true);
                 assert_eq!(mcp.command, "craft-anything-cli", "the remote PATH's");
-                assert!(mcp.args.iter().all(|a| ["mcp", "--deep", "--clean-room", "--all-tools"].contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
+                assert_eq!(mcp.args[..5], ["mcp", "--automation-read-root", ".", "--automation-write-root", "."], "{deep} {builder}: {:?}", mcp.args);
+                assert!(mcp.args[5..].iter().all(|a| ["--deep", "--clean-room", "--all-tools"].contains(&a.as_str())), "{deep} {builder}: {:?}", mcp.args);
                 assert!(mcp.args.contains(&if deep { "--deep" } else { "--clean-room" }.to_string()), "the run's mode, whatever the remote settings say");
             }
         }
         for builder in [false, true] {
-            let ours: Vec<&str> = agent_env(builder, None).iter().map(|(name, _)| *name).filter(|name| name.starts_with("CRAFT_")).collect();
+            let ours: Vec<&str> = agent_env(builder.then_some(std::time::Duration::from_secs(7200)), false, None)
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| name.starts_with("CRAFT_"))
+                .collect();
             assert_eq!(ours, [craft_anything_engine::AGENT_ENV]);
+            // The value is the run's mode: only a Deep run lets our CLI inside the agent go Deep.
+            for deep in [false, true] {
+                let env = agent_env(builder.then_some(std::time::Duration::from_secs(7200)), deep, None);
+                let value = env.iter().find(|(name, _)| *name == craft_anything_engine::AGENT_ENV).map(|(_, v)| std::ffi::OsString::from(v));
+                let mode = craft_anything_engine::cli_run_mode(value.as_deref(), Some(true));
+                assert_eq!(mode.deep_for_run, Some(deep), "{builder} {deep}: {value:?}");
+            }
         }
     }
 
@@ -4160,7 +5052,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             let options = BackendOptions { acp: Some(false), command: Some("no-such-copilot-xyz".into()), ..Default::default() };
             let spec = CliSpec::new(config, options, false, None);
             let (sender, receiver) = std::sync::mpsc::channel();
-            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default() };
+            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default(), empty: Arc::default() };
             let done = run_cli(&spec, "hello", false, &sender, &Stop::default(), &state);
             let mut output: Vec<_> = receiver.try_iter().collect();
             output.push(done);
@@ -4197,7 +5089,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             let mut spec = CliSpec::new(config, BackendOptions::default(), false, None);
             spec.adapters.register(Arc::new(AcpOnlyAgent(guidance)));
             let (sender, receiver) = std::sync::mpsc::channel();
-            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default() };
+            let state = RunState { session: Arc::default(), verified: Arc::default(), lost: Arc::default(), failure: Arc::default(), empty: Arc::default() };
             let done = run_cli(&spec, "hello", false, &sender, &Stop::default(), &state);
             let mut output: Vec<_> = receiver.try_iter().collect();
             output.push(done);
@@ -4232,5 +5124,30 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         }
         assert!(all.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("Clean room"))), "{all:?}");
         assert!(!dir.path().join("runs").exists(), "Aider must not start in a Clean room run");
+    }
+
+    /// The scan for several programs answers as one lookup does: the Claude desktop app is passed
+    /// over, and with only the app on the path there is no Claude Code. Other names asked on the same
+    /// `Lookup` don't disturb it.
+    #[test]
+    fn a_scan_passes_over_the_claude_desktop_app_as_a_single_lookup_does() {
+        use craft_anything_platform::which::Lookup;
+        let d = tempfile::tempdir().unwrap();
+        let file = if cfg!(windows) { "claude.exe" } else { "claude" };
+        let (app, cli) = (d.path().join("AnthropicClaude").join(file), d.path().join("bin").join(file));
+        for p in [&app, &cli] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+            #[cfg(unix)]
+            std::fs::set_permissions(p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let (app_dir, cli_dir) = (app.parent().unwrap(), cli.parent().unwrap());
+        for dirs in [vec![app_dir, cli_dir], vec![cli_dir, app_dir], vec![app_dir]] {
+            let path = std::env::join_paths(&dirs).ok();
+            let mut lookup = Lookup::new(path.clone());
+            assert_eq!(find_program_scan("claude", &mut lookup, OPENCODE_PROBE_BUDGET), find_program_in("claude", path), "{dirs:?}");
+        }
+        let mut lookup = Lookup::new(std::env::join_paths([app_dir, cli_dir]).ok());
+        assert_eq!(find_program_scan("claude", &mut lookup, OPENCODE_PROBE_BUDGET), Some(cli));
     }
 }

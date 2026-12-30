@@ -49,14 +49,7 @@ fn serve(mut stream: TcpStream, port: u16, seen: &Mutex<Seen>) {
         }
         _ => {
             let Some(key) = key else { return };
-            let accept = {
-                use base64::Engine as _;
-                use sha1::{Digest, Sha1};
-                let mut h = Sha1::new();
-                h.update(key.as_bytes());
-                h.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                base64::engine::general_purpose::STANDARD.encode(h.finalize())
-            };
+            let accept = crate::tools::browser_tools::tests::ws_accept(&key);
             let _ = write!(stream, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
             if let Some(tab) = path.strip_prefix("/devtools/page/") {
                 seen.lock().unwrap().tabs_connected.push(tab.to_string());
@@ -70,7 +63,7 @@ fn serve(mut stream: TcpStream, port: u16, seen: &Mutex<Seen>) {
 }
 
 /// The request path and, for a WebSocket upgrade, its key.
-fn read_request(stream: &mut TcpStream) -> (String, Option<String>) {
+pub(super) fn read_request(stream: &mut TcpStream) -> (String, Option<String>) {
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     while !buf.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
@@ -112,7 +105,7 @@ fn serve_ws(stream: &mut TcpStream, path: &str, seen: &Mutex<Seen>) {
     }
 }
 
-fn ws_read(stream: &mut TcpStream) -> Option<String> {
+pub(super) fn ws_read(stream: &mut TcpStream) -> Option<String> {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr).ok()?;
     let mut len = (hdr[1] & 0x7f) as usize;
@@ -135,7 +128,7 @@ fn ws_read(stream: &mut TcpStream) -> Option<String> {
     (hdr[0] & 0x0f != 0x8).then(|| String::from_utf8_lossy(&payload).into_owned())
 }
 
-fn ws_write(stream: &mut TcpStream, text: &str) {
+pub(super) fn ws_write(stream: &mut TcpStream, text: &str) {
     let bytes = text.as_bytes();
     let mut frame = vec![0x81u8];
     if bytes.len() < 126 {

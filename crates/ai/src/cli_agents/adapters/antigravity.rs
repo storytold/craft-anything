@@ -8,6 +8,9 @@ use super::*;
 pub struct Antigravity;
 
 impl AgentAdapter for Antigravity {
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
     fn ids(&self) -> &'static [&'static str] {
         &["antigravity", "agy"]
     }
@@ -134,6 +137,7 @@ mod tests {
             reads_checked: false,
             question: false,
             message_file: None,
+            run_dir: None,
         })
     }
 

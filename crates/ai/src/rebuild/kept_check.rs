@@ -4,6 +4,8 @@
 //! failure is never kept: something outside the project (a program installed, a browser back)
 //! may make it work, and Try again must look again.
 
+use super::baseline::Baseline;
+use super::check::OwnTestsOutcome;
 use super::kinds::{TargetKind, plugin_ids};
 use super::*;
 use craft_anything_engine::workspace::progress::CheckedBuild;
@@ -13,6 +15,9 @@ use craft_anything_engine::workspace::progress::CheckedBuild;
 pub(super) struct KeptChecks {
     files: AppFingerprintCache,
     kept: Option<(String, Vec<CheckResult>)>,
+    /// What a person's own tests did before their request (R2.7), as this run holds it: `None`
+    /// until it is read, `Some(None)` when the project has no record.
+    pub(super) own_tests: Option<Option<Baseline>>,
 }
 
 impl KeptChecks {
@@ -23,7 +28,7 @@ impl KeptChecks {
             let round: Vec<CheckResult> = ws.manifest.checks.iter().filter(|r| r.round == c.round).cloned().collect();
             (last == c.round && all_worked(&round)).then(|| (c.key.clone(), round))
         });
-        KeptChecks { files: AppFingerprintCache::default(), kept }
+        KeptChecks { files: AppFingerprintCache::default(), kept, own_tests: None }
     }
 
     /// What to save for `round`: the kept key when the kept results are this round's.
@@ -36,6 +41,13 @@ fn all_worked(round: &[CheckResult]) -> bool {
     !round.is_empty() && round.iter().all(|c| c.passed)
 }
 
+impl KeptChecks {
+    /// Check again next time, whatever changed. The files' digests stay: they follow the files.
+    pub(super) fn forget(&mut self) {
+        self.kept = None;
+    }
+}
+
 impl Worker {
     /// `run`'s results, or the kept round's (numbered `round`) when what the checks look at
     /// hasn't changed since it ran. A digest that can't be taken just means checking again.
@@ -44,13 +56,26 @@ impl Worker {
         ws: &Workspace,
         kind: &dyn TargetKind,
         round: u32,
-        run: impl FnOnce() -> Result<Vec<CheckResult>, ToolError>,
+        run: impl FnOnce(&Workspace) -> Result<Vec<CheckResult>, ToolError>,
     ) -> Result<Vec<CheckResult>, ToolError> {
+        // A running build can outlive another window's language choice. The key and the
+        // checks must read the same saved choice, without discarding this run's other state.
+        let mut current = ws.clone();
+        current.manifest.website_language = Workspace::open(&ws.root)?.manifest.website_language;
+        let ws = &current;
+        // A round that excused a failing test stands only while the record it went by does.
+        let own_tests = ws.manifest.own_project().then(|| format!("own_tests={:?}", self.own_tests_baseline(&ws.root).map(|b| b.key())));
         let extra = {
             let session = self.engine.session();
             // The folder too: a copy of the project has none of the build outputs the round checked.
-            let mut extra =
-                vec![ws.root.display().to_string(), kind.id().to_string(), ws.manifest.stack.clone(), format!("clean_room={}", session.clean_room())];
+            let mut extra = vec![
+                ws.root.display().to_string(),
+                kind.id().to_string(),
+                ws.manifest.stack.clone(),
+                format!("clean_room={}", session.clean_room()),
+                format!("website_language={:?}", ws.manifest.website_language),
+            ];
+            extra.extend(own_tests);
             extra.extend(plugin_ids(&session, kind));
             extra
         };
@@ -63,6 +88,10 @@ impl Worker {
             let results: Vec<CheckResult> = results.iter().map(|c| CheckResult { round, ..c.clone() }).collect();
             kept.kept = Some((key.clone(), results.clone()));
             drop(kept);
+            // The check isn't run here, so what it said about the tests is passed on as if it were.
+            if let Some(tests) = results.iter().find(|c| c.check == kinds::own::OwnTestsCheck::ID) {
+                self.own_tests_checked(&ws.root, round, OwnTestsOutcome::of(tests))?;
+            }
             self.emit(RunEvent::Agent(AgentEvent::Status {
                 text: "Nothing the check looks at has changed since it last worked, so its results stand.".into(),
             }));
@@ -70,7 +99,7 @@ impl Worker {
         }
         // Checks take minutes; the lock isn't held while they run.
         drop(kept);
-        let results = run()?;
+        let results = run(ws)?;
         let mut kept = self.kept_checks.lock().unwrap_or_else(PoisonError::into_inner);
         // Taken after the round: a build writes files of its own that the next scan sees too.
         let after = if all_worked(&results) { ws.check_fingerprint(&mut kept.files, &extra, &self.stop).ok() } else { None };

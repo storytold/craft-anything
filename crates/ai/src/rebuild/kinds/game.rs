@@ -49,6 +49,26 @@ fn says_play(request: &str) -> bool {
         })
 }
 
+/// What comes before an engine's name in a request for it. "To" needs a port before it, as for the
+/// languages in stacks.toml: a car is "left to rust".
+const ASKED_WITH: [&str; 15] = [
+    "in",
+    "with",
+    "using",
+    "port it to",
+    "port this to",
+    "from python to",
+    "from go to",
+    "from golang to",
+    "from java to",
+    "from javascript to",
+    "from typescript to",
+    "from node to",
+    "from csharp to",
+    "from dotnet to",
+    "from electron to",
+];
+
 pub struct GameKind;
 
 impl GameKind {
@@ -74,7 +94,8 @@ impl TargetKind for GameKind {
     fn detect(&self, cx: &DetectCx) -> Option<u32> {
         // Built with a game engine (the person picked a game on Make): a game whatever its words
         // say ("Clone <its title> 1:1" never says "game").
-        if game::Builder::from_stack(cx.stack).is_some() {
+        // The Rust default is rewritten to the Bevy stack when the build uses it.
+        if game::Builder::from_stack(cx.stack).is_some() || cx.stack == "Bevy" {
             Some(200)
         // Not plain "player": a video or music player is an app (#953).
         } else if says_play(&cx.request)
@@ -119,16 +140,20 @@ impl TargetKind for GameKind {
         game::Builder::for_game(made).stack()
     }
 
-    /// An engine named in the request ("…in Rust", "with Godot"), as whole words.
+    /// An engine named in the request ("…in Rust", "with Godot", "port it to Rust"), as whole words.
+    /// Rust is also a language: a Rust library the request names too ("in Rust with Bevy") says more.
     fn named_stack(&self, cx: &DetectCx) -> Option<&'static str> {
         game::Builder::ALL
             .into_iter()
             .find(|b| {
                 let n = b.name().to_lowercase();
                 let short = n.split(' ').next().unwrap_or(&n).to_string();
-                [&n, &short].iter().any(|w| ["in", "with", "using"].iter().any(|p| cx.words.contains(&format!(" {p} {w} "))))
+                [&n, &short].iter().any(|w| ASKED_WITH.iter().any(|p| cx.words.contains(&format!(" {p} {w} "))))
             })
-            .map(game::Builder::stack)
+            .map(|b| {
+                let library = (b == game::Builder::Rust).then(|| stacks::asked_for_among(&cx.words, stacks::is_rust)).flatten();
+                library.map_or(b.stack(), |s| s.name.as_str())
+            })
     }
 
     fn studies_folder(&self) -> bool {
@@ -164,7 +189,8 @@ impl TargetKind for GameKind {
     fn follow_up_sections(&self, cx: &BriefCx) -> Vec<String> {
         if cx.assets && cx.ws.manifest.generate_assets {
             vec![assets_note(cx.ws, cx.image_model)]
-        } else if !cx.ws.assets().is_empty() {
+        } else if cx.ws.assets().iter().any(|a| !a.file.is_empty()) {
+            // A charge for a failed generation is listed with no file: only saved ones are kept.
             vec![ASSETS_NOW_OFF.to_string()]
         } else {
             Vec::new()

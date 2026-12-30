@@ -217,7 +217,7 @@ pub struct RemovePluginParams {
     pub id: String,
 }
 
-fn save_settings(ctx: &mut Ctx<'_>, next: Settings) -> Result<String, ToolError> {
+fn save_settings(ctx: &mut Ctx<'_>, mut next: Settings) -> Result<String, ToolError> {
     let path = ctx.session.config_dir().join("config.toml");
     next.save_to(&path)?;
     ctx.session.settings = next;
@@ -443,19 +443,67 @@ pub struct SetParams {
     pub value: Value,
 }
 
+/// The state of the Ghidra engine, as `engines_list` shows it.
+fn ghidra_state_name(s: &craft_anything_engines::ghidra::get::GhidraState) -> &'static str {
+    use craft_anything_engines::ghidra::get::GhidraState as S;
+    match s {
+        S::Ready => "ready",
+        S::Legacy => "legacy",
+        S::UnsupportedVersion => "unsupported_version",
+        S::Incomplete => "incomplete",
+        S::JavaTooOld => "java_too_old",
+        S::NotFound => "not_found",
+    }
+}
+
+/// The Java Ghidra will run on, as `engines_list` shows it (`kind` names the branch; `found`/`needed`
+/// carry the versions when the Java is known to be too old).
+fn ghidra_java_json(j: &craft_anything_engines::ghidra::get::GhidraJava) -> Value {
+    use craft_anything_engines::ghidra::get::GhidraJava as J;
+    match j {
+        J::Override(d) => json!({"kind": "override", "dir": d.display().to_string()}),
+        J::Home { dir, configured } => json!({"kind": if *configured { "set" } else { "inherited" }, "dir": dir.display().to_string()}),
+        J::OnPath(p) => json!({"kind": "path", "dir": p.display().to_string()}),
+        J::NotJava(d) => json!({"kind": "not_java", "dir": d.display().to_string()}),
+        J::TooOld { dir, found, needed } => json!({"kind": "too_old", "dir": dir.display().to_string(), "found": found, "needed": needed}),
+        J::Unknown(d) => json!({"kind": "unknown", "dir": d.display().to_string()}),
+        J::Missing => json!({"kind": "missing"}),
+    }
+}
+
 fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolError> {
+    use craft_anything_engines::ghidra::get::{self as ghidra_get, GhidraState};
     let s = &ctx.session.settings;
     let store = s.engine_store_dir();
+    let ghidra_st = s.ghidra_status();
+    // Ghidra's path comes from the verdict, not a second lookup: a release that appears in the
+    // store between the two would otherwise be named beside the other one's version and state.
+    let ghidra_launcher = ghidra_st.install.as_ref().map(|i| i.launcher.display().to_string());
     let engines: Vec<Value> = craft_anything_engines::ENGINES
         .iter()
         .map(|e| {
-            json!({
+            let found = if e.id == ghidra_get::ID { ghidra_launcher.clone() } else { s.engine_path(e.id).map(|p| p.display().to_string()) };
+            let mut entry = json!({
                 "id": e.id,
                 "name": e.name,
                 "needed_for": e.needed_for,
-                "found": s.engine_path(e.id).map(|p| p.display().to_string()),
+                "found": found,
                 "installable_here": e.host_pin().is_some(),
-            })
+            });
+            // Ghidra's verdict is richer than a path: the state says whether Deep mode can use it,
+            // and where it was found and which Java it will run on.
+            if e.id == ghidra_get::ID
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("state".into(), json!(ghidra_state_name(&ghidra_st.state)));
+                obj.insert("source".into(), json!(ghidra_st.install.as_ref().map(|i| i.source.label())));
+                obj.insert("version".into(), json!(ghidra_st.install.as_ref().and_then(|i| i.version_hint.as_ref()).map(|v| v.to_string())));
+                obj.insert("upgrade_available".into(), json!(ghidra_st.state == GhidraState::Legacy));
+                obj.insert("java".into(), ghidra_java_json(&ghidra_st.java));
+                // What is wrong and how to fix it when Ghidra can't decompile on this computer.
+                obj.insert("decompiler_missing".into(), json!(ghidra_st.missing_decompiler.as_ref().map(|m| m.to_string())));
+            }
+            entry
         })
         .collect();
     let inv = game::inventory(&game::Places::here(store.clone()));
@@ -474,7 +522,7 @@ fn engines_list(ctx: &mut Ctx<'_>, _params: Value) -> Result<ToolOutput, ToolErr
     Ok(ToolOutput::Value(json!({
         "engine_store": store.display().to_string(),
         "engines": engines,
-        "deep_mode": {"enabled": s.deep_mode, "ghidra": s.ghidra_launcher().map(|p| p.display().to_string())},
+        "deep_mode": {"enabled": s.deep_mode, "ghidra": ghidra_st.install.as_ref().map(|i| i.launcher.display().to_string()), "ghidra_state": ghidra_state_name(&ghidra_st.state)},
         "game_engines": builders,
     })))
 }
@@ -483,6 +531,14 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
     let p: InstallParams = parse_params(params)?;
     let id = p.engine.trim().to_ascii_lowercase();
     let store = ctx.session.settings.engine_store_dir();
+    // The Java folder set for Ghidra in Settings, not the managed fallback resolved for the
+    // Ghidra selected now: each candidate the setup may reuse is judged on the Java its own
+    // version would get. An outside Ghidra that would run on a too-old Java isn't reused, so the
+    // setup can bring Java 25.
+    let explicit_java = ctx.session.settings.engines.ghidra.java_home.clone();
+    // The Ghidra folder set in Settings: a copy there that already holds this release is used as
+    // it is, and the setting that selects it stays (#2524).
+    let install_dir = ctx.session.settings.engines.ghidra.install_dir.clone();
     let c = ctx.cancel.clone();
     let cancel: craft_anything_platform::process::Cancel = Arc::new(move || c.is_cancelled());
     let mb = |n: u64| n / (1024 * 1024);
@@ -490,9 +546,16 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
         "ghidra" => {
             let progress = |what: &str, got: u64, total: Option<u64>| {
                 let fraction = total.filter(|t| *t > 0).map(|t| got as f32 / t as f32);
-                ctx.report(fraction, format!("{what}: {} of {} MB", mb(got), total.map_or("?".into(), |t| mb(t).to_string())));
+                // The unpacking step counts nothing, so it is named alone, not "0 of ? MB"; a
+                // download whose size the server didn't say keeps its byte count.
+                let text = if got == 0 && total.is_none() && what.starts_with("Setting up ") {
+                    format!("{what}…")
+                } else {
+                    format!("{what}: {} of {} MB", mb(got), total.map_or("?".into(), |t| mb(t).to_string()))
+                };
+                ctx.report(fraction, text);
             };
-            craft_anything_engines::ghidra::get::install(&store, Some(cancel), &progress)?
+            craft_anything_engines::ghidra::get::install(&store, install_dir.as_deref(), explicit_java.as_deref(), Some(cancel), &progress)?
         }
         "godot" => {
             let progress = |got: u64, total: Option<u64>| {
@@ -524,6 +587,22 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             craft_anything_engines::install::install(other, &store, None, Some(cancel), &report)?.install_dir
         }
     };
+    // The release just set up is the one to use now: a folder saved in Settings that selects
+    // another install would still win discovery, so it no longer selects it. The other copy stays
+    // on disk. The app's Ghidra dialog asks the same when its setup finishes.
+    if id == "ghidra" {
+        // The session's own file, as every other settings change here: an isolated session must
+        // never write the person's real config.toml.
+        let config = ctx.session.config_dir().join("config.toml");
+        let s = &mut ctx.session.settings;
+        if s.ghidra_folder_selects_other(&path) {
+            s.engines.ghidra.install_dir = None;
+            s.save_to(&config)?;
+        }
+        // Set up, but not able to decompile here yet: said now, not at the first decompile.
+        let missing = s.ghidra_status().missing_decompiler.map(|m| m.to_string());
+        return Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string(), "decompiler_missing": missing})));
+    }
     Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string()})))
 }
 
@@ -569,12 +648,13 @@ pub fn with_setting(settings: &Settings, key: &str, value: Value) -> Result<Sett
     // Not part of the saved settings, so the round trip above drops them: keep this session's.
     next.engines.only_configured = settings.engines.only_configured;
     next.not_loaded.clone_from(&settings.not_loaded);
+    next.saved.clone_from(&settings.saved);
     Ok(next)
 }
 
 fn settings_set(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: SetParams = parse_params(params)?;
-    let next = with_setting(&ctx.session.settings, &p.key, p.value)?;
+    let mut next = with_setting(&ctx.session.settings, &p.key, p.value)?;
     let path = ctx.session.config_dir().join("config.toml");
     next.save_to(&path)?;
     ctx.session.settings = next;
@@ -598,6 +678,37 @@ mod tests {
         assert!(with_setting(&s, "version", json!(9)).is_err());
         assert!(with_setting(&s, "auto_mode.inner", json!(1)).is_err());
         assert!(with_setting(&s, "", json!(1)).is_err());
+    }
+
+    /// R2.7: the run of a person's own tests before their request is on, and `settings_set` (the
+    /// CLI, MCP and the app's own save all take this way) turns it off.
+    #[test]
+    fn the_tests_run_before_a_request_can_be_turned_off_by_their_key() {
+        let on = Settings::default();
+        assert!(on.build.baseline_own_tests, "the default holds the build only to what it breaks");
+        let off = with_setting(&on, "build.baseline_own_tests", json!(false)).unwrap();
+        assert!(!off.build.baseline_own_tests);
+        assert!(with_setting(&on, "build.baseline_own_tests", json!("no")).is_err(), "wrong type");
+        let saved = crate::settings::read_settings(&toml::to_string(&off).unwrap()).unwrap();
+        assert!(!saved.build.baseline_own_tests, "config.toml keeps it");
+        assert!(crate::settings::read_settings("version = 3\n").unwrap().build.baseline_own_tests, "a config from before it has it on");
+    }
+
+    /// R5.2: the renderer is chosen without the app, by the word the app's start reads; a word the
+    /// app doesn't know is refused, and a config from before the choice draws as it always did.
+    #[test]
+    fn the_renderer_is_chosen_by_its_word_and_older_configs_draw_automatically() {
+        use crate::settings::RendererChoice;
+        let old = crate::settings::read_settings("version = 3\ntheme = \"studio\"\n").unwrap();
+        assert_eq!(old.renderer, RendererChoice::Automatic);
+        for choice in RendererChoice::ALL {
+            let set = with_setting(&old, "renderer", json!(choice.name())).unwrap();
+            assert_eq!(set.renderer, choice);
+            assert_eq!(serde_json::to_value(&set).unwrap()["renderer"], json!(choice.name()), "settings_show shows the same word");
+            let saved = crate::settings::read_settings(&toml::to_string(&set).unwrap()).unwrap();
+            assert_eq!(saved.renderer, choice, "config.toml keeps it");
+        }
+        assert!(with_setting(&old, "renderer", json!("metal")).is_err());
     }
 
     /// Changing a setting rebuilds the settings from their saved form, which has no room for why
@@ -750,6 +861,40 @@ mod tests {
         let ghidra = out["result"]["engines"].as_array().unwrap().iter().find(|v| v["id"] == "ghidra").unwrap();
         assert_eq!(ghidra["found"].as_str(), Some(launcher.display().to_string().as_str()));
         assert_eq!(out["result"]["deep_mode"]["ghidra"], ghidra["found"]);
+    }
+
+    /// `engines_install` keeps a Ghidra folder set in Settings that already holds this release:
+    /// nothing is downloaded and the folder stays selected, instead of the same release landing in
+    /// the store and the setting being cleared (#2524).
+    #[test]
+    fn engines_install_keeps_a_settings_folder_that_already_holds_ghidra() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
+        let launcher = dir.path().join("ghidra_12.2_PUBLIC").join("support").join(exe);
+        std::fs::create_dir_all(launcher.parent().unwrap()).unwrap();
+        std::fs::write(&launcher, b"x").unwrap();
+        let java = dir.path().join("jdk-25");
+        std::fs::create_dir_all(java.join("bin")).unwrap();
+        std::fs::write(java.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"x").unwrap();
+        std::fs::write(java.join("release"), "JAVA_VERSION=\"25.0\"\n").unwrap();
+        let mut s = crate::testing::session();
+        s.settings.engines.ghidra.install_dir = Some(dir.path().to_path_buf());
+        s.settings.engines.ghidra.java_home = Some(java);
+        let store = s.settings.engine_store_dir();
+        let e = Engine::new(s);
+        let out = e.call("engines_install", json!({"engine": "ghidra"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        assert_eq!(out["result"]["path"].as_str(), Some(launcher.display().to_string().as_str()));
+        assert_eq!(e.session().settings.engines.ghidra.install_dir.as_deref(), Some(dir.path()), "the folder stays selected");
+        assert!(!store.join("ghidra").exists(), "nothing was downloaded into the store");
+        assert!(out["result"]["decompiler_missing"].is_null(), "{out}");
+        // #2890: a setup that ends on a Ghidra that can't decompile here says so, as the listing does.
+        std::fs::create_dir_all(dir.path().join("ghidra_12.2_PUBLIC/Ghidra/Features/Decompiler/os/another_system")).unwrap();
+        let out = e.call("engines_install", json!({"engine": "ghidra"}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let missing = &out["result"]["decompiler_missing"];
+        assert!(missing.as_str().is_some_and(|m| m.contains("buildNatives")), "{out}");
+        let list = e.call("engines_list", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
+        let ghidra = list["result"]["engines"].as_array().unwrap().iter().find(|v| v["id"] == "ghidra").unwrap();
+        assert_eq!(&ghidra["decompiler_missing"], missing);
     }
 
     #[test]

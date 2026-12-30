@@ -3,6 +3,7 @@ name = "craft-anything-formats"
 description = "Pure, standalone file-format parsers for Craft Anything (no workspace dependencies)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 
@@ -31,7 +32,7 @@ craft-sqlite = { workspace = true }
 craft-dds = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["unbounded_depth"] }
 miniz_oxide = { workspace = true }
 object = { workspace = true }
 rustc-demangle = { workspace = true }
@@ -46,6 +47,8 @@ sha1 = { version = "0.10", default-features = false, features = ["oid"] }
 lzma-rs = "0.3"
 bzip2-rs = "0.1"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+# Unity crunched textures (pure Rust, no_std; MIT OR Apache-2.0).
+texture2ddecoder = "0.1.2"
 
 [dev-dependencies]
 wasmparser = { workspace = true }

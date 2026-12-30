@@ -5,7 +5,16 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 fn cli(args: &[&str], config: &std::path::Path) -> Output {
-    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", config).timeout(Duration::from_secs(60)).run().unwrap()
+    // No system keychain: the config folder is isolated, and a key change (changing an agent's
+    // program forgets its saved key) must not read or delete the keychain of the machine running
+    // the tests, which on a headless machine can't confirm a delete either.
+    Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+        .args(args)
+        .env("CRAFT_ANYTHING_CONFIG_DIR", config)
+        .env("CRAFT_ANYTHING_NO_KEYCHAIN", "1")
+        .timeout(Duration::from_secs(60))
+        .run()
+        .unwrap()
 }
 
 /// The CLI lists installation-specific depths and refuses unsupported selections using an isolated agent fixture.
@@ -62,6 +71,29 @@ fn commands_and_exit_codes() {
     assert_eq!(fail.code, Some(1));
     let e: Value = serde_json::from_slice(&fail.stdout).unwrap();
     assert_eq!(e["error"]["code"], "bad_input");
+}
+
+/// The tool ids docs/tool-ids.md gives as examples, and its CLI spelling example, are commands a
+/// reader can run.
+#[test]
+fn the_tool_id_examples_in_the_docs_are_real_commands() {
+    let cfg = tempfile::tempdir().unwrap();
+    let out = cli(&["commands", "--format", "json"], cfg.path());
+    assert!(out.success);
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let has = |field: &str, name: &str| listed.as_array().unwrap().iter().any(|c| c[field] == name);
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/tool-ids.md")).unwrap().replace("\r\n", "\n");
+    let examples: String = doc.split("Examples:").nth(1).unwrap().split("\n\n").next().unwrap().to_string();
+    let spelling: String = doc.split("The CLI spelling").nth(1).unwrap().split('(').nth(1).unwrap().split(')').next().unwrap().to_string();
+    let ids: Vec<&str> = examples.split('`').skip(1).step_by(2).collect();
+    let spellings: Vec<&str> = spelling.split('`').skip(1).step_by(2).collect();
+    assert!(!ids.is_empty() && !spellings.is_empty(), "no examples found in docs/tool-ids.md");
+    let missing: Vec<&str> = ids.into_iter().filter(|id| !has("tool", id)).collect();
+    assert!(missing.is_empty(), "docs/tool-ids.md gives ids that aren't tool ids: {missing:?}");
+    for s in spellings {
+        let command = s.strip_prefix("craft-anything-cli ").unwrap_or_else(|| panic!("`{s}` is not a craft-anything-cli command"));
+        assert!(has("command", command), "docs/tool-ids.md spells a command that doesn't exist: {s}");
+    }
 }
 
 #[test]
@@ -220,6 +252,93 @@ fn the_cli_inside_an_agent_cant_loosen_a_projects_approvals() {
     assert_eq!(saved(), Some(Approval::Allow));
 }
 
+/// A coding agent's own CLI takes the mode the app started its run in: `--deep` (before or after
+/// the tool name, or to `mcp`) and the person's saved Deep mode don't take a Clean room run out of
+/// Clean room, nor does an older app's `1`; in a Deep run `--deep` works.
+#[test]
+fn the_cli_inside_an_agent_stays_in_its_runs_clean_room() {
+    let cfg = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("sample.bin");
+    std::fs::write(&file, b"\x7fELF not really").unwrap();
+    let file = file.to_str().unwrap();
+    let run = |agent: &str, args: &[&str], stdin: &[u8]| {
+        Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
+            .args(args)
+            .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
+            .env(craft_anything_engine::AGENT_ENV, agent)
+            .stdin_bytes(stdin.to_vec())
+            .timeout(Duration::from_secs(60))
+            .run()
+            .unwrap()
+    };
+    let refused = |out: &Output| {
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        !out.success && v["error"]["details"]["reason"] == "clean_room"
+    };
+    let mode = |agent: &str, args: &[&str]| {
+        let v: Value = serde_json::from_slice(&run(agent, args, b"").stdout).unwrap();
+        v["analysis_mode"].as_str().unwrap_or_default().to_string()
+    };
+    let mcp_open = |agent: &str| {
+        let input = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"core_target_open","arguments":{"path": file}}}),
+        ]
+        .iter()
+        .map(|message| format!("{message}\n"))
+        .collect::<String>();
+        let roots = std::path::Path::new(file).parent().unwrap().display().to_string();
+        let out = run(agent, &["mcp", "--deep", "--automation-read-root", &roots, "--automation-write-root", &roots], input.as_bytes());
+        let messages: Vec<Value> = out.stdout_text().lines().filter_map(|line| serde_json::from_str(line).ok()).collect();
+        let answer = messages.iter().find(|m| m["id"] == 2).unwrap_or_else(|| panic!("{agent:?}: no answer: {}", out.stderr_text()));
+        answer["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("clean_room")
+    };
+    // The person's saved Deep mode doesn't apply to a Clean room run either.
+    std::fs::write(cfg.path().join("config.toml"), "deep_mode = true\n").unwrap();
+    for agent in ["clean-room", "1"] {
+        let before = run(agent, &["--deep", "core-target-open", file], b"");
+        assert!(refused(&before), "{agent:?}: {}", before.stdout_text());
+        assert!(before.stderr_text().contains("--deep is ignored"), "{agent:?}: {}", before.stderr_text());
+        assert!(refused(&run(agent, &["core-target-open", file, "--deep"], b"")), "{agent:?}: after the tool name");
+        assert!(refused(&run(agent, &["core-target-open", file], b"")), "{agent:?}: from the saved settings");
+        assert_eq!(mode(agent, &["capabilities", "--deep"]), "clean-room", "{agent:?}");
+        assert!(mcp_open(agent), "{agent:?}: mcp --deep");
+    }
+    // A Deep run's agent gets Deep, as the app's `mcp --deep` for it does.
+    std::fs::remove_file(cfg.path().join("config.toml")).unwrap();
+    assert!(run("deep", &["--deep", "core-target-open", file], b"").success);
+    assert!(run("deep", &["core-target-open", file, "--deep"], b"").success);
+    assert_eq!(mode("deep", &["capabilities"]), "deep", "the run's mode, not the saved settings");
+    assert_eq!(mode("deep", &["capabilities", "--clean-room"]), "clean-room");
+    assert!(!mcp_open("deep"), "mcp --deep in a Deep run");
+}
+
+/// `--allow-run` is the person's OK: a builder running our CLI with it still needs consent for a
+/// tool that runs code, and is told the flag was ignored; the person's own run gets past consent.
+#[test]
+fn allow_run_does_nothing_for_the_cli_inside_an_agent() {
+    let cfg = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().to_str().unwrap();
+    for args in [["--allow-run", "project-play", "--project", project], ["project-play", "--project", project, "--allow-run"]] {
+        let run = |agent: bool| {
+            let p = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli")).args(args).env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path());
+            let p = if agent { p.env(craft_anything_engine::AGENT_ENV, "1") } else { p.env_remove(craft_anything_engine::AGENT_ENV) };
+            p.timeout(Duration::from_secs(60)).run().unwrap()
+        };
+        let code = |out: &Output| serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"]["code"].clone();
+        let agent = run(true);
+        assert_eq!(code(&agent), "consent_required", "{args:?}: {}", agent.stdout_text());
+        assert!(agent.stderr_text().contains("--allow-run"), "{args:?}: the agent is told why: {}", agent.stderr_text());
+        // The person's run passes consent and fails later: the folder holds no project.
+        let person = run(false);
+        assert!(!person.success);
+        assert_ne!(code(&person), "consent_required", "{args:?}: {}", person.stdout_text());
+    }
+}
+
 #[test]
 fn target_tools_open_then_close_and_project_journal() {
     let cfg = tempfile::tempdir().unwrap();
@@ -256,6 +375,7 @@ fn clean_room_refuses_to_look_inside_and_says_how_to_turn_on_deep_mode() {
 #[test]
 fn mcp_over_stdio() {
     let cfg = tempfile::tempdir().unwrap();
+    let cfg_root = cfg.path().display().to_string();
     let input = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -266,7 +386,7 @@ fn mcp_over_stdio() {
     .map(|v| format!("{v}\n"))
     .collect::<String>();
     let out = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
-        .arg("mcp")
+        .args(["mcp", "--automation-read-root", &cfg_root, "--automation-write-root", &cfg_root])
         .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
         .stdin_bytes(input)
         .timeout(Duration::from_secs(30))
@@ -295,7 +415,9 @@ fn mcp_restores_the_desktop_target_before_listing_tools() {
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"core_targets_list","arguments":{}}}),
     ].iter().map(|message| format!("{message}\n")).collect::<String>();
     for mode in ["--deep", "--clean-room"] {
-        let output = cli_with_stdin(&["mcp", mode, "--target", &context], config.path(), input.as_bytes());
+        let roots = directory.path().display().to_string();
+        let args = ["mcp", mode, "--target", &context, "--automation-read-root", &roots, "--automation-write-root", &roots];
+        let output = cli_with_stdin(&args, config.path(), input.as_bytes());
         assert!(output.success, "{}", output.stderr_text());
         let messages: Vec<Value> = output.stdout_text().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         let response = messages.iter().find(|message| message["id"] == 2).unwrap();
@@ -420,8 +542,9 @@ fn mcp_restricted_mode_cli() {
     .map(|v| format!("{v}\n"))
     .collect::<String>();
 
+    let cfg_root = cfg.path().display().to_string();
     let out = Process::new(env!("CARGO_BIN_EXE_craft-anything-cli"))
-        .arg("mcp")
+        .args(["mcp", "--automation-read-root", &cfg_root, "--automation-write-root", &cfg_root])
         .arg("--restricted")
         .arg("--all-tools")
         .env("CRAFT_ANYTHING_CONFIG_DIR", cfg.path())
@@ -445,6 +568,25 @@ fn mcp_restricted_mode_cli() {
     assert_eq!(call_res["isError"], true);
     let err_obj: Value = serde_json::from_str(call_res["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(err_obj["error"]["message"].as_str().unwrap().contains("turned off in restricted mode"));
+}
+
+/// `ai models` and `ai test` without a name try a service that isn't added: a closed local port and
+/// a bad address both fail with a reason, and nothing is saved.
+#[test]
+fn ai_models_and_unsaved_test_fail_plainly_and_save_nothing() {
+    let cfg = tempfile::tempdir().unwrap();
+    let closed = cli(&["ai", "models", "--kind", "openai_compatible", "--base-url", "http://127.0.0.1:9/v1"], cfg.path());
+    assert!(!closed.success);
+    assert!(String::from_utf8_lossy(&closed.stdout).contains("Check the address"), "{}", String::from_utf8_lossy(&closed.stdout));
+    assert!(!cli(&["ai", "models", "--kind", "openai_compatible", "--base-url", "192.168.1.20:8080"], cfg.path()).success, "not a web address");
+    assert_eq!(cli(&["ai", "models", "--kind", "nonsense"], cfg.path()).code, Some(2));
+    assert_eq!(cli(&["ai", "test"], cfg.path()).code, Some(2), "a name or a kind is needed");
+    assert_eq!(cli(&["ai", "test", "--kind", "openai_compatible"], cfg.path()).code, Some(2), "a server needs its address");
+    let t = cli(&["ai", "test", "--kind", "openai_compatible", "--base-url", "http://127.0.0.1:9/v1", "--model", "m"], cfg.path());
+    assert!(!t.success);
+    let list = cli(&["ai", "list", "--format", "json"], cfg.path());
+    let v: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(0), "nothing was added");
 }
 
 /// Uninstall's text output says why a client blocked it and how to fix that, not just the client's name.
