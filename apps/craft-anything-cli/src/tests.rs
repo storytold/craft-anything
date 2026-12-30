@@ -761,3 +761,64 @@ fn a_rebuild_asks_the_person_through_the_given_input() {
     let said = String::from_utf8(out).unwrap();
     assert!(said.contains("? Pick one") && said.contains("  some\n  context") && said.contains("1) red") && said.contains("Allow? [y]es"), "{said}");
 }
+
+/// A server on this computer that answers every chat completion with one short reply.
+fn chat_server() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut first, mut length) = (String::new(), 0);
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let (status, body) = if first.starts_with("POST ") {
+                ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+            } else {
+                ("404 Not Found", "")
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    url
+}
+
+/// The CLI's side of the Raw tab's Requests filter: off unless asked for.
+#[test]
+fn chat_raw_prints_requests_only_when_asked() {
+    let (_dir, cx) = sandbox();
+    let url = chat_server();
+    let mut add = SERVER.to_vec();
+    add.push(&url);
+    assert_eq!(invoke_in(&cx, &add).code, 0);
+    let kinds = |r: &Ran| -> Vec<String> {
+        r.out.lines().map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"].as_str().unwrap_or_default().to_string()).collect()
+    };
+
+    let plain = invoke_in(&cx, &["chat", "hello", "--backend", "srv", "--raw"]);
+    assert_eq!(plain.code, 0, "{}", plain.err);
+    assert!(kinds(&plain).contains(&"received".to_string()) && !kinds(&plain).contains(&"request".to_string()), "{}", plain.out);
+    assert!(!plain.err.contains("no request"), "{}", plain.err);
+
+    let asked = invoke_in(&cx, &["chat", "hello", "--backend", "srv", "--raw", "--requests"]);
+    assert_eq!(asked.code, 0, "{}", asked.err);
+    assert!(kinds(&asked).contains(&"request".to_string()), "{}", asked.out);
+    assert!(!asked.err.contains("no request"), "{}", asked.err);
+
+    let events = invoke_in(&cx, &["chat", "hello", "--backend", "srv", "--format", "jsonl"]);
+    assert_eq!(events.code, 0, "{}", events.err);
+    assert!(!events.out.contains("\"request\"") && events.out.contains("Hello"), "{}", events.out);
+
+    assert_eq!(invoke_in(&cx, &["chat", "hello", "--backend", "srv", "--requests"]).code, 2, "--requests goes with --raw");
+}

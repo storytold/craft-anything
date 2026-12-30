@@ -6,7 +6,7 @@ use crate::i18n::{tr, trf};
 use crate::theme::{self, Tokens};
 use crate::{CraftApp, icons, widgets};
 use craft_anything_ai::AgentEvent;
-use craft_anything_ai::raw::{RawEntry, RawFilter, RawKind, RawStreams};
+use craft_anything_ai::raw::{RawEntry, RawFilter, RawKind, RawLog, RawStreams, redacted_preview};
 use craft_anything_ai::rebuild::RunEvent;
 use egui::{RichText, Ui};
 use std::path::{Path, PathBuf};
@@ -59,17 +59,6 @@ pub fn record_runs(raw: &mut RawStreams, events: &[(PathBuf, RunEvent)]) {
     flush(raw, batch_root, &mut batch);
 }
 
-fn short(text: &str, max: usize) -> (&str, bool) {
-    if text.len() <= max {
-        return (text, false);
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text.get(..end).unwrap_or_default(), true)
-}
-
 pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     if app.raw.is_empty() {
@@ -102,10 +91,17 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 }
             }
         }
+        ui.checkbox(&mut app.state.raw_requests, tr("Requests"));
     });
     let Some(log) = app.raw.get(&current) else { return };
-    let hidden = &app.state.raw_hidden;
-    let shown: Vec<&RawEntry> = log.entries().filter(|e| !hidden.contains(&e.kind.filter())).collect();
+    let (hidden, requests) = (&app.state.raw_hidden, app.state.raw_requests);
+    let shown: Vec<&RawEntry> = log
+        .entries()
+        .filter(|e| match e.kind.filter() {
+            RawFilter::Requests => requests,
+            other => !hidden.contains(&other),
+        })
+        .collect();
     let skip = shown.len().saturating_sub(SHOWN_ENTRIES);
     let mut about = trf("{n} entries, {kb} KB kept", &[("n", &log.entries().len().to_string()), ("kb", &(log.bytes() / 1024).to_string())]);
     if log.dropped() > 0 {
@@ -117,6 +113,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         about.push_str(&trf("showing the newest {n}", &[("n", &SHOWN_ENTRIES.to_string())]));
     }
     ui.label(RichText::new(about).color(t.text_faint).size(theme::CAPTION));
+    if requests && let Some(notice) = request_notice(log) {
+        ui.label(RichText::new(notice).color(t.text_faint).size(theme::CAPTION));
+    }
     ui.add_space(theme::space::XS);
     egui::ScrollArea::vertical().id_salt(("raw", &current)).auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         if shown.is_empty() {
@@ -130,7 +129,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
 
 fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
     let colour = match e.kind {
-        RawKind::Sent => t.accent,
+        RawKind::Sent | RawKind::Request => t.accent,
         RawKind::Received => t.success,
         RawKind::ToolCall | RawKind::ToolResult => t.text,
         RawKind::Summary => t.warning,
@@ -139,7 +138,8 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{:>8.2}", e.at_ms as f64 / 1000.0)).font(theme::mono(theme::TINY)).color(t.text_faint));
-        ui.label(RichText::new(tr(e.kind.label())).font(theme::medium(theme::CAPTION)).color(colour));
+        let label = if e.kind == RawKind::Request { tr("Request") } else { tr(e.kind.label()) };
+        ui.label(RichText::new(label).font(theme::medium(theme::CAPTION)).color(colour));
         if let Some(tool) = &e.tool {
             ui.label(RichText::new(tool).font(theme::mono(theme::TINY)).color(t.text_dim));
         }
@@ -165,7 +165,7 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
             ui.ctx().copy_text(e.text.clone());
         }
     });
-    let (text, more) = short(&e.text, SHOWN_BYTES);
+    let (text, more) = redacted_preview(&e.text, SHOWN_BYTES);
     if !text.is_empty() {
         ui.add(egui::Label::new(RichText::new(text).font(theme::mono(theme::TINY)).color(t.text_dim)).wrap());
     }
@@ -173,6 +173,19 @@ fn entry(ui: &mut Ui, t: &Tokens, e: &RawEntry, open: bool) {
         ui.label(RichText::new(tr("Longer than shown here: Copy takes all of it.")).color(t.text_faint).size(theme::TINY));
     }
     ui.add_space(theme::space::XS);
+}
+
+/// What the Requests filter says of requests it can't show: that older ones were let go, or that
+/// none was ever recorded.
+fn request_notice(log: &RawLog) -> Option<String> {
+    let let_go = log.dropped_requests();
+    if let_go > 0 {
+        Some(trf("{n} older requests let go", &[("n", &let_go.to_string())]))
+    } else if !log.entries().any(|e| e.kind == RawKind::Request) {
+        Some(tr("No request recorded. Coding agent programs don't show what they send."))
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -200,10 +213,23 @@ mod tests {
     }
 
     #[test]
+    fn the_requests_notice_tells_none_recorded_from_some_let_go() {
+        let mut log = RawLog::new("Claude");
+        let none = request_notice(&log);
+        assert!(none.is_some());
+        let request = AgentEvent::Raw { kind: RawKind::Request, call_id: None, text: "y ".repeat(craft_anything_ai::raw::REQUEST_BYTES / 2) };
+        log.record(std::slice::from_ref(&request));
+        assert_eq!(request_notice(&log), None);
+        log.record(&[request.clone(), request]);
+        let let_go = request_notice(&log);
+        assert!(let_go.is_some() && let_go != none, "{let_go:?}");
+    }
+
+    #[test]
     fn a_long_entry_is_drawn_short_at_a_character_boundary() {
         let text = "é".repeat(SHOWN_BYTES);
-        let (s, more) = short(&text, SHOWN_BYTES);
+        let (s, more) = redacted_preview(&text, SHOWN_BYTES);
         assert!(more && s.len() <= SHOWN_BYTES && !s.is_empty());
-        assert_eq!(short("abc", 10), ("abc", false));
+        assert_eq!(redacted_preview("abc", 10), ("abc", false));
     }
 }

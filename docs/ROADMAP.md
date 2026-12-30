@@ -3030,9 +3030,13 @@ Gaps found while using the app for real projects.
       - claimed: ilijachrchev, branch feature/547-raw-agent-stream
 - [ ] Coding agents in the raw stream: their tool results in full and their own compactions. Today
       it gets what their events carry (text, tool calls with input, a result's one-line summary);
-      only the built-in API loop sends full results and summaries. Part of #547.
-- [ ] The raw stream also keeps each turn's request as sent (system prompt, tool list, the
-      history), behind its own filter, so a turn's input tokens can be read. Part of #547.
+      the built-in API loop provides compacted results and context summaries. Part of #547.
+- [x] The raw stream keeps a capped, redacted view of each built-in API request (system prompt,
+      tool list, history with tool results compacted as the model sees them). The Requests filter
+      shows these bodies (`chat --raw --requests` in the CLI). The diagnostic copy hides recognized
+      credentials and supported picture data before applying the display caps. Token counts cover the whole turn.
+      Part of #547.
+      — #3328, claimed: lcasarin-maker, branch feature/r2.9-raw-stream-requests
 - [ ] A build's other agents (checker, extractor, questions about the build) and compare mode's two
       AIs get raw streams under their own names; today a build's agent events go to one
       "Build: <project>" stream. Part of #547.

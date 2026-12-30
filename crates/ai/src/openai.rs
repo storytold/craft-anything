@@ -469,9 +469,11 @@ impl OpenAi {
         stop.check().map_err(|e| e.with_details(json!({ http::UNSENT_KEY: true })))?;
         let agent = http::stream_agent(self.stream_limit);
         let count = Count::of(&self.backend, &self.model, &req.tag).map(|c| Count { stop: Some(stop), ..c });
-        let (body, call) = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &self.body_with(req, bound), count)
-            .map_err(|e| self.explain_key(e))?;
-        let mut r = http::read_reply(body, call, ChatStream::default(), &self.model, on_delta, stop)?;
+        let body = self.body_with(req, bound);
+        let sent = http::post_json(&agent, &self.label, &self.url("chat/completions"), &self.headers(), &body, count);
+        http::report_request(&sent, &body, on_delta);
+        let (reply, call) = sent.map_err(|e| self.explain_key(e))?;
+        let mut r = http::read_reply(reply, call, ChatStream::default(), &self.model, on_delta, stop)?;
         if self.react || self.auto_react {
             react_postprocess(&mut r, req.tools, self.react);
         }
