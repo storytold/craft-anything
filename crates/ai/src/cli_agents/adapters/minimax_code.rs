@@ -181,7 +181,14 @@ mod tests {
 
     #[test]
     fn a_separate_thinking_selection_is_refused() {
-        let config = BackendConfig { name: "MiniMax Code".into(), kind: crate::BackendKind::AgentCli, model: "minimax-code".into(), base_url: None, ssh_host: None, enabled: true };
+        let config = BackendConfig {
+            name: "MiniMax Code".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "minimax-code".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
         let model = BackendOptions { cli_model: Some("m:minimax:MiniMax-M3:v:thinking".into()), ..Default::default() };
         assert!(MiniMaxCode.validate_model(&config, &model, None, &Stop::default()).is_ok());
         let thinking = BackendOptions { cli_thinking: Some(crate::Effort::High), ..model.clone() };
