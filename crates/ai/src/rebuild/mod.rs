@@ -2745,12 +2745,20 @@ pub fn builder_backend(cfg: &crate::AiConfig, named: Option<&str>) -> Result<cra
         return Ok(entry.clone());
     }
     if cfg.local_first {
-        // The first builder that can start now, then the fallback chain.
+        // The first candidate that answers, in `builder_candidates` order. A named builder never
+        // gets here: it is returned above, or refused, without a reachability check.
         let candidates = cfg.builder_candidates();
-        return candidates.iter().find(|b| crate::backend_reachable(b)).or_else(|| candidates.first()).map(|b| (*b).clone()).ok_or_else(|| {
-            ToolError::new(ErrorCode::BadSettings, "local_first is on and no local AI server is set up to build with.")
-                .with_remediation("Add a local server (Lemonade, LM Studio) in Settings → AI, or name a builder in [ai.roles] or [ai] fallback_chain.")
-        });
+        if let Some(b) = candidates.iter().find(|b| crate::backend_reachable(b)) {
+            return Ok((*b).clone());
+        }
+        if candidates.is_empty() {
+            return Err(ToolError::new(ErrorCode::BadSettings, "local_first is on and no local AI server is set up to build with.")
+                .with_remediation("Add a local server (Lemonade, LM Studio) in Settings → AI, or name a builder in [ai.roles] or [ai] fallback_chain."));
+        }
+        // None answered: say so instead of starting a builder that did not answer.
+        let names = candidates.iter().map(|b| b.config.name.as_str()).collect::<Vec<_>>().join(", ");
+        return Err(ToolError::new(ErrorCode::BadSettings, format!("local_first is on, and none of these answered: {names}."))
+            .with_remediation("Start a local server (Lemonade, LM Studio), or name a builder for this build."));
     }
     cfg.backend_for(Role::Builder)
         .or_else(|| cfg.enabled().find(|b| b.config.kind == BackendKind::AgentCli))

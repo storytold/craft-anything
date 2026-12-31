@@ -406,10 +406,16 @@ impl AiConfig {
     }
 
     /// Builders to try, in order, when none is named and `local_first` is on: the Builder role's
-    /// choice (or the first local server), then `fallback_chain` (agent apps included, such as
-    /// Grok Build), skipping duplicates and backends that are off.
+    /// backend when `[ai.roles]` names one, then every enabled local server in the order they are
+    /// set up, then `fallback_chain` (agent apps included, such as Grok Build), skipping
+    /// duplicates and backends that are off.
     pub fn builder_candidates(&self) -> Vec<&BackendEntry> {
-        let mut out: Vec<&BackendEntry> = self.backend_for(Role::Builder).into_iter().collect();
+        let mut out: Vec<&BackendEntry> = self.roles.get(role_key(Role::Builder)).and_then(|n| self.get(n)).filter(|b| b.config.enabled).into_iter().collect();
+        for b in self.enabled().filter(|b| is_local(b)) {
+            if !out.iter().any(|o| o.config.name == b.config.name) {
+                out.push(b);
+            }
+        }
         for n in &self.fallback_chain {
             if let Some(b) = self.get(n).filter(|b| b.config.enabled)
                 && !out.iter().any(|o| o.config.name == b.config.name)

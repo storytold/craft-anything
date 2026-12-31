@@ -5283,6 +5283,7 @@ mod tests {
     /// Choosing which local server answers opens ports, so the click returns before the run starts.
     #[test]
     fn an_unnamed_local_builder_is_chosen_off_the_window_thread() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let d = tempfile::tempdir().unwrap();
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
@@ -5290,7 +5291,7 @@ mod tests {
             name: "Lemonade".into(),
             kind: craft_anything_ai::BackendKind::OpenaiCompatible,
             model: "qwen".into(),
-            base_url: Some("http://127.0.0.1:9/v1".into()),
+            base_url: Some(format!("http://{}/v1", answering.local_addr().unwrap())),
             ssh_host: None,
             enabled: true,
         };
@@ -5317,6 +5318,53 @@ mod tests {
         assert!(app.pending_builder.is_empty(), "the window read the worker's choice");
         assert_eq!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref(), Some("Lemonade"));
         assert!(app.runs.is_running(&ws.root));
+    }
+
+    /// When no local server answers, the worker's choice is an error that names the servers it
+    /// tried, and no run starts with a server that did not answer.
+    #[test]
+    fn an_unnamed_local_builder_that_does_not_answer_is_reported_and_nothing_starts() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let local = craft_anything_ai::BackendConfig {
+            name: "Lemonade".into(),
+            kind: craft_anything_ai::BackendKind::OpenaiCompatible,
+            model: "qwen".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![local.clone()];
+        let mut cfg = craft_anything_ai::AiConfig { local_first: true, ..Default::default() };
+        cfg.upsert(craft_anything_ai::BackendEntry { config: local, options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+        let seen = std::sync::Arc::new(craft_anything_platform::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+        let mut inner = craft_anything_ai::rebuild::StandIns::new().starter();
+        app.runs = craft_anything_ai::rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            *seen_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = opts.backend.clone();
+            inner(hub, ws, opts)
+        }));
+        app.workspace = Some(ws.clone());
+        app.continue_build();
+        assert_eq!(app.pending_builder.len(), 1, "the choice is still running when the click returns");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pending_builder.len() == 1 && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pending_builder.is_empty(), "the window read the worker's choice");
+        assert!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none(), "no run started");
+        assert!(!app.runs.is_running(&ws.root));
+        assert!(
+            app.state.feed.iter().any(|i| matches!(i, FeedItem::Error { message, .. } if message.contains("none of these answered: Lemonade"))),
+            "{:?}",
+            app.state.feed
+        );
     }
 }
 

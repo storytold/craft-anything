@@ -770,17 +770,20 @@ mod tests {
         assert_eq!(seen.lock().unwrap().as_deref(), Some("Agent"));
     }
 
-    /// An unnamed local_first choice is made once: the run that starts is given that name, and a
-    /// queued run is given the name resolved on its own turn, not looked up again inside startup.
+    /// An unnamed local_first choice is made once: the run that starts is given the name of the
+    /// server that answered, and a queued run is given the name resolved when it was queued, not
+    /// looked up again inside startup.
     #[test]
     fn an_automatic_builder_is_resolved_once_for_admission_and_startup() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let d = tempfile::tempdir().unwrap();
         let ws = |n: &str| Workspace::create(d.path(), n, "A game", TargetRef::None).unwrap();
         let (a, b) = (ws("A"), ws("B"));
         let mut session = craft_anything_engine::testing::session();
-        session.settings.ai = toml::from_str(
-            "local_first = true\n[[backends]]\nname = \"Lemonade\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
-        )
+        session.settings.ai = toml::from_str(&format!(
+            "local_first = true\n[[backends]]\nname = \"Lemonade\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:{}/v1\"\n",
+            answering.local_addr().unwrap().port()
+        ))
         .unwrap();
         let hub = AiHub::new(Arc::new(Engine::new(session)));
         let fake = StandIns::new();
@@ -804,13 +807,15 @@ mod tests {
     /// and does not choose again (choosing can open connections, and `poll` runs on the window).
     #[test]
     fn a_queued_run_keeps_the_builder_chosen_when_it_was_queued() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let d = tempfile::tempdir().unwrap();
         let ws = |n: &str| Workspace::create(d.path(), n, "A game", TargetRef::None).unwrap();
         let (a, b) = (ws("A"), ws("B"));
         let mut session = craft_anything_engine::testing::session();
-        session.settings.ai = toml::from_str(
-            "local_first = true\n[[backends]]\nname = \"Lemonade\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:9/v1\"\n",
-        )
+        session.settings.ai = toml::from_str(&format!(
+            "local_first = true\n[[backends]]\nname = \"Lemonade\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:{}/v1\"\n",
+            answering.local_addr().unwrap().port()
+        ))
         .unwrap();
         let hub = AiHub::new(Arc::new(Engine::new(session)));
         let fake = StandIns::new();
@@ -832,5 +837,67 @@ mod tests {
             })
             .expect("the queued run reports why it could not start");
         assert!(message.contains("is turned off"), "the queued run kept its builder: {message}");
+    }
+
+    fn local_server(name: &str, port: u16) -> String {
+        format!("[[backends]]\nname = \"{name}\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\n")
+    }
+
+    /// A port that nothing listens on: bound, then released.
+    fn closed_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn local_first_config(text: &str) -> crate::AiConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    /// The first local server refuses connections and the second answers: the second builds,
+    /// although it is not named in `fallback_chain`.
+    #[test]
+    fn a_refused_first_local_server_gives_way_to_the_second_that_answers() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = local_first_config(&format!(
+            "local_first = true\n{}{}",
+            local_server("Lemonade", closed_port()),
+            local_server("LM Studio", answering.local_addr().unwrap().port())
+        ));
+        let names: Vec<&str> = cfg.builder_candidates().iter().map(|b| b.config.name.as_str()).collect();
+        assert_eq!(names, ["Lemonade", "LM Studio"]);
+        assert_eq!(builder_backend(&cfg, None).unwrap().config.name, "LM Studio");
+    }
+
+    /// No candidate answers: the choice is an error that names them, not the first one.
+    #[test]
+    fn when_no_local_server_answers_the_build_is_refused_and_names_them() {
+        let cfg = local_first_config(&format!("local_first = true\n{}{}", local_server("Lemonade", closed_port()), local_server("LM Studio", closed_port())));
+        let err = builder_backend(&cfg, None).unwrap_err();
+        assert!(err.message.contains("none of these answered: Lemonade, LM Studio"), "{}", err.message);
+    }
+
+    /// A builder named for the build is kept even when its server does not answer, and even when
+    /// another local server does.
+    #[test]
+    fn a_named_builder_is_kept_without_a_reachability_check() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = local_first_config(&format!(
+            "local_first = true\n{}{}",
+            local_server("Lemonade", closed_port()),
+            local_server("LM Studio", answering.local_addr().unwrap().port())
+        ));
+        assert_eq!(builder_backend(&cfg, Some("Lemonade")).unwrap().config.name, "Lemonade");
+    }
+
+    /// A Builder named in `[ai.roles]` is tried before the other local servers.
+    #[test]
+    fn a_builder_named_in_roles_comes_before_the_other_local_servers() {
+        let cfg = local_first_config(&format!(
+            "local_first = true\n[roles]\nbuilder = \"LM Studio\"\n{}{}",
+            local_server("Lemonade", closed_port()),
+            local_server("LM Studio", closed_port())
+        ));
+        let names: Vec<&str> = cfg.builder_candidates().iter().map(|b| b.config.name.as_str()).collect();
+        assert_eq!(names, ["LM Studio", "Lemonade"]);
     }
 }

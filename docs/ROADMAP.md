@@ -1011,7 +1011,10 @@ been run live.
       estimate per picture isn't every model's cost (review of #1175)
 - [ ] With `[ai] local_first` on, a build that names no builder uses the first enabled local
       server that answers, chosen off the window thread, and never a cloud backend on its own
-      (#2460, in PR #2256). Not yet run against a live local server
+      (#2460, in PR #2256). Every enabled local server is tried in turn, then `fallback_chain`;
+      when none answers, the build does not start and says which ones were tried. A named
+      builder stays named. Not yet run against a live local server
+      Claimed: supersfera-online, branch feature/r5.4-local-first
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
