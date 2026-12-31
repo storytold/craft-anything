@@ -20,13 +20,14 @@ use crate::theme::{self, ControlSize, Tokens};
 use crate::tooltip::{Hover as _, Tip};
 use crate::{CraftApp, feed_view, icons, widgets};
 use craft_anything_ai::rebuild::feed::FeedId;
+use craft_anything_engine::feed::FeedStamp;
 use craft_anything_engine::inbox::RequestKind;
 use craft_anything_engine::workspace::Workspace;
 use egui::{Id, Rect, Sense, Ui, Vec2, pos2, vec2};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What a row is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +152,11 @@ fn part(item: &FeedItem) -> Part {
 /// The outline's rows for a conversation, oldest first: the work between two rows folded into
 /// one, worded as the feed words its folded work.
 pub fn rows(feed: &Feed) -> Vec<Row> {
+    rows_from(feed, 0)
+}
+
+/// [`rows`] from item `from` on: the first one, or one right after an item with a row of its own.
+fn rows_from(feed: &Feed, from: usize) -> Vec<Row> {
     let mut out = Vec::new();
     let mut work: Option<Range<usize>> = None;
     let close = |work: &mut Option<Range<usize>>, out: &mut Vec<Row>| {
@@ -162,7 +168,9 @@ pub fn rows(feed: &Feed) -> Vec<Row> {
             out.push(Row { id, at_ms: feed.at_ms(run.start), span: run, kind: Kind::Work, line: what });
         }
     };
-    for (i, item) in feed.iter().enumerate() {
+    for (i, item) in feed.iter().enumerate().skip(from) {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Row);
         match part(item) {
             Part::Work => match &mut work {
                 Some(run) => run.end = i + 1,
@@ -185,43 +193,33 @@ pub fn rows(feed: &Feed) -> Vec<Row> {
 /// Whether `row` is kept by `filters` (none: every row). The kinds chosen add up; Starred keeps
 /// only rows whose item is in `starred`, of the kinds chosen.
 pub fn keeps(row: &Row, filters: &BTreeSet<Filter>, starred: &HashSet<u64>) -> bool {
-    let kinds: Vec<Filter> = filters.iter().copied().filter(|f| *f != Filter::Starred).collect();
-    let kind_ok = kinds.is_empty() || kinds.iter().any(|f| f.kind_matches(row.kind));
+    let mut kinds = filters.iter().filter(|f| **f != Filter::Starred).peekable();
+    let kind_ok = kinds.peek().is_none() || kinds.any(|f| f.kind_matches(row.kind));
     let star_ok = !filters.contains(&Filter::Starred) || row.id.number().is_some_and(|n| starred.contains(&n));
     kind_ok && star_ok
 }
 
-/// A short fingerprint of what the rows are built from, so they are built again only when it
-/// changes: each item's id, kind and the lengths that change as it grows or is answered.
-fn fingerprint(feed: &Feed) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for e in feed.entries() {
-        e.id.hash(&mut h);
-        std::mem::discriminant(e.item).hash(&mut h);
-        match e.item {
-            FeedItem::User(u) => u.text().len().hash(&mut h),
-            FeedItem::Agent { text, .. } => text.len().hash(&mut h),
-            FeedItem::Step { text, .. } => text.len().hash(&mut h),
-            FeedItem::Work { tools, notes } => (tools.len(), tools.iter().filter(|(_, d)| d.is_some()).count(), notes.len()).hash(&mut h),
-            FeedItem::Check(c) => (c.number, c.passed, c.similarity.map(f64::to_bits)).hash(&mut h),
-            FeedItem::Error { message, .. } => message.len().hash(&mut h),
-            FeedItem::Ask { request, answer, .. } => (request.title.len(), answer.is_some()).hash(&mut h),
-            FeedItem::Plan(_) | FeedItem::PlanDismissed | FeedItem::Paused => {}
-        }
-        e.at_ms.hash(&mut h);
-    }
-    h.finish()
+/// The rows its filters keep, with what they were worked out for.
+struct Shown {
+    rows: Arc<Vec<Row>>,
+    filters: BTreeSet<Filter>,
+    starred: Arc<HashSet<u64>>,
+    /// Their places among `rows`.
+    kept: Arc<Vec<usize>>,
 }
 
 /// The outline's state: the rows as last built, each project's filters for this session, and where
 /// the feed and the keyboard are.
 #[derive(Default)]
 pub struct Outline {
-    built: Option<(PathBuf, u64, String)>,
-    rows: Vec<Row>,
+    /// The conversation the rows are of, and their language.
+    built: Option<(FeedStamp, String)>,
+    rows: Arc<Vec<Row>>,
+    shown: Option<Shown>,
     filters: HashMap<PathBuf, BTreeSet<Filter>>,
-    /// The row the list's keyboard is on (its one place for Tab).
+    /// The row the list's keyboard is on (its one place for Tab), and where that was in the list.
     active: Option<FeedId>,
+    active_at: usize,
     /// An item to bring into view and give the keyboard, chosen here (`crate::project` does it).
     pub goto: Option<(PathBuf, FeedId)>,
     /// The feed's item at the top of its view on the last frame.
@@ -237,14 +235,46 @@ impl Outline {
         self.filters.get(root).cloned().unwrap_or_default()
     }
 
-    /// The conversation's rows, built again if it changed since.
-    fn rows_for(&mut self, root: &Path, feed: &Feed) -> &[Row] {
-        let key = (root.to_path_buf(), fingerprint(feed), crate::i18n::language());
+    /// The conversation's rows. When it changed since, they are built again from there.
+    fn rows_for(&mut self, feed: &Feed) -> Arc<Vec<Row>> {
+        let key = (feed.stamp(), crate::i18n::language());
         if self.built.as_ref() != Some(&key) {
-            self.rows = rows(feed);
+            let unchanged = self.built.as_ref().filter(|(_, language)| *language == key.1).map_or(0, |(then, _)| feed.unchanged_since(*then));
+            // After a row that is one item: a run of work goes by what comes after it too.
+            let kept = self.rows.iter().rposition(|r| r.kind != Kind::Work && r.span.start < unchanged).map_or(0, |at| at + 1);
+            // Let go of first, so the rows aren't copied to be changed.
+            self.shown = None;
+            let rows = Arc::make_mut(&mut self.rows);
+            rows.truncate(kept);
+            let from = rows.last().map_or(0, |r| r.span.end);
+            rows.extend(rows_from(feed, from));
             self.built = Some(key);
         }
-        &self.rows
+        self.rows.clone()
+    }
+
+    /// Where the rows its filters keep are among `rows`, worked out again when any of that changed.
+    fn kept(&mut self, rows: &Arc<Vec<Row>>, filters: &BTreeSet<Filter>, starred: &Arc<HashSet<u64>>) -> Arc<Vec<usize>> {
+        let same = |s: &&Shown| Arc::ptr_eq(&s.rows, rows) && s.filters == *filters && Arc::ptr_eq(&s.starred, starred);
+        if let Some(shown) = self.shown.as_ref().filter(same) {
+            return shown.kept.clone();
+        }
+        let kept: Arc<Vec<usize>> = Arc::new(rows.iter().enumerate().filter(|(_, r)| keeps(r, filters, starred)).map(|(i, _)| i).collect());
+        self.shown = Some(Shown { rows: rows.clone(), filters: filters.clone(), starred: starred.clone(), kept: kept.clone() });
+        kept
+    }
+}
+
+/// The rows in the list, in order.
+#[derive(Clone, Copy)]
+struct Listed<'a> {
+    rows: &'a [Row],
+    kept: &'a [usize],
+}
+
+impl<'a> Listed<'a> {
+    fn get(&self, i: usize) -> Option<&'a Row> {
+        self.rows.get(*self.kept.get(i)?)
     }
 }
 
@@ -310,10 +340,8 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         app.outline.filters.insert(root.clone(), filters.clone());
     }
     ui.add_space(theme::space::SM);
-    let feed = std::mem::take(&mut app.state.feed);
-    let all = app.outline.rows_for(&root, &feed).to_vec();
-    app.state.feed = feed;
-    let shown: Vec<&Row> = all.iter().filter(|r| keeps(r, &filters, &starred)).collect();
+    let all = app.outline.rows_for(&app.state.feed);
+    let shown = app.outline.kept(&all, &filters, &starred);
     // How many of how many: said politely when it changes.
     let count = trf("{n} of {total}", &[("n", &shown.len().to_string()), ("total", &all.len().to_string())]);
     let c = ui.add(egui::Label::new(egui::RichText::new(&count).size(theme::SMALL).color(t.text_dim)).selectable(false));
@@ -333,7 +361,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
     let top = app.outline.top.as_ref().filter(|(r, _)| *r == root).map(|(_, i)| *i);
     // The rows are a list of their own for screen readers, named as the tab is.
-    let scope = ui.scope_builder(egui::UiBuilder::new().id_salt("outline-list"), |ui| (list(app, ui, &shown, &starred, &builder, top), ui.unique_id()));
+    let scope = ui.scope_builder(egui::UiBuilder::new().id_salt("outline-list"), |ui| {
+        (list(app, ui, Listed { rows: &all, kept: &shown }, &starred, &builder, top), ui.unique_id())
+    });
     let ((chosen, list_id), r) = (scope.inner, scope.response.rect);
     let name = tr("Outline");
     ui.ctx().accesskit_node_builder(list_id, |node| {
@@ -429,21 +459,27 @@ fn chips(ui: &mut Ui, filters: &mut BTreeSet<Filter>) {
 
 /// The rows, drawing only those in view (and the one with the keyboard). Returns the item of a
 /// row that was chosen.
-fn list(app: &mut CraftApp, ui: &mut Ui, shown: &[&Row], starred: &HashSet<u64>, builder: &str, top: Option<usize>) -> Option<FeedId> {
+fn list(app: &mut CraftApp, ui: &mut Ui, shown: Listed<'_>, starred: &HashSet<u64>, builder: &str, top: Option<usize>) -> Option<FeedId> {
     let t = Tokens::get(ui.ctx());
     let h = row_height();
     let width = ui.available_width();
-    let n = shown.len();
-    // The list's one place for Tab: the row it was on, else the current one, else the first.
-    let current = top.and_then(|i| shown.iter().position(|r| r.span.contains(&i) || r.span.start > i));
-    let active = app.outline.active.as_ref().and_then(|a| shown.iter().position(|r| &r.id == a)).or(current).unwrap_or(0);
+    let n = shown.kept.len();
+    // The list's one place for Tab: the row it was on, else the current one, else the first. The
+    // current one is the first that ends past the item at the top, as the rows are in order.
+    let ends_before = |i: usize| shown.kept.partition_point(|at| shown.rows.get(*at).is_some_and(|r| r.span.end <= i));
+    let current = top.map(ends_before).filter(|at| *at < n);
+    let is_active = |at: &usize| shown.get(*at).map(|r| &r.id) == app.outline.active.as_ref();
+    let was_active = app.outline.active.as_ref().and_then(|_| Some(app.outline.active_at).filter(is_active).or_else(|| (0..n).find(is_active)));
+    let active = was_active.or(current).unwrap_or(0);
+    let id_of = |i: usize| shown.get(i).map(|r| r.id.clone());
+    let active_id = id_of(active)?;
     let (_, area) = ui.allocate_space(vec2(width, h * n as f32));
     let at = |i: usize| Rect::from_min_size(pos2(area.left(), area.top() + h * i as f32), vec2(width, h));
     // The keyboard: the arrow keys, Home and End move between rows.
-    let focused = ui.memory(|m| m.has_focus(row_id(&shown[active].id)));
+    let focused = ui.memory(|m| m.has_focus(row_id(&active_id)));
     let mut moved_to = None;
     if focused {
-        ui.memory_mut(|m| m.set_focus_lock_filter(row_id(&shown[active].id), egui::EventFilter { vertical_arrows: true, ..Default::default() }));
+        ui.memory_mut(|m| m.set_focus_lock_filter(row_id(&active_id), egui::EventFilter { vertical_arrows: true, ..Default::default() }));
         let to = ui.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
                 Some((active + 1).min(n - 1))
@@ -460,14 +496,14 @@ fn list(app: &mut CraftApp, ui: &mut Ui, shown: &[&Row], starred: &HashSet<u64>,
         moved_to = to.filter(|to| *to != active);
     }
     let active = moved_to.unwrap_or(active);
-    app.outline.active = Some(shown[active].id.clone());
+    (app.outline.active, app.outline.active_at) = (id_of(active), active);
     let clip = ui.clip_rect();
     let first = (((clip.top() - area.top()) / h).floor().max(0.0) as usize).min(n);
     let last = (((clip.bottom() - area.top()) / h).ceil().max(0.0) as usize).min(n);
     let mut chosen = None;
     let draw: Vec<usize> = (first..last).chain((!(first..last).contains(&active)).then_some(active)).collect();
     for i in draw {
-        let row = shown[i];
+        let Some(row) = shown.get(i) else { continue };
         let state = RowState {
             tab_stop: i == active,
             current: current == Some(i) && row.span.contains(&top.unwrap_or(usize::MAX)),
@@ -475,12 +511,12 @@ fn list(app: &mut CraftApp, ui: &mut Ui, shown: &[&Row], starred: &HashSet<u64>,
         };
         let resp = row_ui(ui, at(i), row, state, builder, &t);
         if resp.clicked() {
-            app.outline.active = Some(row.id.clone());
+            (app.outline.active, app.outline.active_at) = (Some(row.id.clone()), i);
             chosen = Some(row.id.clone());
         }
     }
-    if let Some(to) = moved_to {
-        ui.memory_mut(|m| m.request_focus(row_id(&shown[to].id)));
+    if let Some((to, id)) = moved_to.and_then(|to| Some((to, id_of(to)?))) {
+        ui.memory_mut(|m| m.request_focus(row_id(&id)));
         ui.scroll_to_rect(at(to), None);
     }
     chosen
@@ -664,16 +700,43 @@ mod tests {
     fn rows_are_built_again_only_when_the_conversation_changes() {
         let mut f = feed();
         let mut o = Outline::default();
-        let root = Path::new("p");
-        let first = o.rows_for(root, &f).len();
+        let first = o.rows_for(&f).len();
         let key = o.built.clone();
-        o.rows_for(root, &f);
+        o.rows_for(&f);
         assert_eq!(o.built, key, "nothing changed: nothing built");
         if let Some(FeedItem::User(u)) = f.iter_mut().next() {
             *u = UserItem::Text("Something else entirely".into());
         }
-        assert_ne!(o.rows_for(root, &f)[0].line, "Make a site", "an item changed in place");
+        assert_ne!(o.rows_for(&f)[0].line, "Make a site", "an item changed in place");
         f.push(FeedItem::Error { message: "Another".into(), remediation: None, log: None });
-        assert!(o.rows_for(root, &f).len() > first, "an item added");
+        assert!(o.rows_for(&f).len() > first, "an item added");
+    }
+
+    /// Built again only from where the conversation changed, the rows are the ones it has now, and
+    /// so are the ones the filters keep.
+    #[test]
+    fn rows_built_again_from_a_change_are_the_conversations() {
+        let mut f = feed();
+        let mut o = Outline::default();
+        let (problems, starred) = (BTreeSet::from([Filter::Problems]), Arc::default());
+        type Change = fn(&mut Feed);
+        let changes: [Change; 8] = [
+            |f| f.push(FeedItem::Step { step: Step::Build, text: "More".into() }),
+            |f| f.push(FeedItem::Step { step: Step::Build, text: "And more".into() }),
+            |f| f.push(FeedItem::Agent { text: String::new(), streaming: true }),
+            |f| *f.last_mut().unwrap() = FeedItem::Agent { text: "Growing".into(), streaming: true },
+            |f| f.push(FeedItem::Error { message: "Another".into(), remediation: None, log: None }),
+            |f| drop(f.remove(3)),
+            |f| f.insert(5, FeedItem::Paused),
+            |f| f.retain(|i| !matches!(i, FeedItem::Error { .. })),
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            o.rows_for(&f);
+            change(&mut f);
+            let now = o.rows_for(&f);
+            assert_eq!(*now, rows(&f), "change {n}");
+            let kept: Vec<&Row> = o.kept(&now, &problems, &starred).iter().map(|i| &now[*i]).collect();
+            assert_eq!(kept, now.iter().filter(|r| r.kind == Kind::Problem).collect::<Vec<_>>(), "change {n}");
+        }
     }
 }

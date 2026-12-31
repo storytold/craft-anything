@@ -3354,10 +3354,17 @@ branch and merged into that one after review and green checks.
 - [ ] Read a project's small records off the UI thread: the queued requests (`follow_ups::read`),
       the suggested requests (`try_next::latest_round`), the rounds (`project_side::load_rounds`),
       the stars (`stars::of`), the saved selections (`selections::of`), and the project and its
-      waiting questions when a build ends (`after_build`)
-- [ ] The outline, the side panel and the find bar copy or go through the whole conversation on
+      waiting questions when a build ends (`after_build`). Each is read once after such an event,
+      never on every frame nor on the return to the window, and none grows with the conversation;
+      they still are read on the UI thread
+- [x] The outline, the side panel and the find bar copy or go through the whole conversation on
       every frame (`outline.rs`, `project_side.rs`, `find.rs`): keep what they need and update it
-      only when the conversation changes
+      only when the conversation changes; and a frame of the page goes through what is on screen,
+      not the whole conversation, also after its width changed, with the keyboard in it or with
+      text selected in it (`feed_layout.rs`) — PR #3468
+- [ ] With a screen reader, or any program that asks Windows, macOS or Linux what the window shows,
+      the whole conversation is laid out on every frame (about 30 ms in a release build with 4,500
+      items): tell it of the messages out of view without laying them out again
 - [ ] Queue pictures and videos with a follow-up; start a queued follow-up without the desktop
       app (today only the app starts one when a build ends)
 

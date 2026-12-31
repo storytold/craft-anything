@@ -27,7 +27,8 @@ use craft_anything_ai::rebuild::Step;
 use craft_anything_engine::workspace::rounds::{self, ListVerdict, RoundEnd, RoundRecord};
 use craft_anything_engine::workspace::{CheckResult, Workspace};
 use egui::{Id, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the builder may say nothing while it builds before the panel says it may be stuck.
@@ -47,7 +48,7 @@ const TILE_VALUE: f32 = theme::LEAD;
 
 /// The side panel: its tabs, and what the chosen one shows.
 pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
-    load_rounds(app, ws);
+    load_rounds(app, &ws.root);
     // The scroll bar's room, with a gap beside the content, is set aside by the scroll area
     // (`theme::SCROLL_ROOM`).
     ui.add_space(theme::space::XS);
@@ -70,10 +71,12 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
 
 /// Reads the project's rounds when they aren't known yet (first shown, reopened, or a round
 /// ended); never on every frame.
-pub(crate) fn load_rounds(app: &mut CraftApp, ws: &Workspace) {
-    if !app.rounds.contains_key(&ws.root) {
-        let read = rounds::read(&ws.root).map_err(|e| e.for_people());
-        app.rounds.insert(ws.root.clone(), read);
+pub(crate) fn load_rounds(app: &mut CraftApp, root: &Path) {
+    if !app.rounds.contains_key(root) {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Read);
+        let read = rounds::read(root).map(Arc::new).map_err(|e| e.for_people());
+        app.rounds.insert(root.to_path_buf(), read);
     }
 }
 
@@ -651,7 +654,7 @@ fn sparkline(ui: &mut Ui, history: &[(u32, f64)], good: f64, t: &Tokens) {
 /// was built, one quiet line.
 fn tiles(app: &CraftApp, ui: &mut Ui, ws: &Workspace) {
     let t = Tokens::get(ui.ctx());
-    let records = app.rounds.get(&ws.root).and_then(|r| r.as_ref().ok()).map(Vec::as_slice).unwrap_or_default();
+    let records = app.rounds.get(&ws.root).and_then(|r| r.as_ref().ok()).map(|r| r.as_slice()).unwrap_or_default();
     let clock = app.usage.get(&ws.root);
     if records.is_empty() && ws.manifest.checks.is_empty() && !clock.is_some_and(crate::usage::ProjectClock::shown) {
         ui.add(
@@ -725,13 +728,13 @@ fn tile_frame(ui: &mut Ui, tile: &Tile, w: f32, min_h: f32, t: &Tokens) -> f32 {
 // ---- Checks -----------------------------------------------------------------------------------
 
 fn checks(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
-    let read = app.rounds.get(&ws.root).cloned().unwrap_or(Ok(Vec::new()));
+    let read = app.rounds.get(&ws.root).cloned().unwrap_or(Ok(Arc::default()));
     let records = match read {
         Ok(r) => r,
         Err(why) => {
             crate::notice::Notice::warning(&why).show(ui);
             ui.add_space(theme::space::SM);
-            Vec::new()
+            Arc::default()
         }
     };
     let list = entries(&records, &ws.manifest.checks);

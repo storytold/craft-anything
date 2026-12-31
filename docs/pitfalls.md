@@ -2153,3 +2153,58 @@ drawn, so a drag has frames without a change. One of those counted as the end of
 conversation was laid out on it and the page was drawn twice on three frames in a row. What ends
 when something keeps still waits for some frames and some time (`motion::keeps_still`), and a test
 of a drag also changes it on every second frame, every third and irregularly.
+
+**Frame time was checked with short conversations.** What is out of view was skipped, and a frame
+still went through every item, looked for the plan and the questions, copied lists and compared them.
+A click on a word or the keyboard on any control laid out the whole conversation on every frame, and
+so did the one frame after each slide (120 ms with 4,500 items in a debug build). Measure with a long
+conversation and a short one side by side (`frame_time_tests::frame_times`), in each state the page
+can be in, and look at the worst frame, not only the middle one. Keep what is made from the
+conversation with its `Feed::stamp`, build it again from `Feed::unchanged_since`, and test that by
+counting the work, not the time.
+
+**Items out of view were measured where they are, a few on each frame.** Each few changed the height
+of what is above the view, so the conversation moved and the page was drawn again on frame after
+frame. Measure them apart from the page, and take the new heights and the new scroll offset together
+on the next frame (`project::measure_again`).
+
+**An explicit scroll offset ended every other scroll.** `ScrollArea::vertical_scroll_offset` drops the
+scroll that is easing and stops keeping to the end, so the offset that made up for new heights left a
+jump far from its target, and a reply coming in out of view. While something is on its way nothing
+else sets the offset, what it goes to is asked for again until it is there (`FeedAnchor::aim`), and
+the end is followed frame by frame. Drive every way to scroll, and new words at the end, on the frames
+right after a change and halfway through it.
+
+**A widget was laid out twice in one frame, once out of view.** The second, disabled one had the same
+id, so egui took the keyboard from the first. What is measured apart leaves out what is drawn already.
+
+**A test of a slide changed no width.** At 1280 points the conversation's column is as wide with a pane
+open as without, so the check of its heights after the slide compared a number with itself. Assert
+first that what the test changes did change.
+
+**A cost was paid for something the library didn't do.** The whole conversation was laid out to keep a
+text selection that is scrolled out of view, and egui drops that selection all the same: a label out
+of view never reaches its selection code. Test that a costly special case does what it is for.
+
+**A kept height outlived what decided it.** A folded run of work has no items to lay out, so theirs
+kept the heights of the old width, and a jump past the run, once open, landed far off. When heights
+are measured again, forget those of what isn't laid out.
+
+**A rule about laying things out once had an exception per case.** What was drawn was told from what
+is measured out of view by a mark, which the last item doesn't have: it was laid out twice, and its
+run lost the keyboard. Keep what this frame laid out by its id, ask only that, and assert it
+(`Pass::laid_out`).
+
+**Heights changed while the scroll bar was held.** egui turns the pointer's place on the bar into a
+share of the content's height on every frame, whatever offset it is given, so a conversation whose
+heights were being measured ran on under a pointer that kept still. Leave the heights of what is out of
+view alone while the bar is held (`project::draw_items`), and test each correction with the pointer down.
+
+**"Nothing in view" was taken for "at the start".** In a low window the Continue card alone fills the
+view, no message is in it, and the item to measure around fell back to the first one: what got taller
+over the card was counted as under it. A fallback is a claim about where the person is; make it the
+right one, and test the lowest view with only what comes after the last message in it.
+
+**Looking for an item changed all the ones looked at.** `Feed::iter_mut` counts every item it gives
+out as changed, so a search with it for one that isn't there marked the whole conversation changed at
+the end of a checklist's tool call. Look with `iter`, then change with `get_mut`.

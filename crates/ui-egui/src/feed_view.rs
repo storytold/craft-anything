@@ -69,8 +69,19 @@ pub enum Block {
 /// the build is shown (`breaks`: the positions questions are drawn before), so questions, cards
 /// and messages are never inside a fold.
 pub fn blocks(items: &[FeedItem], advanced: bool, breaks: &[usize], running: bool) -> Vec<Block> {
+    blocks_from(items, 0, advanced, breaks, running)
+}
+
+/// Whether `item` ends the work before it, so what comes after it changes nothing before it.
+pub(crate) fn ends_work(item: &FeedItem, advanced: bool) -> bool {
+    kind(item, advanced) == Kind::Other
+}
+
+/// [`blocks`] from item `from` on: the first one, or one that comes after an item that
+/// [`ends_work`].
+pub(crate) fn blocks_from(items: &[FeedItem], from: usize, advanced: bool, breaks: &[usize], running: bool) -> Vec<Block> {
     let mut out = Vec::new();
-    let mut i = 0;
+    let mut i = from;
     while i < items.len() {
         if kind(&items[i], advanced) != Kind::Work {
             out.push(Block::Item(i));

@@ -3,6 +3,7 @@
 //! approval cards, and a box to ask for changes. Technical detail (each tool the agent used)
 //! stays folded away in Simple mode.
 
+use crate::feed_layout::{self, LastDrawn, Places, Spot};
 use crate::i18n::{tr, trf};
 use crate::icons::Meaning;
 use crate::make::{self, resolve_target};
@@ -23,6 +24,7 @@ use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace
 use egui::{Color32, RichText, Ui, Vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A run that reported its end, until it is seen to have stopped.
 pub(crate) struct Ending {
@@ -1188,8 +1190,9 @@ pub(crate) fn plan_status_shown(status: PlanStatus, working: bool) -> PlanStatus
 }
 
 /// The open project's checklist, if the builder made one and the person hasn't folded it (#504).
-fn plan(feed: &[FeedItem]) -> Option<&[PlanStep]> {
-    craft_anything_engine::feed::visible_plan(feed)
+fn plan(app: &mut CraftApp) -> Option<&[PlanStep]> {
+    app.known.update(&app.state.feed);
+    app.known.plan(&app.state.feed)
 }
 
 /// How tall the plan's steps get before they scroll, unless the person dragged the divider above
@@ -1781,7 +1784,8 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let page_to_be = app.state.panes.page_to_be();
     // What needs the person sits between the feed and the composer, at most its share of the
     // pane, and gives way to the composer before the feed does (it scrolls inside itself).
-    let pending = crate::needs_you::pending(&app.state.feed);
+    app.known.update(&app.state.feed);
+    let pending = app.known.pending.clone();
     // The builder's open questions, this project's only.
     let unknowns: Vec<String> = if app.facts.root == ws.root { app.facts.open_questions.clone() } else { Vec::new() };
     // What "Answer", "You decide" or a suggested next request wrote on the frame before goes
@@ -1810,7 +1814,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
     let queued_shown = !queued.is_empty() || queued_error.is_some();
     let needs_you = !pending.is_empty() || !unknowns.is_empty() || !suggestions.is_empty() || queued_shown;
     let running = app.running();
-    let steps: Option<Vec<PlanStep>> = plan(&app.state.feed).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)).map(<[PlanStep]>::to_vec);
+    let steps: Option<Vec<PlanStep>> = plan(app).filter(|p| running || p.iter().any(|s| s.status != PlanStatus::Done)).map(<[PlanStep]>::to_vec);
     // The smallest window at 200% has no height for the prompt box as it usually is with what
     // waits and what answers it, or with a few lines of the feed: the page's margins and the box
     // give way then. With no height for a request even so, the feed keeps its whole card
@@ -1977,7 +1981,21 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let checks = crate::selecting::column(app, ui.ctx(), &ws.root);
         let left = checks.width();
         let frame = ui.ctx().cumulative_frame_nr();
-        let hold = app.feed_anchor.begin(ui.ctx(), &ws.root, [left, max_w]) && app.outline.goto.is_none();
+        let now = ui.input(|i| i.time);
+        let at_once = app.feed_heights.stale.is_some() && feed_layout::needs(ui, &app.feed_heights.last, &app.state.feed).whole;
+        let in_feed = |i: &egui::InputState| i.pointer.latest_pos().is_some_and(|p| feed_rect.contains(p));
+        // The person scrolls, or takes hold of it: it isn't on its way to anything any more.
+        if scroll_by != 0.0 || ui.input(|i| in_feed(i) && (i.smooth_scroll_delta().y != 0.0 || i.pointer.any_pressed())) {
+            app.feed_anchor.aim = None;
+        }
+        if jump {
+            app.feed_anchor.aim(Target::End, now);
+        }
+        let jump = app.feed_anchor.aim.as_ref().is_some_and(|aim| aim.at == Target::End);
+        if scroll_by != 0.0 {
+            app.feed_anchor.easing = now + SCROLL_EASES;
+        }
+        let hold = app.feed_anchor.begin(ui.ctx(), &ws.root, [left, max_w], at_once) && app.outline.goto.is_none();
         // Wrapped to another width its messages change height, and only once they are laid out is it
         // known where they go. A width that changes once is drawn again, so what takes clicks is
         // right too; one that goes on changing (the window's edge is dragged) would be drawn twice
@@ -1991,16 +2009,16 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let shown: f32 = anchor.spans.iter().filter(|s| s.max > anchor.offset && s.min < anchor.offset + anchor.view).map(|s| s.span()).sum();
         let layer = ui.layer_id();
         // It keeps to its end, unless the person or something they chose goes elsewhere.
-        let mut keeps_end = !hold && app.feed_anchor.ended && app.outline.goto.is_none() && !jump && scroll_by <= 0.0;
+        let mut keeps_end = !hold && app.feed_anchor.ended && app.outline.goto.is_none() && !jump && scroll_by <= 0.0 && app.feed_anchor.aim.is_none();
         let feed_area = ui.allocate_ui_with_layout(rest, egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_height(rest.y);
-            let now = ui.input(|i| i.time);
-            let scrolls = scroll_by > 0.0
-                || ui.input(|i| {
-                    i.pointer.latest_pos().is_some_and(|p| feed_rect.contains(p))
-                        && (i.smooth_scroll_delta().y > 0.0 || (i.any_touches() && i.pointer.delta().y > 0.0))
-                });
-            let end = if app.feed_anchor.scroll_to.is_none() && app.outline.goto.is_none() { app.feed_anchor.end_in(rest.y, scrolls, now) } else { None };
+            let scrolls = scroll_by > 0.0 || ui.input(|i| in_feed(i) && (i.smooth_scroll_delta().y > 0.0 || (i.any_touches() && i.pointer.delta().y > 0.0)));
+            if scrolls {
+                app.feed_anchor.leave(now);
+            }
+            let grown = app.feed_anchor.grown();
+            let elsewhere = app.outline.goto.is_some() || app.feed_anchor.aim.is_some();
+            let end = if app.feed_anchor.scroll_to.is_none() && !elsewhere { app.feed_anchor.end_in(rest.y, now) } else { None };
             keeps_end &= !scrolls && !app.feed_anchor.leaves(now);
             let area = egui::ScrollArea::vertical()
                 .named(tr("Project feed"))
@@ -2008,7 +2026,9 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 .max_height(rest.y)
                 .auto_shrink([false, false])
                 .stick_to_bottom(!hold && !app.feed_anchor.leaves(now));
-            match app.feed_anchor.scroll_to.take().or(end) {
+            // Both of what is to be scrolled to go by what is there now.
+            let to = app.feed_anchor.scroll_to.take().map(|y| grown.unwrap_or(y));
+            match to.or(end).or(grown) {
                 Some(y) => area.vertical_scroll_offset(y),
                 None => area,
             }
@@ -2024,7 +2044,7 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
                 let spare = match overdraw && !told {
                     // All of it is laid out anyway, and all of its heights change at once: in a long
                     // conversation its end can go anywhere.
-                    true if needs_whole_feed(ui) => rest.y + tall,
+                    true if feed_layout::needs(ui, &app.feed_heights.last, &app.state.feed).whole => rest.y + tall,
                     true => rest.y.max(shown),
                     false => 0.0,
                 };
@@ -2050,10 +2070,17 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui) {
         let moved = app.feed_anchor.take_moved();
         let most = (feed_area.inner.content_size.y - view.height()).max(0.0);
         app.feed_anchor.tall = feed_area.inner.content_size.y;
+        // As the scroll area names the bar of its second direction.
+        app.feed_anchor.bar = Some(feed_area.inner.id.with(1_usize));
         // Painted where its end was: the scroll area says it is at its end, but only the next frame
         // would show it there.
         let late = keeps_end && app.feed_anchor.rewraps(frame) && (most - painted.offset).abs() > 0.1;
-        let back = app.feed_anchor.scrolled(feed_area.inner.state.clamped_offset().y, most);
+        let measuring = app.feed_heights.stale.is_some() || app.feed_anchor.grown != [0.0; 2];
+        let back = app.feed_anchor.scrolled(feed_area.inner.state.clamped_offset().y, most, measuring, now);
+        if feed_area.inner.state.velocity().y != 0.0 {
+            // Flicked, it goes on by itself.
+            app.feed_anchor.easing = now + SCROLL_EASES;
+        }
         let to = if hold && moved.abs() > 0.1 {
             Some(((painted.offset + moved).clamp(0.0, most), "the conversation changed width"))
         } else {
@@ -2534,30 +2561,24 @@ fn feed(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, waiting: &[Note], room:
     // Waiting notes scroll with the conversation. The live activity comes after them so it
     // stays visible when the feed follows the latest work.
     waiting_notes(app, ui, waiting, &t);
-    let items = &app.state.feed;
+    app.known.update(&app.state.feed);
+    let (items, known) = (&app.state.feed, &app.known);
     // With a plan pinned below, it shows the work and the clock; one progress display, not two.
-    let pinned = plan(items).is_some();
+    let pinned = known.plan(items).is_some();
     let status_row =
         app.running() && !pinned && !matches!(items.last(), Some(FeedItem::Agent { streaming: true, .. }) | Some(FeedItem::Ask { answer: None, .. }));
     if status_row {
         // What it's on (the latest step) and how much it has done since, so progress is visible
         // even in Simple mode where the tool-by-tool work is hidden.
-        let step = items.iter().rposition(|i| matches!(i, FeedItem::Step { .. }));
         // The builder's own words for the step it's on, else the workflow's stage.
-        let doing = plan(items).and_then(|p| p.iter().find(|s| s.status == PlanStatus::Doing)).map(|s| s.doing.as_str());
+        let doing = known.plan(items).and_then(|p| p.iter().find(|s| s.status == PlanStatus::Doing)).map(|s| s.doing.as_str());
         let title = doing.or_else(|| {
-            step.and_then(|s| match &items[s] {
-                FeedItem::Step { text, .. } => Some(text.as_str()),
+            known.step.and_then(|s| match items.get(s) {
+                Some(FeedItem::Step { text, .. }) => Some(text.as_str()),
                 _ => None,
             })
         });
-        let done: usize = items[step.map_or(0, |s| s + 1)..]
-            .iter()
-            .map(|i| match i {
-                FeedItem::Work { tools, .. } => tools.iter().filter(|(_, d)| d.is_some()).count(),
-                _ => 0,
-            })
-            .sum();
+        let done = known.done_since;
         // The action under way: the command or file it's on, not only how many went before.
         let now = app.open_run().map(RebuildRun::activity_now);
         let detail =
@@ -2593,11 +2614,7 @@ fn now_words(app: &CraftApp, now: &ActivityNow) -> Option<String> {
     };
     // A card waiting for the person holds the action back: it hasn't started. A request can
     // come before its action is recorded; the card's own title says what it waits on then.
-    let open = app.state.feed.iter().find_map(|i| match i {
-        FeedItem::Ask { request, answer: None, .. } => Some(request),
-        _ => None,
-    });
-    if let Some(request) = open {
+    if let Some(request) = app.known.asked(&app.state.feed) {
         let what = now.current.as_ref().map_or_else(|| short(request.title.clone()), |(a, _)| words(a));
         return Some(trf("Waiting for your answer: {what}", &[("what", &what)]));
     }
@@ -2671,7 +2688,7 @@ pub(crate) fn reading_conversation(app: &CraftApp, root: &Path) -> bool {
 /// While the column of checkboxes slides in or out, or the window's edge is dragged, the width
 /// changes on every frame, and while a pane slides, once. What is out of view then keeps the height
 /// it had, so a long conversation isn't laid out again and again, nor before the first frame of a
-/// slide; once the width stays, every height is measured again.
+/// slide; once the width stays, every height is measured again, a few on each frame.
 #[derive(Default)]
 pub(crate) struct FeedHeights {
     /// The project, then the width, the usual width (`message_actions::beside` goes by it), the
@@ -2683,7 +2700,28 @@ pub(crate) struct FeedHeights {
     /// item's id (`true`), with its [`size_mark`] then, so a height stays with its item when items
     /// before it go (a folded checklist replaced).
     heights: HashMap<(FeedId, bool), (SizeMark, f32)>,
+    /// Where each part of the conversation is, so the ones out of view are stepped over at once.
+    places: Places,
+    /// The width changed and stays now: only these parts (none yet when it is empty) were measured
+    /// since, from what is in view outwards ([`measure_again`]). A few more are on each frame: all of a
+    /// long conversation at once would hold up the frame a slide ends on.
+    stale: Option<std::ops::Range<usize>>,
+    /// The frame that was last done on: once a frame, however often it is drawn.
+    remeasured: Option<u64>,
+    /// What was drawn last: the item the keyboard is in is needed though it is out of view.
+    last: LastDrawn,
 }
+
+impl FeedHeights {
+    /// Whether some heights may be those of another width.
+    fn unsettled(&self, anchor: &FeedAnchor) -> bool {
+        self.stale.is_some() || self.mixed || anchor.changed.is_some()
+    }
+}
+
+/// About how many items of the conversation out of view are measured again on a frame once its width
+/// has changed, as many as are drawn in a high window.
+const REMEASURED: usize = 64;
 
 /// The item that keeps its place in the view while the column of checkboxes or a pane slides in or
 /// out, or the window changes width: a narrower conversation can be taller, over that item too. It
@@ -2722,19 +2760,54 @@ pub(crate) struct FeedAnchor {
     /// How tall all of it was when it was last drawn, and the height it had to show in.
     tall: f32,
     view: f32,
+    /// By how much what is over its view, and all of it, got taller since ([`FeedAnchor::grew`]).
+    grown: [f32; 2],
     /// From where to where in the conversation each item drawn then was.
     spans: Vec<egui::Rangef>,
     /// Until when the person's last scroll up is easing, in the context's time.
     leaving: f64,
+    /// Until when a scroll in it may be easing, whatever asked for it. Setting how far it is
+    /// scrolled would end that where it is, so nothing else moves it before then.
+    easing: f64,
+    /// What it is on its way to: its end, or anything while its heights aren't those of its width.
+    aim: Option<Aim>,
+    /// Its scroll bar.
+    bar: Option<egui::Id>,
+}
+
+/// What the conversation is on its way to, asked for again on each frame until it is there: what it
+/// goes past is laid out as it comes into view, and moves what is under it.
+#[derive(Clone, Debug)]
+struct Aim {
+    at: Target,
+    since: f64,
+    /// On how many frames in a row it moved no more.
+    still: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    /// An item the outline or a link went to.
+    Item(FeedId),
+    /// The item with the find bar's match.
+    Match(FeedId),
+    /// "Jump to latest".
+    End,
 }
 
 /// How long a scroll by key or wheel can ease on, in seconds: egui's longest.
 const SCROLL_EASES: f64 = 0.3;
 
+/// For how long at least, in seconds, and for how many frames without a move the conversation is on
+/// its way to something ([`Aim`]); and for how long at most, should it never come to rest.
+const AIM_LEAST: f64 = 0.1;
+const AIM_STILL: u32 = 3;
+const AIM_MOST: f64 = 2.0;
+
 impl FeedAnchor {
     /// Before the conversation of `root` is drawn in `room` (see [`FeedAnchor::room`]): whether an
-    /// item keeps its place.
-    fn begin(&mut self, ctx: &egui::Context, root: &Path, room: [f32; 2]) -> bool {
+    /// item keeps its place. `at_once`: all of the heights still to be measured are on this frame.
+    fn begin(&mut self, ctx: &egui::Context, root: &Path, room: [f32; 2], at_once: bool) -> bool {
         if self.root != root {
             *self = FeedAnchor { root: root.to_path_buf(), room, ..Default::default() };
         }
@@ -2747,11 +2820,46 @@ impl FeedAnchor {
                 self.keeps_changing = self.changed.is_some();
             }
             self.changed = Some(now);
+        }
+        if self.room != room || at_once {
             self.follow |= self.ended && !self.holding;
             self.holding = true;
         }
         self.room = room;
+        if self.eases(ctx.input(|i| i.time)) {
+            // It goes somewhere else, and what is in view there is kept from then on.
+            self.holding = false;
+        }
         self.holding && self.at.is_some()
+    }
+
+    /// Whether a scroll in it is on its way, which nothing else is to end.
+    fn eases(&self, now: f64) -> bool {
+        self.aim.is_some() || now < self.easing
+    }
+
+    /// It is to go to `at`, and stays on its way until it is there or the person scrolls.
+    fn aim(&mut self, at: Target, now: f64) {
+        self.follow = false;
+        if self.aim.as_ref().is_none_or(|aim| aim.at != at) {
+            self.aim = Some(Aim { at, since: now, still: 0 });
+        }
+    }
+
+    /// The conversation was drawn scrolled to `offset`: whether it got where it was to go.
+    fn arrives(&mut self, offset: f32, now: f64) {
+        let Some(aim) = &mut self.aim else { return };
+        aim.still = if (offset - self.offset).abs() < 0.1 { aim.still + 1 } else { 0 };
+        // A scroll starts so slowly that its first frames can look like none.
+        let there = now - aim.since >= AIM_LEAST && (aim.still >= AIM_STILL || (aim.at == Target::End && self.ended));
+        if there || now - aim.since >= AIM_MOST {
+            (self.aim, self.easing) = (None, 0.0);
+        }
+    }
+
+    /// Its scroll bar, when that is on the page.
+    pub(crate) fn bar(&self, ctx: &egui::Context) -> Option<egui::Response> {
+        self.bar.and_then(|id| ctx.read_response(id))
     }
 
     /// Whether its room changed on this `frame`, in this pass or an earlier one.
@@ -2765,17 +2873,37 @@ impl FeedAnchor {
         self.changed.is_some() || self.measured == Some(frame)
     }
 
+    /// Items out of view turned out taller than they were taken to be, each by so much; the first
+    /// in view is `top`. The next frame has them so, and shows what this one did.
+    fn grew(&mut self, top: usize, taller: &[(usize, f32)], items: &Feed) {
+        let over = |i: usize| taller.iter().filter(|(at, _)| *at < i).map(|(_, by)| by).sum::<f32>();
+        let [above, all] = self.grown;
+        self.grown = [above + over(top), all + over(usize::MAX)];
+        if let Some((id, y)) = &mut self.at
+            && let Some(i) = items.position(id)
+        {
+            *y += over(i);
+        }
+    }
+
+    /// Where the conversation is to be scrolled to for that, if it was so since it was last drawn.
+    fn grown(&mut self) -> Option<f32> {
+        let [above, all] = std::mem::take(&mut self.grown);
+        self.tall += all;
+        let above = if self.follow { all } else { above };
+        (above != 0.0).then(|| {
+            let end = (self.tall - self.view).max(0.0);
+            self.offset = if self.follow { end } else { (self.offset + above).clamp(0.0, end) };
+            self.offset
+        })
+    }
+
     /// Before the conversation is drawn `view` high: where its end is then, if it was at its end and
     /// the height changed. A scroll area that keeps to its end goes there a frame late, and the end
     /// would trail what moves under it ("Needs you" as something in it opens or folds).
-    /// `scrolls`: the person scrolls it up on this frame, which wins.
-    fn end_in(&mut self, view: f32, scrolls: bool, now: f64) -> Option<f32> {
+    fn end_in(&mut self, view: f32, now: f64) -> Option<f32> {
         let changed = self.view != view;
         self.view = view;
-        // The scroll eases, so it is still at its end on the first frames.
-        if scrolls {
-            (self.leaving, self.follow) = (now + SCROLL_EASES, false);
-        }
         let keep = changed && self.ended && !self.leaves(now) && !self.holding && self.tall > 0.0;
         keep.then(|| {
             // What is said meanwhile is followed too.
@@ -2783,6 +2911,12 @@ impl FeedAnchor {
             self.offset = (self.tall - view).max(0.0);
             self.offset
         })
+    }
+
+    /// The person scrolls it up on this frame, which wins over keeping it at its end. The scroll
+    /// eases, so it is still there on the first frames.
+    fn leave(&mut self, now: f64) {
+        (self.leaving, self.follow) = (now + SCROLL_EASES, false);
     }
 
     /// The person's scroll up from its end is on its way: nothing holds the conversation there, also
@@ -2822,18 +2956,29 @@ impl FeedAnchor {
     }
 
     /// The conversation was drawn scrolled to `offset`, of at most `most`. True when it is to go to
-    /// its end again: it was there when its width began to change, which is over now.
-    fn scrolled(&mut self, offset: f32, most: f32) -> bool {
+    /// its end again: it was there when its width began to change, which is over now. `measuring`:
+    /// not all of its heights are those of its width yet.
+    fn scrolled(&mut self, offset: f32, most: f32, measuring: bool, now: f64) -> bool {
         // Left alone it is where it was, or at its end when it got shorter than that.
         let left_alone = (offset - self.offset.min(most)).abs() < 0.1;
-        self.offset = offset;
         self.ended = most - offset < 0.5;
+        self.arrives(offset, now);
+        self.offset = offset;
         self.follow &= left_alone || self.ended;
         if self.holding {
             return false;
         }
         if self.ended && self.by_view {
             self.at = None;
+        }
+        if measuring {
+            // Each frame sets how far it is scrolled, so it doesn't keep to its end by itself. What
+            // came in on this frame comes into view on the next, as it does then.
+            self.follow = (self.follow || self.ended) && !self.leaves(now) && !self.eases(now);
+            if self.follow && offset < most {
+                self.send(most, most);
+            }
+            return false;
         }
         // Exactly there: only then does the scroll area keep to the end by itself.
         self.follow &= offset < most;
@@ -2864,23 +3009,27 @@ pub(crate) fn is_fresh_conversation_note(item: &FeedItem) -> bool {
     matches!(item, FeedItem::Step { text, .. } if text == craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE)
 }
 
-/// Whether items out of view are needed this frame: a screen reader reads them, the keyboard may
-/// move into them or be in them, and a selection that loses an end is dropped.
+/// Whether a key pressed this frame may move the keyboard, to any item there is. In a text field
+/// the arrow keys move its cursor.
+pub(crate) fn keyboard_moves(ui: &Ui) -> bool {
+    let in_text = ui.ctx().text_edit_focused();
+    ui.input(|i| {
+        i.events.iter().any(|e| match e {
+            egui::Event::Key { key: egui::Key::Tab, pressed, .. } => *pressed,
+            egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight, pressed, .. } => {
+                *pressed && !in_text
+            }
+            _ => false,
+        })
+    })
+}
+
+/// Whether messages out of view are needed this frame: a screen reader reads them, the keyboard may
+/// move into them or be in them, and a selection that loses an end is dropped. The conversation,
+/// which can be long, goes by which of them are (`feed_layout::needs`).
 pub(crate) fn needs_whole_feed(ui: &Ui) -> bool {
     let ctx = ui.ctx();
-    let moves = ui.input(|i| {
-        i.events.iter().any(|e| {
-            matches!(
-                e,
-                egui::Event::Key {
-                    key: egui::Key::Tab | egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight,
-                    pressed: true,
-                    ..
-                }
-            )
-        })
-    });
-    moves
+    keyboard_moves(ui)
         // A pane's tab is outside the conversation, and has the keyboard while its pane slides.
         || (ctx.memory(|m| m.focused().is_some_and(|id| !crate::panes::is_tab(id))) && !ctx.text_edit_focused())
         || ctx.plugin_opt::<egui::text_selection::LabelSelectionState>().is_some_and(|p| p.lock().has_selection())
@@ -2888,7 +3037,7 @@ pub(crate) fn needs_whole_feed(ui: &Ui) -> bool {
 }
 
 /// Whether a screen reader, or something else that asks for it, is told what the window shows.
-fn has_reader(ui: &Ui) -> bool {
+pub(crate) fn has_reader(ui: &Ui) -> bool {
     ui.ctx().accesskit_node_builder(ui.unique_id(), |_| ()).is_some()
 }
 
@@ -2921,10 +3070,13 @@ fn draw_items(
     // Questions about the build, among the items they were asked after.
     let mut next_asked = 0;
     let mut questions_up_to = |app: &mut CraftApp, ui: &mut Ui, end: usize| {
+        let before = next_asked;
         while let Some(a) = app.asked.get_mut(&ws.root).and_then(|l| l.get_mut(next_asked)).filter(|a| a.after <= end) {
             ui.push_id(("asked", next_asked), |ui| crate::just_ask::card(ui, a, !advanced));
             next_asked += 1;
         }
+        // How many of the page's own ids they took.
+        (next_asked - before) as u64
     };
     let width = ui.available_width();
     let sizes = [width, full, ui.ctx().pixels_per_point(), ui.text_style_height(&egui::TextStyle::Body)].map(f32::to_bits);
@@ -2937,22 +3089,34 @@ fn draw_items(
         // Once it keeps still every height is measured again.
         crate::motion::next_frame(ctx);
     }
+    if heights.last.root != ws.root {
+        heights.last = LastDrawn { root: ws.root.clone(), ..Default::default() };
+    }
     if heights.mixed || heights.key.as_ref() != Some(&key) {
         let same_but_width = heights
             .key
             .as_ref()
             .is_some_and(|(root, [_, _, rest @ ..], mode, language)| (root, &rest[..], mode, language) == (&key.0, &key.1[2..], &key.2, &key.3));
         if moving && same_but_width {
-            heights.mixed = true;
+            (heights.mixed, heights.stale) = (true, None);
+        } else if same_but_width {
+            (heights.mixed, heights.stale) = (false, Some(0..0));
+            heights.key = Some(key);
         } else {
-            if same_but_width {
-                app.feed_anchor.measured = Some(frame);
-            }
-            heights = FeedHeights { key: Some(key), ..Default::default() };
+            heights = FeedHeights { key: Some(key), last: heights.last, ..Default::default() };
         }
     }
     // A question is drawn before the item it was asked after, so no run of work goes across one.
     let breaks: Vec<usize> = app.asked.get(&ws.root).map(|l| l.iter().map(|a| a.after).collect()).unwrap_or_default();
+    heights.places.update(items, advanced, &breaks, app.running());
+    // What follows a change was at another place, or not there, when it was measured.
+    let known = heights.places.known();
+    heights.stale = heights.stale.take().map(|s| s.start.min(known)..s.end.min(known));
+    if heights.heights.len() > 2 * items.len() + REMEASURED {
+        // Only the items still in the conversation keep a height.
+        let here: std::collections::HashSet<FeedId> = items.entries().map(|e| e.id).collect();
+        heights.heights.retain(|(id, _), _| here.contains(id));
+    }
     // When each item came, for its fade; kept per project.
     let arrivals_id = egui::Id::unique(("feed-arrivals", &ws.root));
     let mut arrivals = ctx.data_mut(|d| d.remove_temp::<feed_view::Arrivals>(arrivals_id)).unwrap_or_default();
@@ -2964,10 +3128,34 @@ fn draw_items(
     if goto == Some(None) {
         app.outline.goto = None;
     }
+    let goto = goto.flatten();
+    // What it is still on its way to is asked for again: it isn't where it was then.
+    let (again, matched) = match app.feed_anchor.aim.as_ref().map(|aim| &aim.at) {
+        Some(Target::Item(id)) => (items.position(id), false),
+        Some(Target::Match(id)) => (None, find.is_some_and(|i| items.id(i).as_ref() == Some(id))),
+        Some(Target::End) | None => (None, false),
+    };
+    let reveal = reveal || matched;
     let stars = crate::stars::of(app, &ws.root);
+    // What is needed though it is out of view, and what is gone through to find its place.
+    let mut needs = feed_layout::needs(ui, &heights.last, items);
+    let held = app.feed_anchor.at.as_ref().filter(|_| app.feed_anchor.holding).and_then(|(id, _)| items.position(id));
+    needs.items.extend(held.map(|i| i..i + 1));
+    if needs.whole && heights.stale.take().is_some() {
+        // All of them are measured on this frame.
+        app.feed_anchor.measured = Some(frame);
+    }
+    let mut gone_to = needs.items.clone();
+    gone_to.extend(goto.or(again).map(|i| i..i + 1));
+    gone_to.extend(find.filter(|_| reveal).map(|i| i..i + 1));
+    let stops = heights.places.stops(&gone_to);
+    let layer = ui.layer_id();
     let mut pass = Pass {
-        goto: goto.flatten(),
+        goto: goto.or(again),
+        focus: goto.is_some(),
         went: false,
+        fresh: HashMap::new(),
+        again: false,
         stars,
         checks,
         beside: message_actions::beside(full),
@@ -2986,38 +3174,59 @@ fn draw_items(
         t: Tokens::get(ctx),
         advanced,
         width,
-        whole: needs_whole_feed(ui),
-        held: app.feed_anchor.at.as_ref().filter(|_| app.feed_anchor.holding).map(|(id, _)| id.clone()),
-        before: std::mem::take(&mut heights.heights),
-        // Only the items still in the conversation keep a height.
-        kept: HashMap::with_capacity(items.len()),
+        needs,
+        heights: std::mem::take(&mut heights.heights),
+        ids: 0,
+        restless: false,
         answers,
         retry,
         builder: app.resolve_builder(ws.manifest.builder.as_deref()).unwrap_or_else(|| tr("The builder")),
         named: false,
         arrivals,
     };
-    for block in feed_view::blocks(items, advanced, &breaks, app.running()) {
-        match block {
-            feed_view::Block::Item(i) => {
-                questions_up_to(app, ui, i);
-                pass.item(app, ui, ws, items, i);
-            }
-            feed_view::Block::Run(run) => {
-                questions_up_to(app, ui, run.start);
-                pass.run(app, ui, ws, items, run);
-            }
+    let mut places = std::mem::take(&mut heights.places);
+    let mut at = 0;
+    while at < places.parts.len() {
+        let y = ui.cursor().min.y;
+        if !pass.needs.whole
+            && let Some(jump) = places.jump(at, y, ui.clip_rect().y_range(), &stops)
+        {
+            ui.add_space(jump.height);
+            ui.skip_ahead_auto_ids(jump.ids as usize);
+            pass.named = places.parts.get(jump.to - 1).is_some_and(|p| p.named);
+            at = jump.to;
+            continue;
         }
+        let Some(part) = places.parts.get(at).cloned() else { break };
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Walk);
+        let asked = questions_up_to(app, ui, part.items().start);
+        let lead = ui.cursor().min.y - y;
+        (pass.ids, pass.restless) = (asked, false);
+        pass.part(app, ui, ws, items, part);
+        places.walked(at, feed_layout::Walked { height: ui.cursor().min.y - y, lead, ids: pass.ids, named: pass.named, restless: pass.restless });
+        at += 1;
     }
-    heights.heights = pass.kept;
-    app.feed_heights = heights;
+    heights.places = places;
+    heights.last.items = pass.drawn.iter().filter_map(|(i, r)| Some((Spot::new(items.id(*i)?, *i), *r))).collect();
+    let now = ctx.input(|i| i.time);
+    let unsettled = heights.unsettled(&app.feed_anchor);
     if pass.went {
         app.outline.goto = None;
+        if unsettled && let Some(id) = goto.and_then(|i| items.id(i)) {
+            app.feed_anchor.aim(Target::Item(id), now);
+        }
+    }
+    if pass.revealed
+        && unsettled
+        && let Some(id) = find.and_then(|i| items.id(i))
+    {
+        app.feed_anchor.aim(Target::Match(id), now);
     }
     app.outline.top = pass.top.map(|i| (ws.root.clone(), i));
     app.feed_anchor.spans = pass.drawn.iter().map(|(_, r)| egui::Rangef::new(r.top() - top, r.bottom() - top)).collect();
-    note_focused_item(app, ctx, ws, items, &pass.drawn, ui.layer_id(), view);
-    let place = |id: &FeedId| items.position(id).and_then(|i| pass.drawn.iter().find(|(drawn, _)| *drawn == i)).map(|(_, r)| r.top() - top);
+    note_focused_item(app, ctx, ws, items, &pass.drawn, layer, view);
+    let place = |id: &FeedId| pass.drawn.iter().find(|(drawn, _)| items.id(*drawn).as_ref() == Some(id)).map(|(_, r)| r.top() - top);
     let kept = app.feed_anchor.at.as_ref().and_then(|(id, _)| place(id));
     if !app.feed_anchor.drawn(kept, moving) {
         let near = item_near(app, ui, items, &pass.drawn, view, pass.pressed.as_ref().map(|(id, _)| id));
@@ -3036,8 +3245,84 @@ fn draw_items(
     {
         f.reveal = false;
     }
-    ctx.data_mut(|d| d.insert_temp(arrivals_id, pass.arrivals));
     questions_up_to(app, ui, usize::MAX);
+    // Whatever asked for a scroll: a key, a jump, a new answer. Measuring waits until it is over.
+    if ctx.viewport(|v| v.this_pass.scroll_target[1].is_some() || v.this_pass.scroll_delta.0.y != 0.0) {
+        app.feed_anchor.easing = now + SCROLL_EASES;
+    }
+    // While its scroll bar is held, the pointer's place on the bar says how far it is scrolled, as a
+    // share of all of its height: with other heights the conversation would run on under a pointer
+    // that is still. Letting go draws a frame, which measures on.
+    let held = app.feed_anchor.bar(ctx).is_some_and(|bar| bar.is_pointer_button_down_on());
+    if heights.stale.is_some() && !held {
+        crate::motion::next_frame(ctx);
+    }
+    if heights.stale.is_some() && !held && heights.remeasured != Some(frame) && !app.feed_anchor.eases(now) {
+        heights.remeasured = Some(frame);
+        measure_again(app, ui, ws, items, &mut pass, &mut heights);
+    } else {
+        // The id that takes, so what comes after the conversation has the same ones.
+        ui.skip_ahead_auto_ids(1);
+    }
+    heights.heights = pass.heights;
+    ctx.data_mut(|d| d.insert_temp(arrivals_id, pass.arrivals));
+    app.feed_heights = heights;
+}
+
+/// Lays some of the parts still at the heights of another width out again, where nobody sees them,
+/// after the conversation was drawn: they have their new heights from the next frame on, which
+/// scrolls as much further, so nothing in view moves.
+fn measure_again(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, items: &Feed, pass: &mut Pass, heights: &mut FeedHeights) {
+    let count = heights.places.parts.len();
+    // With none of them in view, what is there comes after the last (the Continue card).
+    let top = pass.top.unwrap_or(items.len());
+    let from = heights.places.part_of(top);
+    // Gone somewhere else since, it starts there anew.
+    let mut done = heights.stale.take().filter(|done| !done.is_empty() && (done.start..=done.end).contains(&from)).unwrap_or(from..from);
+    // Out of what is painted; its state (what is folded) is the conversation's.
+    let far = egui::pos2(ui.cursor().min.x, ui.clip_rect().bottom() + 1000.0);
+    let room = egui::UiBuilder::new().scope_id(ui.scope_id()).max_rect(egui::Rect::from_min_size(far, Vec2::new(pass.width, 1.0))).invisible();
+    let mut out = ui.new_child(room);
+    // Nothing is brought into view from there, and what is drawn isn't laid out a second time: it
+    // would take the place, and the keyboard, of what the person sees.
+    (pass.again, pass.goto, pass.reveal) = (true, None, false);
+    let seen: std::collections::HashSet<usize> = pass.drawn.iter().map(|(i, _)| *i).collect();
+    let (mut measured, mut taller) = (Vec::new(), Vec::new());
+    let (mut laid_out, mut up) = (0, true);
+    while laid_out < REMEASURED && (done.start > 0 || done.end < count) {
+        up = if up { done.end >= count } else { done.start > 0 };
+        let at = if up { done.start - 1 } else { done.end };
+        done = done.start.min(at)..done.end.max(at + 1);
+        let Some(part) = heights.places.parts.get(at).cloned() else { break };
+        let of_part = part.items();
+        laid_out += of_part.len();
+        let run = matches!(part.block, feed_view::Block::Run(_));
+        if !run && seen.contains(&of_part.start) {
+            continue;
+        }
+        let keys = |i: usize| items.id(i).map(|id| [(id.clone(), true), (id, false)]).into_iter().flatten();
+        let height = |pass: &Pass, key: &(FeedId, bool)| pass.heights.get(key).map(|(_, h)| *h);
+        let before: Vec<_> =
+            of_part.clone().filter(|_| run).flat_map(|i| keys(i).map(move |key| (i, key))).filter_map(|(i, key)| Some((i, height(pass, &key)?, key))).collect();
+        pass.named = at.checked_sub(1).and_then(|before| heights.places.parts.get(before)).is_some_and(|p| p.named);
+        pass.restless = false;
+        let y = out.cursor().min.y;
+        pass.part(app, &mut out, ws, items, part);
+        measured.push(feed_layout::Measured { part: at, height: out.cursor().min.y - y, restless: pass.restless });
+        if run {
+            // Some of a long run open over the view's top can be in view.
+            taller.extend(before.into_iter().filter_map(|(i, was, key)| Some((i, height(pass, &key)? - was))));
+        }
+    }
+    measured.sort_by_key(|m| m.part);
+    let by = heights.places.measured(&measured);
+    let whole = measured.iter().zip(by).filter_map(|(m, by)| match heights.places.parts.get(m.part)?.block {
+        feed_view::Block::Item(i) => Some((i, by)),
+        feed_view::Block::Run(_) => None,
+    });
+    taller.extend(whole);
+    app.feed_anchor.grew(top, &taller, items);
+    heights.stale = Some(done).filter(|done| done.start > 0 || done.end < count);
 }
 
 /// Keep which of the feed's items the keyboard is in, for "Star or unstar this message": the one
@@ -3075,7 +3360,7 @@ fn item_at(items: &Feed, drawn: &[(usize, egui::Rect)], p: egui::Pos2) -> Option
 fn item_near(app: &CraftApp, ui: &Ui, items: &Feed, drawn: &[(usize, egui::Rect)], view: egui::Rect, pressed: Option<&FeedId>) -> Option<FeedId> {
     let ctx = ui.ctx();
     let in_view = |id: &&FeedId| {
-        let at = items.position(id).and_then(|i| drawn.iter().find(|(drawn, _)| *drawn == i));
+        let at = drawn.iter().find(|(drawn, _)| items.id(*drawn).as_ref() == Some(*id));
         at.is_some_and(|(_, r)| view.y_range().intersects(r.y_range()))
     };
     if let Some(id) = pressed.filter(in_view) {
@@ -3105,6 +3390,24 @@ pub(crate) fn items_laid_out() -> usize {
     ITEMS_LAID_OUT.with(std::cell::Cell::get)
 }
 
+/// How tall the open conversation is taken to be.
+#[cfg(test)]
+pub(crate) fn conversation_height(app: &CraftApp) -> f64 {
+    app.feed_heights.places.height().expect("all of it was gone through")
+}
+
+/// The items drawn on the last frame, and where.
+#[cfg(test)]
+pub(crate) fn drawn_items(app: &CraftApp) -> Vec<(usize, egui::Rect)> {
+    app.feed_heights.last.items.iter().map(|(spot, r)| (spot.at(), *r)).collect()
+}
+
+/// Whether some of the conversation still has the heights of another width.
+#[cfg(test)]
+pub(crate) fn measuring(app: &CraftApp) -> bool {
+    app.feed_heights.stale.is_some()
+}
+
 /// What a press on a message's actions asks of the app (`crate::message_actions`).
 enum Pressed {
     /// Star it, or (`false`) take its star off.
@@ -3122,14 +3425,21 @@ struct Pass<'a> {
     /// it was, this frame.
     goto: Option<usize>,
     went: bool,
+    /// The keyboard goes to it: not when it is only still on its way into view ([`Aim`]).
+    focus: bool,
+    /// How tall each part laid out this frame is, by its key: none is laid out a second time, also
+    /// not while the rest are measured, out of view (`again`, [`measure_again`]). It would take the
+    /// place, and the keyboard, of the one the person sees.
+    fresh: HashMap<(FeedId, bool), f32>,
+    again: bool,
     /// The starred messages' numbers.
-    stars: std::collections::HashSet<u64>,
+    stars: Arc<std::collections::HashSet<u64>>,
     /// The column of checkboxes on the left (`crate::selecting`), and where the messages start.
     checks: &'a crate::selecting::Column,
     left: f32,
     /// The numbers of the messages a saved selection's Show brought here, and how far in their
     /// highlight is (`crate::selections`).
-    located: (std::collections::HashSet<u64>, f32),
+    located: (Arc<std::collections::HashSet<u64>>, f32),
     /// What of the feed is in view.
     view: egui::Rect,
     /// A message's actions are beside it, not over it: by the conversation's usual width, so they
@@ -3144,7 +3454,7 @@ struct Pass<'a> {
     /// The item of the find bar's match shown (`crate::find`), every item with a match (sorted),
     /// and whether the match shown is still to be brought into view; it was, this frame.
     find: Option<usize>,
-    found: Vec<usize>,
+    found: Arc<Vec<usize>>,
     reveal: bool,
     revealed: bool,
     /// The items being drawn are in a run of work still opening or folding.
@@ -3154,14 +3464,16 @@ struct Pass<'a> {
     t: Tokens,
     advanced: bool,
     width: f32,
-    /// Items out of view are needed too ([`needs_whole_feed`]).
-    whole: bool,
-    /// The item that keeps its place while the width changes, needed though it goes out of view:
-    /// the others are placed by it.
-    held: Option<FeedId>,
-    /// The heights known from the frames before, and the ones kept for the next.
-    before: HashMap<(FeedId, bool), (SizeMark, f32)>,
-    kept: HashMap<(FeedId, bool), (SizeMark, f32)>,
+    /// The items needed though they are out of view: what [`feed_layout::needs`] says, the one that
+    /// keeps its place while the width changes, by which the others are placed, and the ones
+    /// measured again.
+    needs: feed_layout::Needs,
+    /// The heights known from the frames before.
+    heights: HashMap<(FeedId, bool), (SizeMark, f32)>,
+    /// How many of the page's own ids the part being drawn took, and whether it is on its way to
+    /// another height.
+    ids: u64,
+    restless: bool,
     answers: &'a mut Vec<(String, Answer, String)>,
     retry: &'a mut bool,
     /// The builder's name, as the person chose it.
@@ -3172,8 +3484,13 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Take the room of a part that's out of view and whose height is known, without drawing it;
-    /// false when it has to be drawn.
+    fn part(&mut self, app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, items: &Feed, part: feed_layout::Part) {
+        match part.block {
+            feed_view::Block::Item(i) => self.item(app, ui, ws, items, i),
+            feed_view::Block::Run(run) => self.run(app, ui, ws, items, run, part.summary.unwrap_or_default()),
+        }
+    }
+
     /// How far in the part keyed `key`, about to be drawn at the cursor, has faded.
     fn fade(&mut self, ui: &Ui, key: &(FeedId, bool)) -> f32 {
         let in_view = ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(self.width, 1.0)));
@@ -3190,24 +3507,37 @@ impl Pass<'_> {
         }
     }
 
-    fn skip(&mut self, ui: &mut Ui, key: &(FeedId, bool), mark: Option<SizeMark>) -> bool {
-        let needed = self.whole || self.held.as_ref() == Some(&key.0);
-        let Some((m, h)) = self.before.get(key).copied().filter(|(m, _)| !needed && mark == Some(*m)) else { return false };
-        let size = Vec2::new(self.width, h);
-        if ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
-            return false;
-        }
+    /// Take the room of item `i` when it's out of view and its height is known, without drawing it;
+    /// false when it has to be drawn. Either way it takes one of the page's own ids.
+    fn skip(&mut self, ui: &mut Ui, i: usize, key: &(FeedId, bool), mark: Option<SizeMark>) -> bool {
+        self.ids += 1;
+        let size = if self.again {
+            let Some(h) = self.fresh.get(key) else { return false };
+            Vec2::new(self.width, *h)
+        } else {
+            let known = self.heights.get(key).filter(|(m, _)| !self.needs.has(i) && mark == Some(*m));
+            let Some(size) = known.map(|(_, h)| Vec2::new(self.width, *h)) else { return false };
+            if ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size)) {
+                return false;
+            }
+            size
+        };
         // One id, as drawing it takes.
         ui.allocate_space(size);
         ui.add_space(chat::MESSAGE_GAP);
-        self.kept.insert(key.clone(), (m, h));
         true
+    }
+
+    /// The part keyed `key` was laid out, `height` tall.
+    fn laid_out(&mut self, key: &(FeedId, bool), height: f32) {
+        let before = self.fresh.insert(key.clone(), height);
+        debug_assert!(before.is_none(), "{key:?} is laid out twice in a frame");
     }
 
     /// The line a run of finished work folds into, and under it, while it's open, the run's items
     /// as they are drawn on their own. Opening and folding ease the height; Reduce motion makes
     /// it instant.
-    fn run(&mut self, app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, items: &Feed, run: std::ops::Range<usize>) {
+    fn run(&mut self, app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, items: &Feed, run: std::ops::Range<usize>, summary: feed_view::Summary) {
         let Some(first) = items.id(run.start) else { return };
         let ctx = ui.ctx().clone();
         // Keyed on the run's first item, so it stays with the run when items before it go.
@@ -3220,7 +3550,6 @@ impl Pass<'_> {
         let goto = !self.went && self.goto.is_some_and(|i| run.contains(&i));
         let y0 = ui.cursor().min.y;
         let open = ctx.data(|d| d.get_temp::<bool>(fold)).unwrap_or(false);
-        let summary = feed_view::summary(items, &run, self.advanced);
         let key = (first.clone(), true);
         let timed = summary.span.is_some_and(|d| d.as_secs() >= 1);
         // The builder's answer starts with its work: its name goes over the line.
@@ -3231,7 +3560,7 @@ impl Pass<'_> {
             summary.actions + summary.failed + summary.notes,
             u8::from(timed) | (u8::from(named) << 1),
         ));
-        if goto || !self.skip(ui, &key, mark) {
+        if !self.skip(ui, run.start, &key, mark.filter(|_| !goto)) {
             let shown = self.fade(ui, &key);
             let builder = &self.builder;
             let drawn = ui.push_id(("feed run", &first), |ui| {
@@ -3247,19 +3576,30 @@ impl Pass<'_> {
             }
             if goto {
                 ui.scroll_to_rect(drawn.response.rect.expand2(Vec2::new(0.0, theme::space::LG)), Some(egui::Align::Min));
-                row.request_focus();
+                if self.focus {
+                    row.request_focus();
+                }
                 self.went = true;
             }
             self.drawn.push((run.start, drawn.response.rect));
+            let height = drawn.response.rect.height();
+            self.laid_out(&key, height);
             if let Some(m) = mark {
-                self.kept.insert(key, (m, drawn.response.rect.height()));
+                self.heights.insert(key, (m, height));
             }
             ui.add_space(chat::MESSAGE_GAP);
         }
         self.mark_top(ui, run.start, y0);
         let open = ctx.data(|d| d.get_temp::<bool>(fold)).unwrap_or(false);
         let openness = crate::motion::ease(&ctx, fold.with("openness"), open, crate::motion::Motion::Fold);
+        self.restless |= openness != f32::from(u8::from(open));
         if openness <= 0.0 {
+            if self.again || self.needs.whole {
+                // Every height is that of the width there is now, but for these: they aren't laid out.
+                for id in run.filter_map(|i| items.id(i)) {
+                    self.heights.remove(&(id, false));
+                }
+            }
             return;
         }
         // The open run's height, where an opening one stops and a folding one starts.
@@ -3281,9 +3621,12 @@ impl Pass<'_> {
         );
         body.set_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_size(top, Vec2::new(self.width, reached))));
         self.moving_run = true;
+        // Its items take their ids from the part under the line, not from the page.
+        let ids = self.ids;
         for i in run {
             self.item(app, &mut body, ws, items, i);
         }
+        self.ids = ids + 1 + u64::from(reached > 0.0);
         self.moving_run = false;
         ctx.data_mut(|d| d.insert_temp(full, body.min_rect().height()));
         if reached > 0.0 {
@@ -3326,7 +3669,8 @@ impl Pass<'_> {
         // The outline chose this item: it comes into view and takes the keyboard.
         let goto = !self.went && self.goto == Some(i);
         // The last item may still be growing; the match to bring into view is drawn.
-        if !(target && self.reveal) && !goto && self.skip(ui, &key, size_mark(item, shown).filter(|_| i + 1 < items.len())) {
+        let draw = (target && self.reveal) || goto || i + 1 == items.len();
+        if self.skip(ui, i, &key, size_mark(item, shown).filter(|_| !draw)) {
             return;
         }
         // A message's actions: beside it, or in a narrow column on the line over it. A saved
@@ -3417,7 +3761,8 @@ impl Pass<'_> {
                 }
                 FeedItem::Check(c) => {
                     let ctx = ui.ctx().clone();
-                    check_card(app, ui, &ctx, ws, c);
+                    // Its pictures make it taller once they are read.
+                    self.restless |= check_card(app, ui, &ctx, ws, c);
                 }
                 FeedItem::Error { message, remediation, log } => {
                     // Asking for a new conversation (#2436) adds a line, and the build still failed.
@@ -3452,9 +3797,12 @@ impl Pass<'_> {
             }
         });
         // A message folding or unfolding is between heights: neither is the one to remember.
-        if !moving && let Some(m) = size_mark(item, shown) {
-            self.kept.insert(key, (m, drawn.response.rect.height()));
-        }
+        self.restless |= moving;
+        self.laid_out(&key, drawn.response.rect.height());
+        match size_mark(item, shown).filter(|_| !moving) {
+            Some(m) => self.heights.insert(key, (m, drawn.response.rect.height())),
+            None => self.heights.remove(&key),
+        };
         let rect = drawn.response.rect;
         self.drawn.push((i, rect));
         // The conversation's whole width, however narrow the message is; the checkbox left of a ticked
@@ -3519,7 +3867,9 @@ impl Pass<'_> {
             if goto {
                 // A little of what comes before shows above it, clear of the view's edge.
                 ui.scroll_to_rect(rect.expand2(Vec2::new(0.0, theme::space::LG)), Some(egui::Align::Min));
-                resp.request_focus();
+                if self.focus {
+                    resp.request_focus();
+                }
                 self.went = true;
             }
         }
@@ -3822,8 +4172,10 @@ pub(crate) fn check_title(c: &CheckResult) -> String {
     }
 }
 
-fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspace, c: &CheckResult) {
+/// A check as a card. True while its pictures are still being read.
+fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspace, c: &CheckResult) -> bool {
     let t = Tokens::get(ui.ctx());
+    let mut reading = false;
     widgets::card(&t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -3857,6 +4209,7 @@ fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspa
         let (orig, built) = (ws.capture_dir().join(dir).join(&shot), ws.checks_dir().join(format!("round-{}", c.round)).join(dir).join(&shot));
         // Both pictures, read on a worker; nothing when either isn't there.
         let shots = c.similarity.map(|_| [("Original", app.thumb(ctx, &orig)), ("Your version", app.thumb(ctx, &built))]);
+        reading = shots.as_ref().is_some_and(|s| s.iter().any(|(_, t)| matches!(t, Thumb::Loading)));
         if let Some(shots) = shots.filter(|s| !s.iter().any(|(_, t)| matches!(t, Thumb::Missing))) {
             ui.add_space(theme::space::SM);
             let w = (ui.available_width() - 12.0) / 2.0;
@@ -3881,6 +4234,7 @@ fn check_card(app: &mut CraftApp, ui: &mut Ui, ctx: &egui::Context, ws: &Workspa
             });
         }
     });
+    reading
 }
 
 /// Notes waiting for the builder's next step: each can be taken back, or all sent now.
@@ -3957,7 +4311,8 @@ fn column(app: &CraftApp, width: f32, right: i8) -> (f32, f32) {
 fn composer(app: &mut CraftApp, ui: &mut Ui, width: f32, t: &Tokens, last_waiting: Option<&Note>, room: &Room) -> f32 {
     let start = ui.cursor().min.y;
     let running = app.running();
-    if let Some(steps) = plan(&app.state.feed).filter(|p| !room.plan_in_region && (running || p.iter().any(|s| s.status != PlanStatus::Done))) {
+    app.known.update(&app.state.feed);
+    if let Some(steps) = app.known.plan(&app.state.feed).filter(|p| !room.plan_in_region && (running || p.iter().any(|s| s.status != PlanStatus::Done))) {
         let began = app.open_run().filter(|_| running).map(RebuildRun::started);
         let mut fold = false;
         let shown_id = egui::Id::unique(PLAN_SHOWN);
@@ -4756,7 +5111,7 @@ mod tests {
         assert_eq!(current_step(&app, &shown), Some((Step::Build, true)), "Build is the stage now, and Ready isn't done");
         let listed = app.projects.iter().find(|w| w.root == root).cloned().unwrap();
         assert_eq!(make::status_shown(&app, &listed, &t).0, "Building", "the project list says so too");
-        let steps = plan(&app.state.feed).unwrap();
+        let steps = plan(&mut app).unwrap();
         assert!(steps.iter().any(|s| s.status == PlanStatus::Stopped), "the last run's plan is still the one in the feed");
         assert!(steps.iter().all(|s| plan_status_shown(s.status, true) != PlanStatus::Stopped), "while a run works, no step of the plan says it stopped there");
         assert_eq!(plan_status_shown(PlanStatus::Stopped, false), PlanStatus::Stopped, "between runs it still does (#504)");

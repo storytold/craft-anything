@@ -17,6 +17,7 @@ use crate::tooltip::{Hover as _, Tip};
 use crate::{CraftApp, feed_view, icons, message_actions, widgets};
 use craft_anything_ai::rebuild::feed::FeedId;
 use craft_anything_engine::evidence::ToolError;
+use craft_anything_engine::feed::{FeedEntry, FeedStamp};
 use craft_anything_engine::tools::star_tools::{ADD_TOOL, REMOVE_TOOL};
 use craft_anything_engine::workspace::Workspace;
 use craft_anything_engine::workspace::stars;
@@ -24,13 +25,19 @@ use egui::{Id, Rect, Sense, Ui, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The app's view of every project's stars.
 #[derive(Default)]
 pub struct Stars {
     /// Each project's starred item numbers as last read, with the changes on their way applied,
     /// or why they couldn't be read.
-    read: HashMap<PathBuf, Result<HashSet<u64>, String>>,
+    read: HashMap<PathBuf, Result<Arc<HashSet<u64>>, String>>,
+    /// What there is when they couldn't be read: one, as what is made from the stars is kept while
+    /// they are the same.
+    none: Arc<HashSet<u64>>,
+    /// Where the starred messages are in the conversation as it was then ([`show`]).
+    rows: Option<(FeedStamp, Arc<HashSet<u64>>, Vec<usize>)>,
     /// Changes on their way, by job: the project, the item, and whether it is being starred.
     jobs: HashMap<u64, (PathBuf, u64, bool)>,
 }
@@ -53,10 +60,16 @@ impl Stars {
 /// `root`'s starred item numbers: read when they aren't known (a small file, as the follow-ups and
 /// the rounds are read), with a change on its way shown already. Stars whose message is gone are
 /// kept here; whoever shows them looks for the message.
-pub fn of(app: &mut CraftApp, root: &Path) -> HashSet<u64> {
-    let read =
-        app.stars.read.entry(root.to_path_buf()).or_insert_with(|| stars::read(root).map(|s| s.iter().map(|s| s.id).collect()).map_err(|e| e.for_people()));
-    read.clone().unwrap_or_default()
+pub fn of(app: &mut CraftApp, root: &Path) -> Arc<HashSet<u64>> {
+    let read = || {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Read);
+        stars::read(root).map(|s| Arc::new(s.iter().map(|s| s.id).collect())).map_err(|e| e.for_people())
+    };
+    match app.stars.read.entry(root.to_path_buf()).or_insert_with(read) {
+        Ok(stars) => stars.clone(),
+        Err(_) => app.stars.none.clone(),
+    }
 }
 
 /// Why `root`'s stars couldn't be read, if they couldn't.
@@ -127,8 +140,16 @@ pub fn show(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
     }
     let builder = app.resolve_builder(ws.manifest.builder.as_deref()).unwrap_or_else(|| tr("The builder"));
     let feed = &app.state.feed;
-    // Only the starred ones are kept, none copied; a star whose message is gone isn't shown.
-    let rows: Vec<_> = feed.entries().filter(|e| e.id.number().is_some_and(|n| starred.contains(&n)) && message_actions::is_kept(e.item, &e.id)).collect();
+    if !app.stars.rows.as_ref().is_some_and(|(at, of, _)| *at == feed.stamp() && Arc::ptr_eq(of, &starred)) {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Look);
+        // A star whose message is gone isn't shown.
+        let kept = |e: &FeedEntry<'_>| e.id.number().is_some_and(|n| starred.contains(&n)) && message_actions::is_kept(e.item, &e.id);
+        let at = feed.entries().enumerate().filter(|(_, e)| kept(e)).map(|(i, _)| i).collect();
+        app.stars.rows = Some((feed.stamp(), starred.clone(), at));
+    }
+    let entry = |i: &usize| Some(FeedEntry { id: feed.id(*i)?, at_ms: feed.at_ms(*i), item: feed.get(*i)? });
+    let rows: Vec<_> = app.stars.rows.iter().flat_map(|(_, _, at)| at).filter_map(entry).collect();
     if rows.is_empty() {
         if !starred.is_empty() && crate::project::reading_conversation(app, &ws.root) {
             widgets::working_since(ui, "Reading the conversation", None, None, None);
@@ -285,6 +306,7 @@ impl CraftApp {
         let (tool, title) = if star { (ADD_TOOL, tr("Star this message")) } else { (REMOVE_TOOL, tr("Unstar this message")) };
         let job = self.act(tool, json!({"project": root, "id": n}), title);
         if let Some(Ok(set)) = self.stars.read.get_mut(&root) {
+            let set = Arc::make_mut(set);
             if star {
                 set.insert(n);
             } else {

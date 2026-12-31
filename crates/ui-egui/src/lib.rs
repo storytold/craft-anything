@@ -17,6 +17,7 @@ pub mod demo;
 pub mod detect_tabs;
 pub mod engine_ui;
 pub mod evidence_ui;
+mod feed_layout;
 pub mod feed_view;
 pub mod find;
 pub mod first_run;
@@ -714,7 +715,7 @@ pub struct CraftApp {
     /// Each shown project's build rounds (its `rounds.json`, as `project_rounds_list` reads it), or
     /// why they couldn't be read: read when the project is first shown, and again when it is
     /// reopened or one of its rounds ends (`project_side`).
-    pub rounds: std::collections::HashMap<PathBuf, Result<Vec<craft_anything_engine::workspace::rounds::RoundRecord>, String>>,
+    pub rounds: std::collections::HashMap<PathBuf, Result<Arc<Vec<craft_anything_engine::workspace::rounds::RoundRecord>>, String>>,
     /// The requests lined up to run after each project's build, as read, why they wait, and the
     /// changes on their way (`follow_ups`).
     pub follow_ups: follow_ups::FollowUps,
@@ -726,7 +727,7 @@ pub struct CraftApp {
     /// (`selecting`).
     pub selecting: Option<selecting::Selecting>,
     /// The ones ticked last, drawn until their column of checkboxes is gone (`selecting::column`).
-    was_ticked: std::collections::HashSet<u64>,
+    was_ticked: Arc<std::collections::HashSet<u64>>,
     /// The conversation's outline in the side panel: its rows, filters and where it points the
     /// feed (`outline`).
     pub outline: outline::Outline,
@@ -782,6 +783,8 @@ pub struct CraftApp {
     pub thumbs: std::collections::HashMap<PathBuf, project::Thumb>,
     /// How tall each item of the open conversation was last drawn.
     feed_heights: project::FeedHeights,
+    /// What the page asks of the whole open conversation.
+    known: feed_layout::Known,
     /// The item of the open conversation that keeps its place while its width changes.
     feed_anchor: project::FeedAnchor,
     /// Pictures of the attachments in the prompt boxes (`CraftApp::previews`).
@@ -1011,6 +1014,7 @@ impl CraftApp {
             open_url: None,
             thumbs: Default::default(),
             feed_heights: Default::default(),
+            known: Default::default(),
             feed_anchor: Default::default(),
             previews: Default::default(),
             kinds: craft_anything_ai::rebuild::KindRegistry::built_in(),
@@ -3377,6 +3381,9 @@ impl Drop for CraftApp {
 
 #[cfg(test)]
 mod discard_tests;
+
+#[cfg(test)]
+mod frame_time_tests;
 
 #[cfg(test)]
 mod pane_paint_tests;

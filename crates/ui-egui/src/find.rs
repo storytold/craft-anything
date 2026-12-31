@@ -13,8 +13,10 @@ use crate::i18n::{tr, trf};
 use crate::state::{Feed, FeedItem};
 use crate::theme::{self, ControlSize, Tokens};
 use crate::{CraftApp, icons, widgets};
+use craft_anything_engine::feed::FeedStamp;
 use egui::{Id, Rect, Ui, pos2, vec2};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The most matches counted; past it the count says "999+".
 pub const MAX_HITS: usize = 999;
@@ -32,9 +34,10 @@ pub struct Find {
     pub current: usize,
     /// The item each match is in, in order: an item holding two matches is here twice.
     pub hits: Vec<usize>,
-    /// What `hits` was worked out for: the words, the conversation's length, its last item's
-    /// length (it grows as it streams) and the mode.
-    made_for: Option<(String, usize, usize, bool)>,
+    /// The items in `hits`, once each.
+    found: Arc<Vec<usize>>,
+    /// What `hits` was worked out for: the words, the conversation as it was and the mode.
+    made_for: Option<(String, FeedStamp, bool)>,
     /// The match shown still has to be brought into view.
     pub reveal: bool,
     /// The field takes the keyboard on the next frame.
@@ -65,12 +68,18 @@ fn item_text(item: &FeedItem, advanced: bool) -> Option<String> {
 /// Where `query` is found in `items`, ignoring case: each match's item, in order, at most
 /// [`MAX_HITS`] of them. Nothing for an empty query.
 pub fn hits(items: &[FeedItem], query: &str, advanced: bool) -> Vec<usize> {
+    hits_after(Vec::new(), items, 0, query, advanced)
+}
+
+/// [`hits`], `out` being the ones in the items before `from`.
+fn hits_after(mut out: Vec<usize>, items: &[FeedItem], from: usize, query: &str, advanced: bool) -> Vec<usize> {
     let q = query.trim().to_lowercase();
-    let mut out = Vec::new();
-    if q.is_empty() {
+    if q.is_empty() || out.len() >= MAX_HITS {
         return out;
     }
-    for (i, item) in items.iter().enumerate() {
+    for (i, item) in items.iter().enumerate().skip(from) {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Search);
         let Some(text) = item_text(item, advanced) else { continue };
         let n = text.to_lowercase().matches(q.as_str()).count();
         out.extend(std::iter::repeat_n(i, n.min(MAX_HITS - out.len())));
@@ -116,11 +125,17 @@ pub fn update(app: &mut CraftApp) {
     let advanced = !app.beginner();
     let feed: &Feed = &app.state.feed;
     let Some(f) = app.state.keys.find.as_mut() else { return };
-    let last = feed.last().and_then(|i| item_text(i, advanced)).map_or(0, |t| t.len());
-    let key = (f.query.clone(), feed.len(), last, advanced);
+    let key = (f.query.clone(), feed.stamp(), advanced);
     if f.made_for.as_ref() != Some(&key) {
         let words_changed = f.made_for.as_ref().is_none_or(|k| k.0 != key.0);
-        f.hits = hits(feed, &f.query, advanced);
+        // The matches before the first item that changed are the same.
+        let same = f.made_for.as_ref().filter(|k| (&k.0, k.2) == (&key.0, key.2)).map_or(0, |k| feed.unchanged_since(k.1));
+        let mut before = std::mem::take(&mut f.hits);
+        before.truncate(before.partition_point(|i| *i < same));
+        f.hits = hits_after(before, feed, same, &f.query, advanced);
+        let mut found = f.hits.clone();
+        found.dedup();
+        f.found = Arc::new(found);
         if words_changed {
             // New words: the first match, brought into view.
             f.current = 0;
@@ -133,11 +148,9 @@ pub fn update(app: &mut CraftApp) {
 
 /// The item of the match shown, every item holding a match (sorted, once each), and whether the
 /// match shown still has to be brought into view.
-pub fn targets(app: &CraftApp) -> (Option<usize>, Vec<usize>, bool) {
-    let Some(f) = &app.state.keys.find else { return (None, Vec::new(), false) };
-    let mut found = f.hits.clone();
-    found.dedup();
-    (f.hits.get(f.current).copied(), found, f.reveal)
+pub fn targets(app: &CraftApp) -> (Option<usize>, Arc<Vec<usize>>, bool) {
+    let Some(f) = &app.state.keys.find else { return Default::default() };
+    (f.hits.get(f.current).copied(), f.found.clone(), f.reveal)
 }
 
 /// "3 of 12", "No matches", or nothing before anything is typed.

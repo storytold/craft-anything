@@ -90,7 +90,12 @@ impl FollowUps {
 /// `root`'s list, the next first, read when it isn't known (a small file, as `try_next` reads the
 /// rounds); why it couldn't be read instead.
 pub fn read(app: &mut CraftApp, root: &Path) -> Result<Vec<FollowUp>, String> {
-    app.follow_ups.read.entry(root.to_path_buf()).or_insert_with(|| follow_ups::list(root).map_err(|e| e.for_people())).clone()
+    let read = || {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Read);
+        follow_ups::list(root).map_err(|e| e.for_people())
+    };
+    app.follow_ups.read.entry(root.to_path_buf()).or_insert_with(read).clone()
 }
 
 /// `root`'s list, or none when it can't be read.

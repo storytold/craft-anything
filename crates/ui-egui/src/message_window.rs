@@ -212,7 +212,7 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
     let project = app.workspace.clone();
     let builder = project.as_ref().map(|ws| selections::builder_name(app, ws)).unwrap_or_default();
     let ours = |w: &MessageWindow| project.as_ref().is_some_and(|ws| ws.root == w.root);
-    let (mut starred, mut saved) = (HashSet::new(), Ok(Arc::default()));
+    let (mut starred, mut saved) = (Arc::default(), Ok(Arc::default()));
     if let Some(ws) = project.as_ref().filter(|_| open.iter().any(ours)) {
         starred = stars::of(app, &ws.root);
         saved = selections::of(app, &ws.root);
