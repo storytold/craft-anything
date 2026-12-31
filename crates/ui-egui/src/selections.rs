@@ -13,6 +13,7 @@ use crate::tooltip::{Hover as _, Tip};
 use crate::{CraftApp, feed_view, message_actions, selecting, widgets};
 use craft_anything_ai::rebuild::feed::FeedId;
 use craft_anything_engine::evidence::ToolError;
+use craft_anything_engine::feed::FeedStamp;
 use craft_anything_engine::tools::selection_tools::{EDIT_TOOL, REMOVE_TOOL, SAVE_TOOL};
 use craft_anything_engine::workspace::Workspace;
 use craft_anything_engine::workspace::selections::{self, MAX_NAME_CHARS, Selection};
@@ -27,6 +28,8 @@ use std::sync::Arc;
 pub struct Selections {
     /// Each project's selections as last read, or why they couldn't be read.
     read: HashMap<PathBuf, Result<Arc<Vec<Selection>>, String>>,
+    /// How many messages of each of these are in the conversation as it was then ([`list`]).
+    here: Option<(FeedStamp, Arc<Vec<Selection>>, Vec<usize>)>,
     /// Changes on their way, by job.
     jobs: HashMap<u64, (PathBuf, Change)>,
     /// The frame the Saved tab was last drawn in.
@@ -41,7 +44,7 @@ pub struct Selections {
 /// The messages of `root`'s conversation that are highlighted, by number.
 struct Located {
     root: PathBuf,
-    messages: HashSet<u64>,
+    messages: Arc<HashSet<u64>>,
     /// Off, they are only fading out.
     on: bool,
 }
@@ -64,8 +67,12 @@ impl Selections {
 /// `root`'s selections as saved, or why they can't be read: read when they aren't known (a small
 /// file, as the stars are). Messages that are gone are kept here; whoever shows them looks for each.
 pub fn of(app: &mut CraftApp, root: &Path) -> Result<Arc<Vec<Selection>>, String> {
-    let read = app.selections.read.entry(root.to_path_buf());
-    read.or_insert_with(|| selections::read(root).map(Arc::new).map_err(|e| e.for_people())).clone()
+    let read = || {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Read);
+        selections::read(root).map(Arc::new).map_err(|e| e.for_people())
+    };
+    app.selections.read.entry(root.to_path_buf()).or_insert_with(read).clone()
 }
 
 /// `root`'s saved selection `id`, as [`of`] has it.
@@ -140,19 +147,19 @@ fn located_id(root: &Path) -> Id {
 /// Brings saved selection `id`'s messages into view, the first with the keyboard, and highlights
 /// all of them, until a click in the conversation or Esc, or another page. Nothing is ticked, and
 /// what is ticked stays.
-fn locate(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, id: u32) {
+pub(crate) fn locate(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, id: u32) {
     let Some((selection, here, first)) = in_conversation(app, ws, id) else { return };
     // The highlight is nowhere near the keyboard for all but the first, and only colour for the eye.
     let what = messages_words(here.len());
     crate::keys::say(app, trf("Showing {what} from {name}", &[("what", &what), ("name", &selection.name)]));
     crate::motion::put(ctx, located_id(&ws.root), false);
-    app.selections.located = Some(Located { root: ws.root.clone(), messages: here.into_iter().collect(), on: true });
+    app.selections.located = Some(Located { root: ws.root.clone(), messages: Arc::new(here.into_iter().collect()), on: true });
     crate::outline::go_to(app, &ws.root, first);
 }
 
 /// The messages highlighted in `root`'s conversation, and how far in the highlight is, from 0 to 1.
 /// Asked on every frame that draws it.
-pub(crate) fn located(app: &mut CraftApp, ctx: &egui::Context, root: &Path) -> (HashSet<u64>, f32) {
+pub(crate) fn located(app: &mut CraftApp, ctx: &egui::Context, root: &Path) -> (Arc<HashSet<u64>>, f32) {
     let Some(l) = app.selections.located.as_ref().filter(|l| l.root == root) else { return Default::default() };
     let shown = crate::motion::ease(ctx, located_id(root), l.on, crate::motion::Motion::Hover);
     if shown <= 0.0 && !l.on {
@@ -237,13 +244,21 @@ fn list(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         return;
     }
     let reading = crate::project::reading_conversation(app, &ws.root);
-    let here: HashSet<u64> = app.state.feed.entries().filter(|e| message_actions::is_kept(e.item, &e.id)).filter_map(|e| e.id.number()).collect();
+    let feed = &app.state.feed;
+    if !app.selections.here.as_ref().is_some_and(|(at, of, _)| *at == feed.stamp() && Arc::ptr_eq(of, &saved)) {
+        #[cfg(test)]
+        crate::frame_time_tests::count(crate::frame_time_tests::Work::Look);
+        let here: HashSet<u64> = feed.entries().filter(|e| message_actions::is_kept(e.item, &e.id)).filter_map(|e| e.id.number()).collect();
+        let left = saved.iter().map(|s| s.messages.iter().filter(|n| here.contains(n)).count()).collect();
+        app.selections.here = Some((feed.stamp(), saved.clone(), left));
+    }
+    let here: &[usize] = app.selections.here.as_ref().map(|(_, _, left)| left.as_slice()).unwrap_or_default();
     let mut pressed = None;
     let list = ui.scope_builder(egui::UiBuilder::new().id_salt("selection-list"), |ui| {
         ui.spacing_mut().item_spacing.y = theme::space::XS;
-        for s in saved.iter().rev() {
+        for (s, here) in saved.iter().zip(here).rev() {
             // While the conversation is still being read, none is said to be gone.
-            let left = if reading { s.messages.len() } else { s.messages.iter().filter(|n| here.contains(n)).count() };
+            let left = if reading { s.messages.len() } else { *here };
             if let Some(p) = row(ui, row_id(&ws.root, s.id), s, left, &t) {
                 pressed = Some((s, p));
             }

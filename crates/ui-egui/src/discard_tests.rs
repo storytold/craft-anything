@@ -246,6 +246,13 @@ fn a_scroll_away_from_the_end_wins_over_needs_you_opening() {
 fn what_moves_on_the_project_page_is_drawn_once_a_frame() {
     fn nothing(_: &mut App) {}
     fn work(h: &mut App) {
+        // What is out of view isn't in the accessibility tree: page up to it.
+        while h.query_all_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with("3 steps"))).next().is_none() {
+            assert!(h.state().feed_anchor.offset() > 0.0, "the run of work is in the conversation");
+            h.ctx.memory_mut(|m| m.request_focus(crate::keys::feed_id()));
+            h.event(egui::Event::Key { key: egui::Key::PageUp, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            h.run_steps(40);
+        }
         go_to(h, "3 steps");
         enter(h);
     }

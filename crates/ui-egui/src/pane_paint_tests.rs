@@ -371,23 +371,22 @@ fn the_conversation_stays_in_view_and_in_place_as_its_width_changes() {
     }
 }
 
-/// With the keyboard on something in the page every message is laid out on every frame, so in a long
-/// conversation each step of a drag moves its end by more than the height of the view.
+/// With a screen reader too, no frame of a drag lays out a long conversation whole, though each step
+/// of the drag moves its end by more than the height of the view.
 #[test]
-fn a_long_conversation_laid_out_whole_stays_in_place_as_its_width_changes() {
+fn a_long_conversation_with_a_screen_reader_stays_in_place_as_its_width_changes() {
     for at_end in [true, false] {
         let mut w = Window::of(1.0, 200);
         if !at_end {
             w.scroll_up();
         }
-        // Not in the conversation, which would then hold the message the keyboard is at.
-        w.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("pane-strip", Pane::Side))));
+        w.ctx.enable_accesskit();
         for gaps in [&[1][..], &[2]] {
             for by in [-5.0, 5.0] {
                 let change = Change::Drag(by, gaps);
                 let case = format!("{change:?}, at its end {at_end}");
                 let (whole, again) = stays_in_place(&mut w, change, at_end, &case);
-                assert!(whole > DRAGGED, "{case}: it is laid out whole: {whole}");
+                assert_eq!(whole, 0, "{case}: laid out whole on {whole} frames");
                 assert!(again <= 2, "{case}: drawn twice as the drag begins and ends at most, not on {again} frames");
             }
         }

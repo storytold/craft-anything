@@ -2001,22 +2001,13 @@ fn outline_scenes(out: &std::path::Path, w: f32, h: f32, scale: f32, want: &dyn 
                 return;
             }
             if act == Pick::Tick || act == Pick::Name {
-                // The third message's button, then the checkboxes of the last two but one.
-                if let Some(button) = harness.query_all_by_role_and_label(Role::Button, "Select this message").nth(2) {
-                    button.focus();
-                }
-                harness.step();
-                harness.key_press(egui::Key::Enter);
+                // The third message, and the last two but one.
+                let mut selecting = craft_anything_ui_egui::selecting::Selecting::default();
+                selecting.root = harness.state().workspace.as_ref().map(|ws| ws.root.clone()).unwrap_or_default();
+                selecting.ticked = messages.iter().copied().skip(2).step_by(2).collect();
+                harness.state_mut().selecting = Some(selecting);
                 settle(harness);
-                for nth in [4, 6] {
-                    let named = |l: String| l.starts_with("Select: ");
-                    if let Some(tick) = harness.query_all_by(|n| n.role() == Role::CheckBox && n.label().is_some_and(named)).nth(nth) {
-                        tick.focus();
-                    }
-                    harness.step();
-                    harness.key_press(egui::Key::Space);
-                    settle(harness);
-                }
+                settle(harness);
                 harness.ctx.memory_mut(|m| m.stop_text_input());
                 if act == Pick::Name
                     && let Some(save) = harness.query_by_role_and_label(Role::Button, "Save selection…")

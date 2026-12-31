@@ -14,11 +14,12 @@
 //! Showing a message in the conversation brings the app's window to the front and leaves this one
 //! open. One drawn inside the app's closes instead: it lies over the conversation.
 
+use crate::feed_layout::{Keyboard, Keys};
 use crate::i18n::{tr, trf};
 use crate::state::{Feed, FeedItem, Screen};
 use crate::theme::{self, ControlSize, Tokens};
 use crate::widgets::NamedScroll as _;
-use crate::{CraftApp, feed_view, icons, message_actions, outline, selections, stars};
+use crate::{CraftApp, feed_view, icons, message_actions, outline, project, selections, stars};
 use craft_anything_ai::rebuild::feed::FeedId;
 use craft_anything_engine::workspace::Workspace;
 use craft_anything_engine::workspace::selections::Selection;
@@ -63,6 +64,9 @@ pub struct MessageWindow {
     /// How tall each message was last drawn, at that width and length, to pass over the ones out
     /// of view.
     heights: HashMap<u64, ([u32; 2], usize, f32)>,
+    /// The message the keyboard is in, and where it was.
+    keyboard_in: Option<u64>,
+    keyboard: Keyboard,
 }
 
 impl MessageWindow {
@@ -127,6 +131,8 @@ fn show(app: &mut CraftApp, ctx: &egui::Context, ws: &Workspace, of: Of) {
             embedded: ctx.embed_viewports(),
             from: ctx.memory(|m| m.focused()),
             heights: HashMap::new(),
+            keyboard_in: None,
+            keyboard: Keyboard::default(),
         },
     };
     app.message_windows.push(window);
@@ -212,7 +218,7 @@ pub fn windows(app: &mut CraftApp, ctx: &egui::Context) {
     let project = app.workspace.clone();
     let builder = project.as_ref().map(|ws| selections::builder_name(app, ws)).unwrap_or_default();
     let ours = |w: &MessageWindow| project.as_ref().is_some_and(|ws| ws.root == w.root);
-    let (mut starred, mut saved) = (HashSet::new(), Ok(Arc::default()));
+    let (mut starred, mut saved) = (Arc::default(), Ok(Arc::default()));
     if let Some(ws) = project.as_ref().filter(|_| open.iter().any(ours)) {
         starred = stars::of(app, &ws.root);
         saved = selections::of(app, &ws.root);
@@ -449,8 +455,25 @@ fn list(ui: &mut Ui, w: &mut MessageWindow, said: &[Said<'_>], gone: usize, glos
         ui.add(egui::Label::new(RichText::new(why).color(t.text_dim)).wrap());
         ui.add_space(theme::space::SM);
     }
-    let whole = crate::project::needs_whole_feed(ui);
     let width = ui.available_width();
+    // Of the ones out of view, the one the keyboard is in is drawn; and when a key may move it, the
+    // ones it can go to: the next on either side, the first and the last, and with an arrow key what
+    // is near. Each has buttons it can go to.
+    let keys = project::keyboard_moves(ui, width);
+    let had = w.keyboard_in.and_then(|n| said.iter().position(|m| m.id.number() == Some(n)));
+    let from = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).map(|on| on.rect.center().y);
+    let needed = |i: usize, y: f32| {
+        let beside = had.is_some_and(|had| had.abs_diff(i) <= 1);
+        had == Some(i)
+            || match keys {
+                Some(Keys::Tab) => beside || i == 0 || i + 1 == said.len(),
+                Some(Keys::Arrow { far }) => beside || (had.is_some() && from.is_some_and(|from| (y - from).abs() < far)),
+                None => false,
+            }
+    };
+    let view = ui.clip_rect();
+    let list = project::tell_list(ui, w.part("messages"), said.len());
+    let mut places = Vec::new();
     let key = [width, ui.ctx().pixels_per_point()].map(f32::to_bits);
     for (i, m) in said.iter().enumerate() {
         let Some(n) = m.id.number() else { continue };
@@ -460,12 +483,18 @@ fn list(ui: &mut Ui, w: &mut MessageWindow, said: &[Said<'_>], gone: usize, glos
             ui.add_space(theme::space::MD);
         }
         // Out of view and drawn like this before: only its room.
-        let known = w.heights.get(&n).filter(|(k, len, _)| !whole && *k == key && *len == m.words.len()).map(|(.., h)| vec2(width, *h));
-        if let Some(size) = known.filter(|size| !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, *size))) {
+        let known = w.heights.get(&n).filter(|(k, len, _)| *k == key && *len == m.words.len()).map(|(.., h)| vec2(width, *h));
+        let room = |size: Vec2| Rect::from_min_size(ui.cursor().min, size);
+        let away = |size: &Vec2| !ui.is_rect_visible(room(*size).expand2(vec2(0.0, project::BESIDE_VIEW))) && !needed(i, room(*size).center().y);
+        if let Some(size) = known.filter(away) {
             ui.allocate_space(size);
             continue;
         }
-        let drawn = ui.push_id(("message", n), |ui| {
+        #[cfg(test)]
+        DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+        let mut node = None;
+        let drawn = ui.scope_builder(project::message_ui(("message", n), list), |ui| {
+            node = list.map(|_| project::tell_message(ui, Some(i + 1)));
             let id = w.part("message").with(n);
             message(ui, id, m, 2, glossary, |ui, places| {
                 let [copy, show] = places else { return };
@@ -477,8 +506,27 @@ fn list(ui: &mut Ui, w: &mut MessageWindow, said: &[Said<'_>], gone: usize, glos
                 }
             });
         });
-        w.heights.insert(n, (key, m.words.len(), drawn.response.rect.height()));
+        let rect = drawn.response.rect;
+        if let Some(node) = node {
+            project::tell_place(ui, node, rect);
+        }
+        w.heights.insert(n, (key, m.words.len(), rect.height()));
+        places.push((n, rect));
     }
+    let moved = w.keyboard.moved_to(ui, keys.is_some());
+    let on = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).filter(|on| on.layer_id == ui.layer_id());
+    w.keyboard_in = on.and_then(|on| places.iter().find(|(_, r)| r.y_range().contains(on.rect.center().y) && r.intersects(on.rect)).map(|(n, _)| *n));
+    if ui.input(|i| i.smooth_scroll_delta().y != 0.0 || i.pointer.any_pressed()) {
+        w.keyboard.leave();
+    }
+    let moved = moved.filter(|_| w.keyboard_in.is_some()).map(|on| on.id);
+    w.keyboard.bring_into_view(ui, moved, view, false);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many messages a selection's window laid out on this thread.
+    static DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The mark where `n` messages were left out: their number, on a thin line across.
@@ -542,6 +590,70 @@ pub(crate) mod tests {
             Shown::Many(_, said, _) => Ok(said.len()),
             Shown::Nothing(why) => Err(why),
         }
+    }
+
+    /// A long selection's window lays out what is in view, also for a screen reader and when a key is
+    /// pressed; the keys walk through every message, and a reader is told of each and of its place.
+    #[test]
+    fn a_long_selections_window_lays_out_what_is_in_view() {
+        let n = 200;
+        let t = Tokens::get(&egui::Context::default());
+        let (_d, ws, _) = project();
+        let mut feed = craft_anything_engine::feed::load_for_write(&ws);
+        feed.clear();
+        feed.extend((0..n).map(|i| FeedItem::User(UserItem::Text(format!("Request {i}")))));
+        craft_anything_engine::feed::save(&ws.root, &mut feed).unwrap();
+        let feed = craft_anything_engine::feed::load(&ws);
+        let all: Vec<Said<'_>> = feed.entries().filter_map(|e| said(e.id, e.item, None, 0, "The builder", &t)).collect();
+        assert_eq!(all.len(), n);
+        let ctx = egui::Context::default();
+        CraftApp::setup_context(&ctx);
+        let mut w = MessageWindow {
+            of: Of::Messages(Vec::new()),
+            root: "project".into(),
+            project: String::new(),
+            title: String::new(),
+            front: false,
+            embedded: false,
+            from: None,
+            heights: HashMap::new(),
+            keyboard_in: None,
+            keyboard: Keyboard::default(),
+        };
+        let mut frame = |events: Vec<egui::Event>| {
+            DRAWN.with(|n| n.set(0));
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 400.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                egui::ScrollArea::vertical().animated(false).show(ui, |ui| list(ui, &mut w, &all, 0, false, &mut Pressed::default()));
+            });
+            out.textures_delta.clear();
+            let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
+            let told: Vec<_> = nodes.iter().filter_map(|(_, node)| node.position_in_set()).collect();
+            (DRAWN.with(std::cell::Cell::get), told, w.keyboard_in)
+        };
+        frame(Vec::new());
+        let (in_view, ..) = frame(Vec::new());
+        assert!(in_view > 0 && in_view * 5 < n, "{in_view} of {n} drawn");
+        ctx.enable_accesskit();
+        frame(Vec::new());
+        assert_eq!(frame(Vec::new()).0, in_view, "a reader lays out no more");
+        let tab = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let (mut at, mut told) = (Vec::new(), std::collections::BTreeSet::new());
+        for _ in 0..n * 4 {
+            let (drawn, now, _) = frame(vec![tab.clone()]);
+            assert!(drawn * 5 < n, "{drawn} of {n} drawn when Tab is pressed");
+            told.extend(now);
+            let (.., on) = frame(Vec::new());
+            if on.is_some() && at.last() != Some(&on) {
+                at.push(on);
+            }
+            if at.len() == n {
+                break;
+            }
+        }
+        let every: Vec<_> = all.iter().map(|m| m.id.number()).collect();
+        assert_eq!(at, every, "Tab goes to each message in turn");
+        assert!(told.into_iter().eq(0..n), "a reader was told of each");
     }
 
     /// A selection's window keeps its messages, and so its place, while the same conversation is

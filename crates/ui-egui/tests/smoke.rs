@@ -19,6 +19,35 @@ fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) ->
     })
 }
 
+/// Presses `key` with the keyboard on the conversation: it pages through it.
+fn page_feed(h: &mut Harness<'static, CraftApp>, key: egui::Key) {
+    h.ctx.memory_mut(|m| m.request_focus(craft_anything_ui_egui::keys::feed_id()));
+    h.run_steps(1);
+    h.key_press(key);
+    h.run_steps(40);
+}
+
+/// Pages through the conversation, from its end up, until `there`: only what is in its view and next
+/// to it is in the accessibility tree.
+fn page_until(h: &mut Harness<'static, CraftApp>, what: &str, there: impl Fn(&Harness<'static, CraftApp>) -> bool) {
+    if there(h) {
+        return;
+    }
+    page_feed(h, egui::Key::End);
+    for _ in 0..200 {
+        if there(h) {
+            return;
+        }
+        page_feed(h, egui::Key::PageUp);
+    }
+    panic!("{what} is in the conversation");
+}
+
+/// [`page_until`] what is named `label` is there.
+fn page_to(h: &mut Harness<'static, CraftApp>, label: &str) {
+    page_until(h, label, |h| h.query_all_by_label(label).next().is_some());
+}
+
 /// Opens the open questions' line in "Needs you" by keyboard.
 fn open_the_open_questions(h: &mut Harness<'static, CraftApp>) {
     h.get_by(|n| {
@@ -8057,7 +8086,8 @@ fn readable_feed(mode: Mode, size: egui::Vec2, more: impl FnOnce(&mut CraftApp) 
 
 fn expanded(h: &Harness<'static, CraftApp>, label: &str) -> Option<bool> {
     use egui_kittest::kittest::NodeT;
-    h.get_by_label(label).accesskit_node().data().is_expanded()
+    // The message it is in has its words as a name while a screen reader is on it.
+    h.get_by(|n| n.role() != egui::accesskit::Role::Article && n.label().as_deref() == Some(label)).accesskit_node().data().is_expanded()
 }
 
 /// A builder's message of 40 numbered lines.
@@ -8071,6 +8101,7 @@ fn long_words(tag: &str) -> String {
 fn finished_work_between_messages_is_one_line_that_opens_and_folds_by_keyboard() {
     let mut h = readable_feed(Mode::Beginner, egui::vec2(1280.0, 820.0), |_| {});
     let step = "Photographing the page and reading its layout…";
+    page_to(&mut h, "3 steps");
     assert!(h.query_by_label(step).is_none(), "the steps are folded into their line");
     assert_eq!(expanded(&h, "3 steps"), Some(false));
     h.get_by_label("3 steps").focus();
@@ -8129,22 +8160,28 @@ fn an_open_run_and_a_whole_message_stay_so_when_earlier_items_go_and_new_ones_ar
     use craft_anything_ui_egui::state::FeedItem;
     let mut h = readable_feed(Mode::Beginner, egui::vec2(1280.0, 820.0), |a| a.state.feed.push(FeedItem::Agent { text: long_words("Kept"), streaming: false }));
     // Scrolled out of view at the top, so reached by the keyboard.
-    h.get_by_label("3 steps").focus();
+    page_to(&mut h, "3 steps");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "3 steps").focus();
     h.run();
     h.key_press(egui::Key::Enter);
     h.run();
+    assert_eq!(expanded(&h, "3 steps"), Some(true), "the run opened");
+    page_to(&mut h, "Show more");
     h.get_by_label("Show more").focus();
     h.run();
     h.key_press(egui::Key::Enter);
     h.run();
-    assert_eq!((expanded(&h, "3 steps"), expanded(&h, "Show less")), (Some(true), Some(true)), "both opened");
+    page_to(&mut h, "Show less");
+    assert_eq!(expanded(&h, "Show less"), Some(true), "the message opened");
     let feed = &mut h.state_mut().state.feed;
     feed.remove(0);
     feed.push(FeedItem::Agent { text: "One more thing.".into(), streaming: false });
     h.run();
-    h.get_by_label("One more thing.");
-    assert_eq!(expanded(&h, "3 steps"), Some(true), "the run is still open");
+    page_to(&mut h, "One more thing.");
+    page_to(&mut h, "Show less");
     assert_eq!(expanded(&h, "Show less"), Some(true), "the message is still whole");
+    page_to(&mut h, "3 steps");
+    assert_eq!(expanded(&h, "3 steps"), Some(true), "the run is still open");
 }
 
 /// The person's messages and the builder's are told apart by a mark and a name in the tree, not
@@ -8152,7 +8189,8 @@ fn an_open_run_and_a_whole_message_stay_so_when_earlier_items_go_and_new_ones_ar
 #[test]
 fn the_person_and_the_builder_have_different_names_and_marks() {
     use egui::accesskit::Role;
-    let h = readable_feed(Mode::Beginner, egui::vec2(1280.0, 820.0), |_| {});
+    let mut h = readable_feed(Mode::Beginner, egui::vec2(1280.0, 820.0), |_| {});
+    page_to(&mut h, "Person");
     let person = h.get_by_role_and_label(Role::Image, "Person").rect();
     let builder = h.get_by_role_and_label(Role::Image, "Builder").rect();
     let beside = |mark: egui::Rect, name: &str| {
@@ -8188,19 +8226,30 @@ fn the_readable_feed_fits_the_smallest_window_and_200_percent_in_both_modes_and_
                 h.run();
                 let case = format!("{mode:?}, light {light}, {size:?} at {zoom}x");
                 let screen = h.ctx.content_rect();
-                let rects = [
-                    h.get_by_label("3 steps").rect(),
-                    h.get_by_role_and_label(Role::Image, "Person").rect(),
-                    h.get_by_label("You").rect(),
-                    h.get_by_role_and_label(Role::Image, "Builder").rect(),
-                    h.get_by_label("Show more").rect(),
-                ];
-                for (i, r) in rects.iter().enumerate() {
-                    assert!(r.left() >= screen.left() - 0.5 && r.right() <= screen.right() + 0.5, "part {i} at {r:?} leaves {screen:?}, {case}");
-                    for (j, other) in rects.iter().enumerate().skip(i + 1) {
-                        assert!(!r.shrink(0.5).intersects(other.shrink(0.5)), "parts {i} {r:?} and {j} {other:?} overlap, {case}");
+                // Not all of them are in view at once: the ones that are, page by page.
+                let mut seen = [false; 5];
+                page_feed(&mut h, egui::Key::End);
+                for _ in 0..200 {
+                    let rects = [
+                        h.query_by_role_and_label(Role::Button, "3 steps").map(|n| n.rect()),
+                        h.query_by_role_and_label(Role::Image, "Person").map(|n| n.rect()),
+                        h.query_by_label("You").map(|n| n.rect()),
+                        h.query_by_role_and_label(Role::Image, "Builder").map(|n| n.rect()),
+                        h.query_by_label("Show more").map(|n| n.rect()),
+                    ];
+                    for (i, r) in rects.iter().enumerate().filter_map(|(i, r)| Some((i, (*r)?))) {
+                        seen[i] = true;
+                        assert!(r.left() >= screen.left() - 0.5 && r.right() <= screen.right() + 0.5, "part {i} at {r:?} leaves {screen:?}, {case}");
+                        for (j, other) in rects.iter().enumerate().skip(i + 1).filter_map(|(j, r)| Some((j, (*r)?))) {
+                            assert!(!r.shrink(0.5).intersects(other.shrink(0.5)), "parts {i} {r:?} and {j} {other:?} overlap, {case}");
+                        }
                     }
+                    if seen == [true; 5] {
+                        break;
+                    }
+                    page_feed(&mut h, egui::Key::PageUp);
                 }
+                assert_eq!(seen, [true; 5], "every part was in view, {case}");
             }
         }
     }
@@ -10798,7 +10847,10 @@ mod outline_and_stars {
         // The conversation shows its newest end: the first message is above the view.
         let prompt = h.get_by_label("Ask for a change").rect();
         let first = |h: &Harness<'static, CraftApp>| h.get_by(|n| n.role() != Role::TextRun && n.value().as_deref() == Some("Make a notes app")).rect();
-        assert!(first(&h).bottom() < prompt.top() - 400.0 || first(&h).bottom() < 0.0, "the first message starts out of view");
+        assert!(
+            h.query_by(|n| n.role() != Role::TextRun && n.value().as_deref() == Some("Make a notes app")).is_none(),
+            "the first message starts out of view"
+        );
         let row = |h: &Harness<'static, CraftApp>, start: &str| {
             let start = start.to_string();
             h.get_by(move |n| n.role() == Role::ListItem && n.label().is_some_and(|l| l.starts_with(&start))).rect()
@@ -11372,6 +11424,7 @@ mod outline_and_stars {
 
     /// The person's bubble around `words`, brought into view.
     fn bubble(h: &mut Harness<'static, CraftApp>, words: &str) -> egui::Rect {
+        page_until(h, words, |h| h.query_by(|n| n.role() == Role::Label && n.value().as_deref() == Some(words)).is_some());
         h.get_by(|n| n.role() == Role::Label && n.value().as_deref() == Some(words)).scroll_to_me();
         h.run_steps(SETTLE);
         let shapes = &h.output().shapes;
@@ -11406,8 +11459,12 @@ mod outline_and_stars {
             h.ctx.set_zoom_factor(zoom);
             h.run_steps(SETTLE);
             let before = [long.as_str(), "Try again"].map(|w| bubble(&mut h, w));
-            let error = |h: &Harness<'static, CraftApp>| h.get_by_label("npm couldn't install lodash.").rect().left();
-            let error_before = error(&h);
+            let error = |h: &mut Harness<'static, CraftApp>| {
+                page_to(h, "npm couldn't install lodash.");
+                h.get_by_label("npm couldn't install lodash.").rect().left()
+            };
+            let error_before = error(&mut h);
+            bubble(&mut h, "Try again");
             action(&h, "Try again", "Select this message").focus();
             h.run_steps(2);
             press(&mut h, Key::Enter);
@@ -11416,18 +11473,35 @@ mod outline_and_stars {
                 assert!((b.right() - a.right()).abs() < 0.5, "{case}: a bubble's right edge went from {b:?} to {a:?}");
             }
             let named = |n: &egui_kittest::kittest::AccessKitNode<'_>| n.role() == Role::CheckBox && n.label().is_some_and(|l| l.starts_with("Select: "));
-            let boxes: Vec<egui::Rect> = h.query_all_by(named).map(|n| n.rect()).collect();
+            // Of every message, page by page to the first one.
+            let mut boxes = std::collections::BTreeMap::new();
+            page_feed(&mut h, Key::End);
+            for _ in 0..200 {
+                let here: Vec<_> = h.query_all_by(named).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.rect())).collect();
+                let labels: std::collections::BTreeSet<_> = here.iter().map(|(label, _)| label).collect();
+                assert_eq!(labels.len(), here.len(), "{case}: no message has two: {here:?}");
+                boxes.extend(here);
+                if boxes.contains_key("Select: Make a notes app") {
+                    break;
+                }
+                page_feed(&mut h, Key::PageUp);
+            }
             assert_eq!(boxes.len(), 2 * PAIRS + 5, "{case}: one for each message, and for nothing else");
+            let boxes: Vec<egui::Rect> = boxes.into_values().collect();
             let left = boxes[0].left();
             assert!(boxes.iter().all(|r| (r.left() - left).abs() < 0.1), "{case}: {boxes:?}");
             let column = boxes[0].right();
             assert!(after.iter().all(|r| r.left() >= column), "{case}: {after:?} are right of {column}");
-            assert!(error(&h) > error_before && error(&h) >= column, "{case}: what has no checkbox makes room too");
+            let error = error(&mut h);
+            assert!(error > error_before && error >= column, "{case}: what has no checkbox makes room too");
             let reply = format!("Reply {long}");
-            let named = |start: &str| h.get_by(|n| n.role() == Role::CheckBox && n.label().is_some_and(|l| l.starts_with(start))).rect();
+            let named = |h: &Harness<'static, CraftApp>, start: &str| {
+                h.get_by(|n| n.role() == Role::CheckBox && n.label().is_some_and(|l| l.starts_with(start))).rect()
+            };
             for (words, name) in [(long.as_str(), "Select: word"), (reply.as_str(), "Select: Reply word"), ("Try again", "Select: Try again")] {
                 let says = |n: &egui_kittest::kittest::AccessKitNode<'_>| n.role() == Role::Label && n.value().or_else(|| n.label()).as_deref() == Some(words);
-                let (said, check) = (h.get_by(says).rect(), named(name));
+                page_until(&mut h, name, |h| h.query_by(says).is_some());
+                let (said, check) = (h.get_by(says).rect(), named(&h, name));
                 assert!(said.left() >= column, "{case}: {name}: {said:?} is right of {column}");
                 assert!(
                     check.center().y > said.top() && check.center().y < said.top() + check.height(),

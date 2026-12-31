@@ -24,6 +24,7 @@ use craft_anything_engine::workspace::selections::{MAX_MESSAGES, Selection};
 use egui::{Id, RichText, Ui};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The messages being selected.
 #[derive(Clone, Debug, Default)]
@@ -55,7 +56,7 @@ pub(crate) struct Column {
     pub open: f32,
     /// The numbers ticked, while messages are being selected; until the column is gone, the ones
     /// that were.
-    pub ticked: HashSet<u64>,
+    pub ticked: Arc<HashSet<u64>>,
     /// Messages are being selected: the checkboxes can be pressed.
     pub on: bool,
 }
@@ -91,9 +92,11 @@ pub(crate) fn column(app: &mut CraftApp, ctx: &egui::Context, root: &Path) -> Co
     }
     let open = motion::ease(ctx, column_id(root), on, Motion::Pane);
     if let Some(s) = selecting {
-        app.was_ticked.clone_from(&s.ticked);
-    } else if open <= 0.0 {
-        app.was_ticked.clear();
+        if *app.was_ticked != s.ticked {
+            app.was_ticked = Arc::new(s.ticked.clone());
+        }
+    } else if open <= 0.0 && !app.was_ticked.is_empty() {
+        app.was_ticked = Arc::default();
     }
     Column { open, ticked: app.was_ticked.clone(), on }
 }

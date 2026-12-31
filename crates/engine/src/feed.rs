@@ -216,7 +216,110 @@ pub struct Feed {
     /// before the one made just before it.
     latest_ms: Option<u64>,
     clock: fn() -> u64,
+    changes: Changes,
 }
+
+/// A [`Feed`] as it was at one time ([`Feed::stamp`]), for whoever keeps something made from it: the
+/// same feed, unchanged, has the same stamp. Another feed, and a copy of one, never has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FeedStamp {
+    feed: u64,
+    change: u64,
+}
+
+/// How many places a feed changed at are kept.
+const CHANGES_KEPT: usize = 64;
+
+/// Where a feed changed, lately.
+#[derive(Debug)]
+struct Changes {
+    stamp: FeedStamp,
+    /// Changes and the first item each could have touched. One is dropped once a later change touched
+    /// that item or an earlier one, so both numbers only rise.
+    log: Vec<(u64, usize)>,
+    /// The last change no longer in the log for its length.
+    forgotten: u64,
+}
+
+impl Default for Changes {
+    fn default() -> Self {
+        static FEEDS: AtomicU64 = AtomicU64::new(0);
+        Changes { stamp: FeedStamp { feed: FEEDS.fetch_add(1, Ordering::Relaxed), change: 0 }, log: Vec::new(), forgotten: 0 }
+    }
+}
+
+/// A copy changes on its own, so it is another feed.
+impl Clone for Changes {
+    fn clone(&self) -> Self {
+        Changes::default()
+    }
+}
+
+impl Changes {
+    /// The items from `index` on may have changed.
+    fn touch(&mut self, index: usize) {
+        self.stamp.change += 1;
+        self.reaches(index);
+    }
+
+    /// The last change goes back to `index`.
+    fn reaches(&mut self, index: usize) {
+        while self.log.last().is_some_and(|(_, at)| *at >= index) {
+            self.log.pop();
+        }
+        // Nothing to add when an earlier part of the same change went further back.
+        if self.log.last().is_none_or(|(change, _)| *change != self.stamp.change) {
+            self.log.push((self.stamp.change, index));
+        }
+        if self.log.len() > CHANGES_KEPT {
+            self.forgotten = self.log.remove(0).0;
+        }
+    }
+
+    fn unchanged_since(&self, then: FeedStamp) -> usize {
+        if then.feed != self.stamp.feed || then.change < self.forgotten {
+            return 0;
+        }
+        self.log.iter().find(|(change, _)| *change > then.change).map_or(usize::MAX, |(_, at)| *at)
+    }
+}
+
+/// [`Feed::iter_mut`]: an item counts as changed once it is given out.
+pub struct ItemsMut<'a> {
+    items: std::iter::Enumerate<std::slice::IterMut<'a, FeedItem>>,
+    changes: &'a mut Changes,
+}
+
+impl<'a> ItemsMut<'a> {
+    fn give(&mut self, next: Option<(usize, &'a mut FeedItem)>) -> Option<&'a mut FeedItem> {
+        next.map(|(index, item)| {
+            self.changes.reaches(index);
+            item
+        })
+    }
+}
+
+impl<'a> Iterator for ItemsMut<'a> {
+    type Item = &'a mut FeedItem;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let next = self.items.next();
+        self.give(next)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.items.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for ItemsMut<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let next = self.items.next_back();
+        self.give(next)
+    }
+}
+
+impl ExactSizeIterator for ItemsMut<'_> {}
 
 impl Default for Feed {
     fn default() -> Self {
@@ -249,7 +352,7 @@ impl Deref for Feed {
 impl From<Vec<FeedItem>> for Feed {
     fn from(items: Vec<FeedItem>) -> Self {
         let meta = (1..=items.len() as u64).map(|id| Meta { id: FeedId::saved(id), at_ms: None }).collect();
-        Feed { next: items.len() as u64 + 1, items, meta, latest_ms: None, clock: crate::inbox::now_ms }
+        Feed { next: items.len() as u64 + 1, items, meta, latest_ms: None, clock: crate::inbox::now_ms, changes: Changes::default() }
     }
 }
 
@@ -314,15 +417,29 @@ impl Feed {
         self.meta.iter().position(|m| &m.id == id)
     }
 
-    pub fn iter_mut(&mut self) -> std::slice::IterMut<'_, FeedItem> {
-        self.items.iter_mut()
+    /// This feed as it is now: what was made from it still holds while this stays the same.
+    pub fn stamp(&self) -> FeedStamp {
+        self.changes.stamp
+    }
+
+    /// How many items at the start are as they were at `then`, with their ids and times: 0 when
+    /// that isn't known, or `then` is another feed's.
+    pub fn unchanged_since(&self, then: FeedStamp) -> usize {
+        self.changes.unchanged_since(then).min(self.items.len())
+    }
+
+    pub fn iter_mut(&mut self) -> ItemsMut<'_> {
+        self.changes.stamp.change += 1;
+        ItemsMut { items: self.items.iter_mut().enumerate(), changes: &mut self.changes }
     }
 
     pub fn last_mut(&mut self) -> Option<&mut FeedItem> {
+        self.changes.touch(self.items.len().saturating_sub(1));
         self.items.last_mut()
     }
 
     pub fn get_mut(&mut self, index: usize) -> Option<&mut FeedItem> {
+        self.changes.touch(index);
         self.items.get_mut(index)
     }
 
@@ -335,6 +452,7 @@ impl Feed {
     /// Add a new item at `index`, with a new id and the time now.
     pub fn insert(&mut self, index: usize, item: FeedItem) {
         let meta = Meta { id: self.new_id(), at_ms: Some(self.now()) };
+        self.changes.touch(index);
         self.items.insert(index, item);
         self.meta.insert(index, meta);
     }
@@ -351,6 +469,7 @@ impl Feed {
     /// If the row is saved later, it takes the next number then.
     pub fn show(&mut self, index: usize, key: &str, item: FeedItem) {
         let id = self.unused_shown(key);
+        self.changes.touch(index);
         self.items.insert(index, item);
         self.meta.insert(index, Meta { id, at_ms: None });
     }
@@ -369,17 +488,20 @@ impl Feed {
                 id
             }
         };
+        self.changes.touch(index);
         self.items.insert(index, item);
         self.meta.insert(index, Meta { id: id.clone(), at_ms });
         id
     }
 
     pub fn remove(&mut self, index: usize) -> FeedItem {
+        self.changes.touch(index);
         self.meta.remove(index);
         self.items.remove(index)
     }
 
     pub fn pop(&mut self) -> Option<FeedItem> {
+        self.changes.touch(self.items.len().saturating_sub(1));
         self.meta.pop();
         self.items.pop()
     }
@@ -387,17 +509,24 @@ impl Feed {
     pub fn retain(&mut self, mut keep: impl FnMut(&FeedItem) -> bool) {
         let mut meta = std::mem::take(&mut self.meta).into_iter();
         let items = std::mem::take(&mut self.items);
+        let mut first_gone = None;
         for item in items {
             let Some(m) = meta.next() else { break };
             if keep(&item) {
                 self.items.push(item);
                 self.meta.push(m);
+            } else {
+                first_gone.get_or_insert(self.items.len());
             }
+        }
+        if let Some(index) = first_gone {
+            self.changes.touch(index);
         }
     }
 
     /// Remove every item. Their ids stay used.
     pub fn clear(&mut self) {
+        self.changes.touch(0);
         self.items.clear();
         self.meta.clear();
     }
@@ -406,6 +535,7 @@ impl Feed {
     /// used in this one.
     pub fn split_off(&mut self, index: usize) -> Feed {
         let index = index.min(self.items.len());
+        self.changes.touch(index);
         Feed { items: self.items.split_off(index), meta: self.meta.split_off(index), ..self.clone_empty() }
     }
 
@@ -424,7 +554,7 @@ impl Feed {
     }
 
     fn clone_empty(&self) -> Feed {
-        Feed { items: Vec::new(), meta: Vec::new(), next: self.next, latest_ms: self.latest_ms, clock: self.clock }
+        Feed { items: Vec::new(), meta: Vec::new(), next: self.next, latest_ms: self.latest_ms, clock: self.clock, changes: Changes::default() }
     }
 
     /// Ids of `other` (another read of the same project) are never given out here.
@@ -446,6 +576,7 @@ impl Feed {
         for index in 0..self.meta.len() {
             if self.meta[index].id.is_shown() {
                 let id = self.new_id();
+                self.changes.touch(index);
                 self.meta[index].id = id;
             }
         }
@@ -459,6 +590,7 @@ impl Feed {
             && let Some(n) = saved.id.number()
         {
             self.next = self.next.max(n + 1);
+            self.changes.touch(index);
             self.meta[index] = saved;
         }
     }
@@ -478,6 +610,7 @@ impl Feed {
             // Only a file that claims ids near the limit gets here: number the saved items again
             // from 1, in order, rather than give one out twice.
             let mut n = 0;
+            self.changes.touch(0);
             for meta in self.meta.iter_mut().filter(|m| !m.id.is_shown()) {
                 n += 1;
                 meta.id = FeedId::saved(n);
@@ -559,11 +692,21 @@ pub fn dismiss_plan_saved(ws: &Workspace) -> Result<bool, ToolError> {
 
 /// Mark a question or approval answered, with the words shown for the answer.
 pub fn answered(feed: &mut Feed, id: &str, shown: &str) {
-    for item in feed.iter_mut() {
-        if let FeedItem::Ask { request, answer: a @ None, .. } = item
-            && request.id == id
+    each_ask(feed, id, |answer, _| {
+        if answer.is_none() {
+            *answer = Some(shown.to_string());
+        }
+    });
+}
+
+/// Changes the answer and the submission of each request `id`; every other item counts as
+/// unchanged ([`Feed::unchanged_since`]).
+fn each_ask(feed: &mut Feed, id: &str, change: impl Fn(&mut Option<String>, &mut Option<String>)) {
+    for i in 0..feed.len() {
+        if matches!(feed.get(i), Some(FeedItem::Ask { request, .. }) if request.id == id)
+            && let Some(FeedItem::Ask { answer, submission, .. }) = feed.get_mut(i)
         {
-            *a = Some(shown.to_string());
+            change(answer, submission);
         }
     }
 }
@@ -571,14 +714,10 @@ pub fn answered(feed: &mut Feed, id: &str, shown: &str) {
 /// Bind a saved reply to its exact submission, including retries with changed words. Only
 /// the inbox's persist-before-publish path should save this mutation.
 pub fn submitted(feed: &mut Feed, id: &str, shown: &str, submission: &str) {
-    for item in feed.iter_mut() {
-        if let FeedItem::Ask { request, answer, submission: recorded } = item
-            && request.id == id
-        {
-            *answer = Some(shown.into());
-            *recorded = Some(submission.into());
-        }
-    }
+    each_ask(feed, id, |answer, recorded| {
+        *answer = Some(shown.into());
+        *recorded = Some(submission.into());
+    });
 }
 
 /// The saved file: `{version, next_id, items: [{id, at_ms, item}]}`. Versions 1 to 6 were
@@ -1662,6 +1801,54 @@ mod tests {
 
     fn unique(feed: &Feed) -> bool {
         ids(feed).iter().collect::<HashSet<_>>().len() == feed.len()
+    }
+
+    /// What is made from a feed is made again from the first item [`Feed::unchanged_since`] doesn't
+    /// vouch for: it never vouches for one that changed, and a reply growing at the end leaves all
+    /// before it.
+    #[test]
+    fn a_feed_knows_what_is_unchanged_since_a_stamp() {
+        let mut feed: Feed = (0..200).map(|n| FeedItem::Step { step: Step::Build, text: n.to_string() }).collect();
+        type Change = (&'static str, fn(&mut Feed));
+        let changes: [Change; 14] = [
+            ("push", |f| f.push(FeedItem::Paused)),
+            ("last_mut", |f| *f.last_mut().unwrap() = FeedItem::PlanDismissed),
+            ("get_mut", |f| *f.get_mut(120).unwrap() = FeedItem::Paused),
+            ("insert", |f| f.insert(90, FeedItem::PlanDismissed)),
+            ("found from the end", |f| *f.iter_mut().rev().nth(3).unwrap() = FeedItem::PlanDismissed),
+            ("found from the start", |f| *f.iter_mut().nth(60).unwrap() = FeedItem::Paused),
+            ("show", |f| f.show(70, "row", FeedItem::Paused)),
+            ("number_shown", Feed::number_shown),
+            ("remove", |f| drop(f.remove(50))),
+            ("pop", |f| drop(f.pop())),
+            ("retain", |f| f.retain(|i| !matches!(i, FeedItem::Paused))),
+            ("split_off", |f| drop(f.split_off(100))),
+            ("append", |f| f.append(vec![FeedItem::Paused; 100].into())),
+            ("clear", Feed::clear),
+        ];
+        let start = (feed.stamp(), feed.clone());
+        for (what, change) in changes {
+            let (then, before) = (feed.stamp(), feed.clone());
+            change(&mut feed);
+            assert_ne!(feed.stamp(), then, "{what}");
+            for (then, before) in [(then, &before), (start.0, &start.1)] {
+                let same = feed.unchanged_since(then);
+                assert!(feed.entries().take(same).eq(before.entries().take(same)), "{what}: a changed item among the first {same}");
+            }
+        }
+        let mut feed: Feed = vec![FeedItem::Paused; 500].into();
+        let then = feed.stamp();
+        assert_eq!(feed.unchanged_since(then), feed.len());
+        *feed.iter_mut().next_back().unwrap() = FeedItem::PlanDismissed;
+        assert_eq!(feed.unchanged_since(then), 499, "only the last was given out");
+        for n in 0..300 {
+            feed.push(FeedItem::Paused);
+            let last = feed.stamp();
+            *feed.last_mut().unwrap() = FeedItem::Step { step: Step::Build, text: n.to_string() };
+            assert_eq!(feed.unchanged_since(last), feed.len() - 1, "a reply grows");
+        }
+        assert!(feed.unchanged_since(then) <= 499, "however long ago that was");
+        assert_eq!(feed.clone().unchanged_since(feed.stamp()), 0, "a copy is another feed");
     }
 
     #[test]

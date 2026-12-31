@@ -24,8 +24,8 @@ use std::path::Path;
 /// The newest round the project has recorded, which the suggestions belong to (0 before any); its
 /// rounds are read when they aren't known yet.
 fn latest_round(app: &mut CraftApp, root: &Path) -> u32 {
-    let read = app.rounds.entry(root.to_path_buf()).or_insert_with(|| rounds::read(root).map_err(|e| e.for_people()));
-    read.as_ref().ok().and_then(|r| r.last()).map_or(0, |r| r.round)
+    crate::project_side::load_rounds(app, root);
+    app.rounds.get(root).and_then(|r| r.as_ref().ok()?.last()).map_or(0, |r| r.round)
 }
 
 /// The suggestions to show in the open project now: none while a build runs, while something
