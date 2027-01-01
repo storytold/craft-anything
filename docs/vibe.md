@@ -14,8 +14,10 @@ our server is handed over in `session/new` (`mcpServers`), and tool approvals co
 **Access.** Only a deep build is allowed. Vibe's own reads don't ask permission in its default
 mode (`accept-edits` auto-approves file edits), and a saved permission can let it edit and run
 commands without a request, so Clean room, deep chat and questions promise limits it can't be
-held to. For a build the session mode is set to `ask` through `session/set_config_option`, so
-every tool call sends `session/request_permission` and the approval policy decides.
+held to. For a build the session mode is set to `ask` through `session/set_config_option`.
+Craft Anything handles `session/request_permission` requests, but the effect of Vibe's saved
+permissions in that mode has not been verified in a live build. Review Vibe's saved permissions
+before starting a deep build; do not rely on the host to intercept every tool call.
 
 **Models.** Vibe lists its models in the `model` entry of the session's `configOptions` (not in
 ACP's `models` field). The catalogue reads them from there; the chosen model is applied with

@@ -76,6 +76,7 @@ const PROTOCOL_VERSION: u64 = 1;
 
 /// The arguments that start `agent` in ACP mode, if it has one.
 pub fn acp_args(agent: &str) -> Option<&'static [&'static str]> {
+    let agent = super::canonical_agent(agent);
     ACP_AGENTS.iter().find(|(id, _)| *id == agent).map(|(_, a)| *a)
 }
 
@@ -190,6 +191,8 @@ pub struct AcpCore {
     models: Vec<String>,
     current_model: String,
     config_options: Vec<Value>,
+    /// The full set of overrides to apply on every opened session.
+    session_config: VecDeque<(String, String)>,
     /// `(configId, value)` applied in order after the session opens, before it is ready.
     config_queue: VecDeque<(String, String)>,
     /// A loaded session already has history. Set when the session response arrives, and copied
@@ -239,6 +242,7 @@ impl AcpCore {
             models: Vec::new(),
             current_model: String::new(),
             config_options: Vec::new(),
+            session_config: VecDeque::new(),
             config_queue: VecDeque::new(),
             opened_with_history: false,
             typed_mcp: false,
@@ -280,6 +284,7 @@ impl AcpCore {
 
     /// The first lines to send once the agent is running.
     pub fn start(&mut self) -> Vec<Out> {
+        self.config_queue = self.session_config.clone();
         let params = json!({
             "protocolVersion": PROTOCOL_VERSION,
             // The agent reads and writes files and runs commands itself, asking us first.
@@ -919,7 +924,7 @@ impl AcpConversation {
         core.question = self.question;
         core.sign_in_fix = self.adapter.sign_in_fix();
         core.typed_mcp = self.adapter.acp_mcp_stdio_type();
-        core.config_queue = VecDeque::from(self.session_config.clone());
+        core.session_config = VecDeque::from(self.session_config.clone());
         if self.approver.is_some() {
             core = core.deciding();
         }
@@ -1734,7 +1739,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
     #[test]
     fn session_config_is_applied_before_the_prompt_and_a_matching_value_is_skipped() {
         let mut c = core(None);
-        c.config_queue = VecDeque::from([("model".into(), "grok-4.6".into()), ("reasoning_effort".into(), "low".into())]);
+        c.session_config = VecDeque::from([("model".into(), "grok-4.6".into()), ("reasoning_effort".into(), "low".into())]);
         c.prompt("Build it.");
         c.line(r#"{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true}}}"#);
         let first = sent(&c.line(&session_opened("grok-4.7", "high")));
@@ -1753,7 +1758,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(c.models, ["grok-4.7", "grok-4.6"], "the session's model list stays");
 
         let mut same = core(None);
-        same.config_queue = VecDeque::from([("model".into(), "grok-4.7".into()), ("reasoning_effort".into(), "low".into())]);
+        same.session_config = VecDeque::from([("model".into(), "grok-4.7".into()), ("reasoning_effort".into(), "low".into())]);
         same.prompt("Hi");
         same.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
         let only_effort = sent(&same.line(&session_opened("grok-4.7", "high")));
@@ -1762,7 +1767,7 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(only_effort[0]["params"]["value"], "low");
 
         let mut failed = core(None);
-        failed.config_queue = VecDeque::from([("model".into(), "missing".into())]);
+        failed.session_config = VecDeque::from([("model".into(), "missing".into())]);
         failed.prompt("Hi");
         failed.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
         failed.line(&session_opened("grok-4.7", "high"));
@@ -1771,6 +1776,38 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert!(outs.contains(&Out::TurnEnded));
         assert!(!failed.ready);
         assert!(sent(&outs).is_empty(), "a failed override does not prompt");
+    }
+
+    #[test]
+    fn retrying_a_session_reapplies_all_config_before_a_prompt() {
+        let mut c = core(None);
+        c.session_config = VecDeque::from([("mode".into(), "ask".into()), ("model".into(), "chosen".into())]);
+        let opened = |id: u64, sid: &str| {
+            json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":sid,"configOptions":[
+                {"id":"mode","currentValue":"accept-edits"},{"id":"model","currentValue":"default"}
+            ]}}).to_string()
+        };
+        let reply = |id: u64, model: &str| {
+            json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":[
+                {"id":"mode","currentValue":"ask"},{"id":"model","currentValue":model}
+            ]}}).to_string()
+        };
+        c.prompt("First");
+        c.line(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+        assert_eq!(sent(&c.line(&opened(2, "s-1")))[0]["params"]["configId"], "mode");
+        assert_eq!(sent(&c.line(&reply(3, "default")))[0]["params"]["configId"], "model");
+        let failure = c.line(r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"unknown model"}}"#);
+        assert!(sent(&failure).is_empty());
+        assert!(!c.ready);
+
+        assert_eq!(sent(&c.prompt("Retry"))[0]["method"], "initialize");
+        c.line(r#"{"jsonrpc":"2.0","id":5,"result":{}}"#);
+        let mode = sent(&c.line(&opened(6, "s-2")));
+        assert_eq!(mode[0]["params"], json!({"sessionId":"s-2","configId":"mode","value":"ask"}));
+        assert_eq!(sent(&c.line(&reply(7, "default")))[0]["params"]["configId"], "model");
+        let prompt = sent(&c.line(&reply(8, "chosen")));
+        assert_eq!(prompt[0]["method"], "session/prompt");
+        assert_eq!(prompt[0]["params"]["prompt"][0]["text"], "Retry");
     }
 
     #[test]

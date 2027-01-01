@@ -146,10 +146,16 @@ const DECLARED: &[Declared] = &[
     // `kimi acp` takes our server in `session/new` and asks with `session/request_permission`;
     // its print mode (`kimi -p`) has neither, so it isn't used. No live run has checked either yet.
     Declared { id: "kimi-code", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
-    // `vibe-acp` takes our server in `session/new` and the session mode is set to `ask`, so every
-    // tool call sends `session/request_permission`. Verified live against vibe-acp 3.2.9:
-    // `initialize`, `session/new` (modes and model in `configOptions`), `session/set_config_option`.
-    Declared { id: "vibe", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    // `vibe-acp` takes our server in `session/new` and uses `ask` mode. The live 3.2.9
+    // handshake was verified, but not a build with previously saved tool permissions.
+    Declared {
+        id: "vibe",
+        path: Path::Acp,
+        tool_server: Given::Yes,
+        approvals: Given::NotYet("the effect of Vibe's saved tool permissions in ask mode has not been verified live"),
+        mid_turn_notes: Given::No,
+        shell: ShellLimit::NotByUs,
+    },
     // Its headless profile takes a patch overlay that holds the server, but no run has checked
     // that what it wants to do reaches our approval policy.
     Declared {
@@ -325,7 +331,11 @@ mod tests {
                 Path::Acp => {
                     assert!(a.requires_acp(), "{} is declared as ACP, so every run of it is one", row.id);
                     assert_eq!(row.tool_server, Given::Yes, "{}: an ACP session always carries our server", row.id);
-                    assert_eq!(row.approvals, Given::Yes, "{}: ACP asks us before a change", row.id);
+                    if row.id == "vibe" {
+                        assert!(matches!(row.approvals, Given::NotYet(_)), "Vibe's saved permissions have not been verified");
+                    } else {
+                        assert_eq!(row.approvals, Given::Yes, "{}: ACP asks us before a change", row.id);
+                    }
                     assert_eq!(row.mid_turn_notes, Given::No, "{}: no ACP run takes a note mid-turn", row.id);
                 }
             }

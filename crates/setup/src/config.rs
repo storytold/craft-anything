@@ -105,13 +105,28 @@ pub fn remove_entry(client: &Client, text: &str) -> Result<Option<String>, Strin
             let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
             let table = client.table.first().copied().unwrap_or("mcp_servers");
             if client.toml_array_of_tables {
-                // Find the `[[mcp_servers]]` array element whose `name` is SERVER_NAME and remove it.
+                // Remove the named server in either valid TOML array representation.
                 let removed = doc
                     .get_mut(table)
-                    .and_then(|t| t.as_array_of_tables_mut())
-                    .and_then(|arr| {
-                        let idx = arr.iter().position(|entry| entry.get("name").and_then(|n| n.as_str()) == Some(SERVER_NAME))?;
-                        arr.remove(idx);
+                    .and_then(|item| {
+                        if let Some(arr) = item.as_array_of_tables_mut() {
+                            let idx = arr.iter().position(|entry| entry.get("name").and_then(|n| n.as_str()) == Some(SERVER_NAME))?;
+                            arr.remove(idx);
+                            return Some(());
+                        }
+                        let arr = item.as_array_mut()?;
+                        let idx = arr.iter().position(is_named_inline_server)?;
+                        let removed = arr.remove(idx);
+                        // TOML stores a comment after the previous comma in this value's prefix.
+                        if let Some(prefix) = removed.decor().prefix().and_then(|p| p.as_str()).filter(|p| p.contains('#')) {
+                            if let Some(next) = arr.get_mut(idx) {
+                                let next_prefix = next.decor().prefix().and_then(|p| p.as_str()).unwrap_or_default();
+                                next.decor_mut().set_prefix(format!("{prefix}{next_prefix}"));
+                            } else {
+                                let trailing = arr.trailing().as_str().unwrap_or_default();
+                                arr.set_trailing(format!("{prefix}{trailing}"));
+                            }
+                        }
                         Some(())
                     })
                     .is_some();
@@ -254,6 +269,10 @@ fn toml_set(client: &Client, text: &str, entry: &Value) -> Result<String, String
     Ok(with_line_endings_of(text, doc.to_string()))
 }
 
+fn is_named_inline_server(value: &toml_edit::Value) -> bool {
+    value.as_inline_table().and_then(|entry| entry.get("name")).and_then(toml_edit::Value::as_str) == Some(SERVER_NAME)
+}
+
 /// `toml_set` for a client whose servers table is an array of tables (`[[mcp_servers]]`, Mistral
 /// Vibe): our entry is the array element whose `name` field is SERVER_NAME. An entry of ours that
 /// is there already is merged into (the person's other fields and comments stay); a foreign entry
@@ -269,6 +288,26 @@ fn toml_set_array(
     // Make sure the array exists.
     if doc.get(table_name).is_none() {
         doc.insert(table_name, toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+    }
+    if let Some(arr) = doc.get_mut(table_name).and_then(|t| t.as_array_mut()) {
+        let position = arr.iter().position(is_named_inline_server);
+        let merge = old.is_some_and(is_owned_entry);
+        if let Some(idx) = position.filter(|_| merge) {
+            let existing = arr.get_mut(idx).and_then(toml_edit::Value::as_inline_table_mut).ok_or_else(|| "expected an inline server table".to_string())?;
+            merge_in_place(existing, fields)?;
+        } else {
+            let mut ours = toml_edit::InlineTable::new();
+            for (k, v) in fields {
+                let tv = json_to_toml(v).ok_or_else(|| format!("cannot write {k} as TOML"))?;
+                ours.insert(k, tv);
+            }
+            if let Some(idx) = position {
+                arr.replace(idx, toml_edit::Value::InlineTable(ours));
+            } else {
+                arr.push(toml_edit::Value::InlineTable(ours));
+            }
+        }
+        return Ok(with_line_endings_of(text, doc.to_string()));
     }
     let arr = doc.get_mut(table_name).and_then(|t| t.as_array_of_tables_mut()).ok_or_else(|| format!("`{table_name}` exists but is not an array of tables"))?;
 
@@ -455,6 +494,38 @@ mod tests {
         let new = set_entry(&z, "", &json!({"command": "c"})).unwrap();
         assert_eq!(read_entry(&z, &new).unwrap(), Some(json!({"command": "c"})));
         assert_eq!(parse(&z, &new).unwrap()["mcp"]["servers"]["craft-anything"]["command"], "c");
+    }
+
+    #[test]
+    fn vibe_inline_arrays_round_trip() {
+        let c = client("vibe");
+        let e = c.desired_entry(&["/b/craft-anything-cli".into(), "mcp".into()]);
+        let text = "mcp_servers = [] # servers\n";
+        let added = set_entry(&c, text, &e).unwrap();
+        assert_eq!(read_entry(&c, &added).unwrap(), Some(e.clone()));
+        assert!(added.contains("# servers"));
+        assert_eq!(set_entry(&c, &added, &e).unwrap(), added);
+        let removed = remove_entry(&c, &added).unwrap().unwrap();
+        assert_eq!(read_entry(&c, &removed).unwrap(), None);
+
+        let text = r#"mcp_servers = [
+    { name = "other", command = "other-server" }, # keep me
+    { name = "craft-anything", command = "/old/craft-anything-cli", args = ["mcp"], startup_timeout_sec = 60 },
+]
+"#;
+        let updated = set_entry(&c, text, &e).unwrap();
+        let got = read_entry(&c, &updated).unwrap().unwrap();
+        assert_eq!(got["command"], e["command"]);
+        assert_eq!(got["startup_timeout_sec"], 60);
+        assert_eq!(set_entry(&c, &updated, &e).unwrap(), updated);
+        let removed = remove_entry(&c, &updated).unwrap().unwrap();
+        assert_eq!(read_entry(&c, &removed).unwrap(), None);
+        assert_eq!(parse(&c, &removed).unwrap()["mcp_servers"][0]["name"], "other");
+        assert!(removed.contains("# keep me"));
+
+        let foreign = r#"mcp_servers = [{ name = "craft-anything", url = "https://example.test/mcp" }]"#;
+        let updated = set_entry(&c, foreign, &e).unwrap();
+        assert_eq!(read_entry(&c, &updated).unwrap(), Some(e));
     }
 
     /// Mistral Vibe keeps servers in a `[[mcp_servers]]` array of tables, each named by its `name`

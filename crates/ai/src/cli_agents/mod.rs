@@ -61,7 +61,15 @@ pub const KNOWN: &[(&str, &str, &str)] = &[
     ("zcode", "zcode", "ZCode"),
 ];
 
+fn canonical_agent(agent: &str) -> &str {
+    match agent {
+        "mistral-vibe" => "vibe",
+        _ => agent,
+    }
+}
+
 pub fn program_for(agent: &str) -> String {
+    let agent = canonical_agent(agent);
     KNOWN.iter().find(|(id, _, _)| *id == agent).map(|(_, p, _)| p.to_string()).unwrap_or_else(|| agent.to_string())
 }
 
@@ -446,6 +454,7 @@ fn moved_program(missing: &Path) -> Option<String> {
 }
 
 pub fn display_for(agent: &str) -> String {
+    let agent = canonical_agent(agent);
     KNOWN.iter().find(|(id, _, _)| *id == agent).map(|(_, _, d)| d.to_string()).unwrap_or_else(|| agent.to_string())
 }
 

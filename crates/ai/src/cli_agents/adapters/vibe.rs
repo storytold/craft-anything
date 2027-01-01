@@ -59,12 +59,7 @@ impl AgentAdapter for Vibe {
     /// an explicit thinking choice is refused rather than silently dropped.
     fn validate_model(&self, _config: &BackendConfig, options: &BackendOptions, _directory: Option<&Path>, stop: &Stop) -> Result<(), ToolError> {
         stop.check()?;
-        self.validate_options(options)?;
-        if options.cli_thinking.is_some() {
-            return Err(ToolError::invalid("Mistral Vibe keeps its thinking depth in its own settings.")
-                .with_remediation("Leave the thinking depth at the model default."));
-        }
-        Ok(())
+        self.validate_options(options)
     }
 
     fn plain_fallback(&self) -> bool {
@@ -97,33 +92,36 @@ impl AgentAdapter for Vibe {
     }
 
     fn validate_options(&self, options: &BackendOptions) -> Result<(), ToolError> {
-        if options.args.is_empty() {
-            Ok(())
-        } else {
-            Err(ToolError::invalid("Extra Mistral Vibe arguments could bypass Craft Anything's approval checks.")
-                .with_remediation("Remove this backend's extra arguments. Set its program and model through the backend options instead."))
+        if !options.args.is_empty() {
+            return Err(ToolError::invalid("Extra Mistral Vibe arguments could bypass Craft Anything's approval checks.")
+                .with_remediation("Remove this backend's extra arguments. Set its program and model through the backend options instead."));
         }
+        if options.cli_thinking.is_some() {
+            return Err(ToolError::invalid("Mistral Vibe keeps its thinking depth in its own settings.")
+                .with_remediation("Leave the thinking depth at the model default."));
+        }
+        Ok(())
     }
 
     /// Vibe's own reads don't ask permission in its default mode (`accept-edits` auto-approves
     /// file edits), and a saved permission can let it edit and run commands without a request,
     /// so Clean room, deep chat and questions promise limits it can't be held to. A deep build
-    /// is allowed; the session mode is set to `ask` so every tool call sends
-    /// `session/request_permission`, and an edit is gated by the answer.
+    /// is allowed; the session mode is set to `ask` and permission requests go through
+    /// Craft Anything. Previously saved tool permissions have not been verified in that mode.
     fn validate_access(&self, access: Access) -> Result<(), ToolError> {
         match access {
             Access::Build => Ok(()),
             Access::Analyse | Access::CleanRoomAnalyse | Access::CleanRoomBuild | Access::CleanRoomQuestion | Access::Question => Err(ToolError::invalid(
                 "Mistral Vibe reads, and in its default mode edits, without asking, so a Clean room run, a deep chat, or a question can't hold it back.",
             )
-            .with_remediation("Use a deep build. Vibe asks before a tool call in its `ask` mode, which Craft Anything sets for a build.")),
+            .with_remediation("Use a deep build. Craft Anything sets Vibe's `ask` mode; review saved permissions in Vibe before building.")),
         }
     }
 
     fn acp_session_config(&self, options: &BackendOptions) -> Vec<(String, String)> {
         let mut config = Vec::new();
-        // `ask` makes every tool call send `session/request_permission`, so the approval policy
-        // decides rather than Vibe's own default mode (`accept-edits`, which auto-approves edits).
+        // Request `ask` rather than Vibe's default `accept-edits` mode; permission requests
+        // are handled by the host. Previously saved permissions may affect this.
         config.push(("mode".into(), "ask".into()));
         if let Some(model) = chosen_model(Some(options)) {
             config.push(("model".into(), model));
@@ -211,6 +209,9 @@ mod tests {
         assert!(super::super::acp::key_auth_method("vibe").is_none(), "its own sign-in, never a stored key");
         assert_eq!(super::super::program_for("vibe"), "vibe-acp");
         assert_eq!(super::super::display_for("vibe"), "Mistral Vibe");
+        assert_eq!(super::super::program_for("mistral-vibe"), "vibe-acp");
+        assert_eq!(super::super::display_for("mistral-vibe"), "Mistral Vibe");
+        assert_eq!(super::super::super::selected_acp_args(adapter.as_ref(), "mistral-vibe", &BackendOptions::default()), Some(&[][..]));
         assert_eq!(Vibe.folder_var(), None);
     }
 
@@ -219,7 +220,7 @@ mod tests {
         let defaults = BackendOptions::default();
         assert!(Vibe.acp_options(&defaults, Access::Build).is_empty());
         assert!(Vibe.acp_mode_options(&defaults, Access::Build).is_empty());
-        // The mode is always set to `ask` so every tool call requests permission.
+        // Every build requests ask mode rather than accepting the agent's default.
         assert_eq!(Vibe.acp_session_config(&defaults), [("mode".to_string(), "ask".to_string())]);
         assert_eq!(Vibe.model_in_use(None).as_deref(), Some("Mistral Vibe default"));
         let options = BackendOptions { cli_model: Some("  mistral-large-4-0  ".into()), args: vec!["--auto-approve".into()], ..Default::default() };
@@ -236,6 +237,7 @@ mod tests {
         let with_thinking = BackendOptions { cli_model: Some("mistral-large-4-0".into()), cli_thinking: Some(crate::Effort::High), ..Default::default() };
         let refused_thinking = Vibe.validate_model(&vibe_config(), &with_thinking, None, &Stop::default()).expect_err("unapplied thinking depth is refused");
         assert!(refused_thinking.message.contains("thinking"), "{}", refused_thinking.message);
+        assert!(Vibe.validate_options(&with_thinking).is_err(), "a saved depth is also refused on the build path");
     }
 
     #[test]
