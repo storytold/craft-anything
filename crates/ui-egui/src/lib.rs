@@ -13,6 +13,7 @@ pub mod builders;
 pub mod chat;
 mod closing;
 pub mod commands;
+pub mod craft_runtime;
 pub mod demo;
 pub mod detect_tabs;
 pub mod engine_ui;
@@ -3272,10 +3273,12 @@ impl eframe::App for CraftApp {
         // macOS: the close button hides the app, which keeps running in the Dock.
         #[cfg(target_os = "macos")]
         closing::keep_running(ui.ctx(), craft_anything_platform::window::hide_this_app);
+        craft_runtime::keys_to_egui(ui.ctx());
         self.show(ui);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        craft_runtime::frame(ctx, self.theme_kind(), motion::resolve(self.settings.reduce_motion, self.system_reduced_motion));
         #[cfg(target_os = "macos")]
         menu::feed(self, ctx, raw_input);
         #[cfg(not(target_os = "macos"))]

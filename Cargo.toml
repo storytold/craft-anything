@@ -56,6 +56,10 @@ craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "7
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 craft-ui = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+# The Craft UI runtime's theme, key bindings and window services (`crates/ui-egui/src/craft_runtime.rs`); craft-ui already builds all three.
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
+craft-window = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678" }
 # The system's reduced-motion preference (`appearance`); craft-ui already builds it with that feature.
 craft-platform = { git = "https://github.com/storytold/craft-libs", rev = "763a806e44bc8f215d7fdd1e079a8f637abfb678", default-features = false }
 thiserror = "2"
