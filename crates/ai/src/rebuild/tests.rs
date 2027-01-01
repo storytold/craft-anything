@@ -60,6 +60,9 @@ fn stack_choice() {
     assert_eq!(choose("A snake game using unity", &TargetRef::None).1, "Unity");
     assert_eq!(choose("A pirate game in rustic colours", &TargetRef::None).1, "Unity", "a word that only starts like an engine doesn't count");
     assert_eq!(choose("A racing game, made in Rust.", &TargetRef::None).1, "Rust + macroquad");
+    assert_eq!(choose("A racing game in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the library says more than its language");
+    assert_eq!(choose("Rewrite my game made with Phaser in Rust with Bevy", &TargetRef::None), ("game", "Bevy"), "the one it moves away from doesn't");
+    assert_eq!(choose("A racing game in Rust, with React for the menus", &TargetRef::None).1, "Rust + macroquad", "not another language's library");
     assert_eq!(choose("a landing page for my bakery", &TargetRef::None).0, "website");
     // The request names how to build: that wins over every kind's default.
     assert_eq!(choose("A notes app in Electron", &TargetRef::None), ("app", "Electron"));
@@ -542,9 +545,12 @@ fn an_engine_default_still_follows_what_the_request_asks_for() {
     assert_eq!(stack("A console program that prints a multiplication table", "rust"), "Rust (console)");
     assert_eq!(stack("A command-line tool that renames photos", "rust"), "Rust (console)");
     assert_eq!(stack("A notes app", "rust"), "Rust + egui (eframe)");
+    assert_eq!(stack("A snake game with Bevy", "rust"), "Bevy");
     // Anything else keeps the engine's game default.
     assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
     assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
+    assert_eq!(stack("A snake game with Phaser", "rust"), "Rust + macroquad", "not another language's library");
+    assert_eq!(stack("My snake game is made with Phaser. Rewrite it using Bevy", "rust"), "Bevy");
     assert_eq!(stack("A snake game", "unreal"), "Unreal Engine");
     assert_eq!(stack("A snake game", "godot"), "Godot");
     // A stack named in full is kept as it is.
@@ -3131,6 +3137,346 @@ mod picking_up_a_build {
         }
     }
 
+    /// A resumable stand-in that keeps a handoff, as Claude Code's kept session gives one.
+    struct HandingOverStandIn {
+        seen: Arc<craft_anything_platform::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    impl crate::cli_agents::AgentAdapter for HandingOverStandIn {
+        fn ids(&self) -> &'static [&'static str] {
+            &["stand-in"]
+        }
+        fn args(&self, cx: &crate::cli_agents::ArgsCx) -> Vec<String> {
+            self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(cx.resume.map(str::to_string));
+            vec![cx.prompt.to_string()]
+        }
+        fn streams_json(&self) -> bool {
+            false
+        }
+        fn resumes(&self) -> bool {
+            true
+        }
+        fn handoff(&self, saved: &str, _max: usize) -> Option<String> {
+            Some(format!("KEPT HANDOFF: {}", saved.trim()))
+        }
+    }
+
+    /// #2436: after the person asks for a new builder conversation, the next turn isn't given the
+    /// saved session to resume, and its message is the brief with what the project kept of the
+    /// earlier conversation. The request is cleared once that turn is done, with the old session,
+    /// which the stand-in replaced with none. Without the request, the saved session is resumed.
+    #[test]
+    fn a_new_builder_conversation_starts_from_the_brief_and_the_handoff() {
+        for asked in [false, true] {
+            let b = bench();
+            let mut ws = worked_on(&b);
+            ws.manifest.agent_session_by = Some("stand-in".into());
+            ws.manifest.last_reply = "Made the board and the pieces.".into();
+            ws.save().unwrap();
+            std::fs::write(ws.agent_session_path(), "the earlier talk").unwrap();
+            if asked {
+                ws.start_fresh_conversation().unwrap();
+                let feed = feed::load(&Workspace::open(&ws.root).unwrap());
+                assert!(
+                    feed.iter().any(|i| matches!(i, feed::FeedItem::Step { text, .. } if text == craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE)),
+                    "the feed says the next turn starts fresh: {feed:?}"
+                );
+            }
+            let seen = Arc::new(craft_anything_platform::sync::Mutex::new(Vec::new()));
+            let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+            adapters.register(Arc::new(HandingOverStandIn { seen: seen.clone() }));
+            let (ok, feed) = try_with(&b, &ws, RunOptions { adapters, message: Some("Add a score".into()), ..Default::default() });
+            assert!(ok, "asked={asked}: {feed:?}");
+            let told = std::fs::read_to_string(&b.prompts).unwrap();
+            let first = told.split("===").next().unwrap();
+            let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let saved = Workspace::open(&ws.root).unwrap().manifest;
+            assert!(!saved.fresh_conversation, "asked={asked}: the request is cleared after its turn");
+            if asked {
+                assert_eq!(seen.first(), Some(&None), "no resume id for the new conversation: {seen:?}");
+                assert!(first.contains("Their request") && first.contains("Add a score"), "the brief, with the request: {first}");
+                assert!(first.contains("the person asked for this new one"), "{first}");
+                assert!(first.contains("KEPT HANDOFF: the earlier talk"), "the handoff: {first}");
+                assert!(!first.contains("isn't on this computer"), "{first}");
+                assert!(feed.iter().any(|i| matches!(i, feed::FeedItem::Step { text, .. } if text.starts_with("Starting a new conversation"))), "{feed:?}");
+                assert_eq!(saved.agent_session, None, "the old session isn't continued later");
+            } else {
+                assert!(seen.iter().all(|r| r.as_deref() == Some("session-1")), "the default resumes: {seen:?}");
+                assert!(!first.contains("KEPT HANDOFF") && !first.contains("Their request"), "a follow-up, not the brief: {first}");
+                assert_eq!(saved.agent_session.as_deref(), Some("session-1"));
+            }
+        }
+    }
+
+    /// #2436 review: a new conversation asked for in either mode forgets the saved session,
+    /// whichever mode it was saved in (a Deep-only project included), when the agent reports none
+    /// of its own; the next build in that mode doesn't resume the old one.
+    #[test]
+    fn a_new_builder_conversation_forgets_the_saved_session_in_either_mode() {
+        for (saved, deep) in [(Some(true), true), (None, true), (Some(false), false), (Some(true), false), (Some(false), true)] {
+            let b = bench();
+            let mut ws = worked_on(&b);
+            ws.manifest.agent_session_by = Some("stand-in".into());
+            ws.manifest.agent_session_deep = saved;
+            ws.manifest.capture_deep = Some(deep);
+            ws.save().unwrap();
+            b.hub.engine.session().settings.deep_mode = deep;
+            ws.start_fresh_conversation().unwrap();
+            let seen = Arc::new(craft_anything_platform::sync::Mutex::new(Vec::new()));
+            let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+            adapters.register(Arc::new(ResumingStandIn { seen: seen.clone() }));
+            let (ok, feed) = try_with(&b, &ws, RunOptions { adapters: adapters.clone(), message: Some("Add a score".into()), ..Default::default() });
+            assert!(ok, "saved={saved:?}, deep={deep}: {feed:?}");
+            let m = Workspace::open(&ws.root).unwrap().manifest;
+            assert!(!m.fresh_conversation, "saved={saved:?}, deep={deep}: the request is cleared");
+            assert_eq!((m.agent_session.as_deref(), m.agent_session_deep), (None, None), "saved={saved:?}, deep={deep}: the old session is forgotten");
+            seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            let (ok, feed) = try_with(&b, &ws, RunOptions { adapters, message: Some("Add sound".into()), ..Default::default() });
+            assert!(ok, "saved={saved:?}, deep={deep}: {feed:?}");
+            let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            assert!(!seen.is_empty() && seen.iter().all(Option::is_none), "saved={saved:?}, deep={deep}: the next build resumed {seen:?}");
+        }
+    }
+
+    /// #2436 review: a new conversation in Clean room is handed nothing a Deep one said, neither the
+    /// kept session (left behind when its id was forgotten, or beside a Clean room transcript) nor
+    /// the last reply; what a Clean room conversation left is handed over.
+    #[test]
+    fn a_new_clean_room_conversation_gets_nothing_a_deep_one_said() {
+        // (the saved session's mode, whether a Clean room transcript is kept, the last reply's mode)
+        for (session, transcript, reply) in [(None, false, None), (None, false, Some(true)), (Some(true), true, Some(true)), (Some(false), false, Some(true))] {
+            let case = format!("session={session:?}, transcript={transcript}, reply={reply:?}");
+            let b = bench();
+            let mut ws = worked_on(&b);
+            ws.manifest.agent_session_by = Some("stand-in".into());
+            ws.manifest.agent_session = session.map(|_| "session-1".to_string());
+            ws.manifest.agent_session_deep = session;
+            ws.manifest.capture_deep = Some(false);
+            ws.manifest.last_reply = "THE LAST REPLY".into();
+            ws.manifest.last_reply_deep = reply;
+            ws.save().unwrap();
+            std::fs::write(ws.agent_session_path(), "the earlier talk").unwrap();
+            if transcript {
+                crate::context::save(&ws.transcript_path(), &[crate::model::Msg::user_text("Build it")], false).unwrap();
+            }
+            b.hub.engine.session().settings.deep_mode = false;
+            ws.start_fresh_conversation().unwrap();
+            let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+            adapters.register(Arc::new(HandingOverStandIn { seen: Arc::default() }));
+            let (ok, feed) = try_with(&b, &ws, RunOptions { adapters, message: Some("Add a score".into()), ..Default::default() });
+            assert!(ok, "{case}: {feed:?}");
+            let told = std::fs::read_to_string(&b.prompts).unwrap();
+            assert!(told.contains("the person asked for this new one"), "{case}: {told}");
+            assert_eq!(told.contains("KEPT HANDOFF"), session == Some(false), "{case}: {told}");
+            assert!(!told.contains("THE LAST REPLY"), "{case}: {told}");
+            assert_eq!(Workspace::open(&ws.root).unwrap().manifest.last_reply_deep, Some(false), "{case}: this run's own reply");
+        }
+        // A reply from Clean room is told, when there is no kept session to hand over.
+        let b = bench();
+        let mut ws = worked_on(&b);
+        ws.manifest.agent_session = None;
+        ws.manifest.capture_deep = Some(false);
+        ws.manifest.last_reply = "THE LAST REPLY".into();
+        ws.manifest.last_reply_deep = Some(false);
+        ws.save().unwrap();
+        b.hub.engine.session().settings.deep_mode = false;
+        ws.start_fresh_conversation().unwrap();
+        let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("Add a score".into()), ..Default::default() });
+        assert!(ok, "{feed:?}");
+        assert!(std::fs::read_to_string(&b.prompts).unwrap().contains("THE LAST REPLY"));
+    }
+
+    /// #2436 review: a project whose capture is gone, or from the other mode, is studied again, and
+    /// the new conversation is still told what the earlier one left, as far as this mode may see
+    /// it. A brand-new project has no earlier conversation to be told about.
+    #[test]
+    fn a_new_conversation_that_studies_again_still_gets_what_was_kept() {
+        // (the capture's mode, none: no capture; the kept conversation's mode; the run's mode)
+        for (capture, kept, deep) in [(None, true, true), (Some(false), true, true), (Some(true), false, false), (Some(true), true, false)] {
+            let case = format!("capture={capture:?}, kept={kept}, deep={deep}");
+            let b = bench();
+            let mut ws = worked_on(&b);
+            let target = b.projects.join("target.bin");
+            std::fs::write(&target, b"\x7fELF not really").unwrap();
+            ws.manifest.target = TargetRef::Local { path: target };
+            ws.manifest.agent_session_by = Some("stand-in".into());
+            ws.manifest.agent_session_deep = Some(kept);
+            ws.manifest.capture_deep = capture;
+            ws.manifest.last_reply = "THE LAST REPLY".into();
+            ws.manifest.last_reply_deep = Some(kept);
+            ws.save().unwrap();
+            if capture.is_none() {
+                std::fs::remove_dir_all(ws.capture_dir()).unwrap();
+            }
+            b.hub.engine.session().settings.deep_mode = deep;
+            for handoff in [true, false] {
+                if handoff {
+                    std::fs::write(ws.agent_session_path(), "the earlier talk").unwrap();
+                }
+                // The second time round, the kept session is gone and only the last reply is left.
+                let mut again = Workspace::open(&ws.root).unwrap();
+                again.manifest = ws.manifest.clone();
+                again.save().unwrap();
+                again.start_fresh_conversation().unwrap();
+                let _ = std::fs::remove_file(&b.prompts);
+                let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+                adapters.register(Arc::new(HandingOverStandIn { seen: Arc::default() }));
+                let (ok, feed) = try_with(&b, &again, RunOptions { adapters, message: Some("Add a score".into()), ..Default::default() });
+                assert!(ok && studied(&feed), "{case}: {feed:?}");
+                let told = std::fs::read_to_string(&b.prompts).unwrap();
+                assert!(told.contains("the person asked for this new one"), "{case}: {told}");
+                let may_see = deep || !kept;
+                assert_eq!(told.contains("KEPT HANDOFF: the earlier talk"), handoff && may_see, "{case}: {told}");
+                assert_eq!(told.contains("THE LAST REPLY"), !handoff && may_see, "{case}: {told}");
+                let _ = std::fs::remove_file(ws.agent_session_path());
+            }
+        }
+
+        let b = bench();
+        let mut ws = Workspace::create(&b.projects, "new", "A thing", TargetRef::None).unwrap();
+        ws.start_fresh_conversation().unwrap();
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "{feed:?}");
+        let told = std::fs::read_to_string(&b.prompts).unwrap();
+        assert!(told.contains("Their request") && !told.contains("an earlier conversation built it"), "{told}");
+    }
+
+    /// #2436 review: when a new conversation was asked for and the builder had finished before the
+    /// check, the run only checks. A check that passes leaves the request for the next turn; one
+    /// that asks for more starts the new conversation with the brief, not with the fix alone.
+    #[test]
+    fn a_new_conversation_after_a_check_only_resume_still_gets_the_brief() {
+        for rejected in [false, true] {
+            let b = bench();
+            let mut ws = worked_on(&b);
+            ws.manifest.agent_session_by = Some("stand-in".into());
+            ws.manifest.awaiting_check = true;
+            ws.save().unwrap();
+            std::fs::write(ws.agent_session_path(), "the earlier talk").unwrap();
+            std::fs::write(ws.app_dir().join("main.rs"), "fn main() {}").unwrap();
+            if rejected {
+                std::fs::write(ws.root.join("reject-build"), "once").unwrap();
+            }
+            ws.start_fresh_conversation().unwrap();
+            let seen = Arc::new(craft_anything_platform::sync::Mutex::new(Vec::new()));
+            let mut adapters = crate::cli_agents::AgentAdapters::built_in();
+            adapters.register(Arc::new(HandingOverStandIn { seen: seen.clone() }));
+            let (ok, feed) = try_with(&b, &ws, RunOptions { adapters, ..Default::default() });
+            assert!(ok, "rejected={rejected}: {feed:?}");
+            assert_eq!(prompts_given(&b), usize::from(rejected));
+            assert_eq!(Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, !rejected, "only a turn uses the request up");
+            let said = feed.iter().any(|i| matches!(i, feed::FeedItem::Step { text, .. } if text == FRESH_CONVERSATION_STEP));
+            assert_eq!(said, rejected, "said when it starts: {feed:?}");
+            if rejected {
+                let told = std::fs::read_to_string(&b.prompts).unwrap();
+                assert!(told.contains("Their request") && told.contains("KEPT HANDOFF: the earlier talk"), "the brief and the handoff: {told}");
+                assert!(told.contains("The app is still missing."), "and what the check found: {told}");
+                assert_eq!(*seen.lock().unwrap(), [None], "the old session isn't resumed");
+            }
+        }
+    }
+
+    /// A bench whose API builder answers with `responses`, and a project it built before, with a
+    /// new conversation asked for.
+    fn asked_of_an_api_builder(
+        responses: Vec<(u16, &'static str, String)>,
+    ) -> (Bench, Workspace, Arc<craft_anything_platform::sync::Mutex<Vec<crate::tests::Seen>>>) {
+        let b = bench();
+        let (url, seen) = crate::tests::mock(responses);
+        let config = crate::BackendConfig {
+            name: "Local".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "test-model".into(),
+            base_url: Some(url),
+            ssh_host: None,
+            enabled: true,
+        };
+        b.hub.add_backend(config, None).unwrap();
+        let mut ws = worked_on(&b);
+        ws.manifest.agent_session = None;
+        ws.save().unwrap();
+        crate::context::save(&ws.transcript_path(), &[crate::model::Msg::user_text("THE OLD TALK")], true).unwrap();
+        ws.start_fresh_conversation().unwrap();
+        (b, ws, seen)
+    }
+
+    /// Run the API builder of [`asked_of_an_api_builder`]; `pause` stops it once a tool finished.
+    /// Whether the run went well, and whether it was paused.
+    fn run_api_builder(b: &Bench, ws: &Workspace, pause: bool) -> (bool, bool) {
+        let mut opts = RunOptions { backend: Some("Local".into()), message: Some("Add a score".into()), ..RunOptions::default() };
+        opts.kinds.register(Arc::new(FlakyKind));
+        let run = RebuildRun::start(&b.hub, Workspace::open(&ws.root).unwrap(), opts).unwrap();
+        loop {
+            match run.rx.recv_timeout(Duration::from_secs(30)).expect("the run went away") {
+                RunEvent::Finished { ok, paused, .. } => return (ok, paused),
+                RunEvent::Agent(AgentEvent::ToolFinished { .. }) if pause => run.stop(),
+                _ => {}
+            }
+        }
+    }
+
+    fn api_says(delta: Value, finish: &str) -> (u16, &'static str, String) {
+        (200, "text/event-stream", crate::tests::chat_sse(&[json!({"choices":[{"delta":delta}]}), json!({"choices":[{"delta":{},"finish_reason":finish}]})]))
+    }
+
+    fn transcript_of(ws: &Workspace) -> String {
+        std::fs::read_to_string(ws.transcript_path()).unwrap()
+    }
+
+    /// #2436 review: an API builder's earlier conversation is kept until the new one is under way.
+    /// A request the service refuses loses neither it nor the person's request; the next run
+    /// starts the new conversation, which then replaces it.
+    #[test]
+    fn an_api_builders_conversation_is_kept_until_the_new_one_starts() {
+        let refusal = (401, "application/json", json!({"error": {"message": "bad key"}}).to_string());
+        let (b, ws, seen) = asked_of_an_api_builder(vec![refusal, api_says(json!({"content": "Built."}), "stop")]);
+        // Without a capture the run studies again, and that doesn't take the conversation away either.
+        std::fs::remove_dir_all(ws.capture_dir()).unwrap();
+        assert_eq!(run_api_builder(&b, &ws, false), (false, false));
+        assert!(transcript_of(&ws).contains("THE OLD TALK"), "nothing started, so nothing is lost: {}", transcript_of(&ws));
+        assert!(Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "the request waits for the next turn");
+
+        assert_eq!(run_api_builder(&b, &ws, false), (true, false));
+        let sent = seen.lock().unwrap().last().unwrap().body.to_string();
+        assert!(sent.contains("Their request") && sent.contains("the person asked for this new one") && !sent.contains("THE OLD TALK"), "{sent}");
+        let kept = transcript_of(&ws);
+        assert!(kept.contains("Built.") && !kept.contains("THE OLD TALK"), "{kept}");
+        assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation);
+    }
+
+    /// #2436 review: a new API conversation paused after its first step is the one the next run
+    /// carries on; it isn't thrown away for another new one.
+    #[test]
+    fn a_paused_new_api_conversation_is_carried_on() {
+        let call = json!({"tool_calls": [{"index": 0, "id": "list-1", "type": "function", "function": {"name": "build_files_list", "arguments": "{}"}}]});
+        let (b, mut ws, _) = asked_of_an_api_builder(vec![api_says(call, "tool_calls")]);
+        // The previous build finished and was awaiting its check when the fresh message arrived:
+        // this turn clears that in memory, and recording the new conversation must not restore it.
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
+        assert_eq!(run_api_builder(&b, &ws, true), (false, true));
+        assert!(!Workspace::open(&ws.root).unwrap().manifest.awaiting_check, "a paused builder turn is not awaiting check");
+        let kept = transcript_of(&ws);
+        assert!(kept.contains("list-1") && !kept.contains("THE OLD TALK"), "the new conversation is kept: {kept}");
+        assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "it has started, so the next run doesn't start another");
+    }
+
+    /// #2436 review: when a session from the other mode replaces the saved one, the project's copy
+    /// of the old one goes with it, so it can't be handed over as the new one's.
+    #[test]
+    fn a_session_from_the_other_mode_takes_the_kept_copy_of_the_old_one_away() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "x", "A thing", TargetRef::None).unwrap();
+        Worker::remember_session(&mut ws, Some("deep".into()), true).unwrap();
+        std::fs::write(ws.agent_session_path(), "read inside").unwrap();
+        Worker::remember_session(&mut ws, Some("deep-2".into()), true).unwrap();
+        assert!(ws.agent_session_path().is_file(), "the same mode keeps it");
+        Worker::remember_session(&mut ws, None, true).unwrap();
+        assert!(ws.agent_session_path().is_file(), "a lost session leaves its copy");
+        Worker::remember_session(&mut ws, Some("clean".into()), false).unwrap();
+        assert!(!ws.agent_session_path().exists());
+    }
+
     /// R2.9: a session saved in one mode is never continued in the other — a Clean room build
     /// must not carry what a Deep one read — and one saved before the mode was kept counts as
     /// Deep, so only Deep continues it.
@@ -4927,6 +5273,29 @@ fn decompiling_once_is_remembered_by_the_project() {
     assert!(Workspace::open(&ws.root).unwrap().manifest.decompiled, "a later run reads it from craft.json");
 }
 
+/// A spending raise allowed mid-turn reloads the saved manifest: a decompile this turn did
+/// (in memory only until a save) and the awaiting-check flag it cleared survive the reload,
+/// in memory and on disk, beside the raised limit.
+#[test]
+fn a_mid_turn_spending_raise_keeps_the_decompile_and_cleared_check_flag() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    ws.set_person(|m| m.build_budget_usd = Some(10.0)).unwrap();
+    ws.manifest.awaiting_check = true;
+    ws.save().unwrap();
+    // This turn cleared the flag before the builder started and decompiled during it;
+    // neither is saved yet when the held request is allowed and the limit raised.
+    ws.manifest.awaiting_check = false;
+    ws.manifest.decompiled = true;
+    Worker::raise_limit(&mut ws, 10.0, 20.0).unwrap();
+    assert!(ws.manifest.decompiled, "the decompile survives in memory");
+    assert!(!ws.manifest.awaiting_check, "the cleared flag is not restored");
+    let saved = Workspace::open(&ws.root).unwrap().manifest;
+    assert_eq!(saved.build_budget_usd, Some(20.0), "the raise is saved");
+    assert!(saved.decompiled, "the decompile is saved with the raise");
+    assert!(!saved.awaiting_check, "the cleared flag is saved with the raise");
+}
+
 /// A builder on an API model that asks for consent: a Build tool, then a plugin's tool.
 #[derive(Default)]
 struct AsksConsent {
@@ -5459,6 +5828,91 @@ fn a_persons_own_project_is_judged_by_its_own_build_and_tests_whatever_its_kind(
     assert!(report.contains("own-tests: not run"), "{report}");
 }
 
+/// R2.7 through the worker, with the real `cargo` on a project made in a temp folder: the tests
+/// that fail before a request aren't held against its build, and what a build breaks is, also by
+/// the request after it.
+#[test]
+#[ignore = "requires cargo on PATH; builds and runs a tiny crate that has no dependencies"]
+fn a_persons_own_failing_tests_are_run_before_the_request_and_not_held_against_the_build() {
+    use craft_anything_engine::workspace::{ExistingFiles::Edit, OWN_TESTS_BASELINE};
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("src")).unwrap();
+    std::fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    // `carries` always fails; `fine` passes while it expects 2.
+    let source = |fine: i32| {
+        format!(
+            "pub fn add(a: i32, b: i32) -> i32 {{ a + b }}\n#[cfg(test)]\nmod tests {{\n    use super::*;\n    #[test] fn carries() {{ assert_eq!(add(2, 2), 5); }}\n    #[test] fn fine() {{ assert_eq!(add(1, 1), {fine}); }}\n}}\n"
+        )
+    };
+    let write = |text: &str| std::fs::write(d.path().join("src/lib.rs"), text).unwrap();
+    write(&source(2));
+    let ws = Workspace::create_at(d.path(), "Mine", "Add a function", TargetRef::None, Some(Edit)).unwrap();
+    let worker = check_worker(&ws, false);
+    let request = || worker.start_own_tests_baseline(&ws, true).unwrap();
+    let build = |text: &str| {
+        worker.own_tests_unchecked(&ws.root).unwrap();
+        write(text);
+    };
+    let own_tests = || worker.run_checks(&ws, &GameKind, 1).unwrap().into_iter().find(|c| c.check == kinds::own::OwnTestsCheck::ID).unwrap();
+    let record = || std::fs::read_to_string(ws.root.join(OWN_TESTS_BASELINE)).unwrap();
+
+    request();
+    assert!(record().contains("tests::carries") && !record().contains("tests::fine"), "{}", record());
+    assert!(ws.is_own_record(&ws.root.join(OWN_TESTS_BASELINE)), "the builder doesn't change it");
+    build(&source(3));
+    let broken = own_tests();
+    assert!(!broken.passed && broken.note.contains("tests::fine") && broken.note.contains("Already failing before it"), "{}", broken.note);
+    // Asked again to put it right, what it broke isn't an old failure.
+    request();
+    assert!(!own_tests().passed);
+    build(&source(2));
+    let held = own_tests();
+    assert!(held.passed && held.note.starts_with("Nothing new fails") && held.note.contains("tests::carries"), "{}", held.note);
+
+    // What the person breaks by hand between two requests is theirs, unless this is turned off.
+    write(&source(3));
+    request();
+    let theirs = own_tests();
+    assert!(theirs.passed && theirs.note.contains("tests::fine"), "{}", theirs.note);
+    worker.engine.session().settings.build.baseline_own_tests = false;
+    let off = own_tests();
+    assert!(!off.passed && off.note.starts_with("The project's tests failed"), "{}", off.note);
+    worker.engine.session().settings.build.baseline_own_tests = true;
+
+    // Output too long to keep is cut, and no names are read from what is left of it.
+    write("#[cfg(test)]\nmod tests {\n    #[test] fn loud() { print!(\"{}\", \"x\".repeat(9_000_000)); panic!(\"loud\"); }\n}\n");
+    request();
+    let cut = own_tests();
+    assert!(!cut.passed && cut.note.contains("their names can't be read"), "{}", cut.note);
+}
+
+/// The round after the builder's turn can stand on the builder's own check, without running
+/// anything: what that found about a person's tests counts from then on, and only while the
+/// record it went by does.
+#[test]
+fn a_kept_round_settles_a_persons_tests_and_goes_with_their_record() {
+    use craft_anything_engine::workspace::{ExistingFiles::Edit, OWN_TESTS_BASELINE};
+    use std::cell::Cell;
+    let (_d, ws) = own_folder("index.html", Edit);
+    let w = check_worker(&ws, false);
+    w.start_own_tests_baseline(&ws, true).unwrap();
+    w.own_tests_unchecked(&ws.root).unwrap();
+    let runs = Cell::new(0);
+    let check = |round| {
+        w.checks_unless_unchanged(&ws, &GameKind, round, |_| {
+            runs.set(runs.get() + 1);
+            Ok(vec![CheckResult::new(kinds::own::OwnTestsCheck::ID, round, true, "passed")])
+        })
+        .unwrap();
+        let record: Value = serde_json::from_slice(&std::fs::read(ws.root.join(OWN_TESTS_BASELINE)).unwrap()).unwrap();
+        (runs.get(), record["settled"].as_bool())
+    };
+    assert_eq!(check(self_check::SELF_CHECK_ROUND), (1, Some(false)), "the builder goes on after its own check");
+    assert_eq!(check(1), (1, Some(true)), "the round after its turn stands on it");
+    w.engine.session().settings.build.baseline_own_tests = false;
+    assert_eq!(check(2).0, 2, "with no record to go by, checked again though no file changed");
+}
+
 /// A round of the builder's own checks has a time limit and looks at Pause before each check. A
 /// check that couldn't start is a failed result with the reason, never a silent wait.
 #[test]
@@ -5940,6 +6394,21 @@ fn a_sign_in_that_stopped_working_is_called_that() {
     assert_eq!(not_signed_in("claude-code", true), "Claude Code's sign-in on this computer has expired or was signed out.");
 }
 
+/// #2890: a Ghidra with no decompiler program for this computer answers nothing, so the builder
+/// isn't told its values come from Ghidra.
+#[test]
+fn a_ghidra_that_cannot_decompile_here_is_not_promised_to_the_builder() {
+    let d = tempfile::tempdir().unwrap();
+    let support = d.path().join("support");
+    std::fs::create_dir_all(&support).unwrap();
+    std::fs::write(support.join(if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" }), "").unwrap();
+    let mut s = craft_anything_engine::testing::session();
+    s.settings.engines.ghidra.install_dir = Some(d.path().to_path_buf());
+    assert!(decompiles_with_ghidra(&s.settings));
+    std::fs::create_dir_all(d.path().join("Ghidra/Features/Decompiler/os/another_system")).unwrap();
+    assert!(!decompiles_with_ghidra(&s.settings));
+}
+
 /// A Deep-mode worker for a project in `d`, whose program another process is already analysing
 /// (a fresh lock beside its saved analysis), so the analysis waits until `limit_secs`.
 fn waiting_for_another_analysis(d: &Path, limit_secs: u64) -> (Worker, std::sync::mpsc::Receiver<RunEvent>, Workspace, PathBuf) {
@@ -6311,6 +6780,7 @@ impl log::Log for CapturedLog {
         // Only this crate's lines; the HTTP library's own trace output is not ours to change.
         if record.target().starts_with("craft_anything_ai") {
             self.0.lock().unwrap().push(format!("{}", record.args()));
+            THIS_THREAD_LOG.with_borrow_mut(|lines| lines.push(format!("{}", record.args())));
         }
     }
     fn flush(&self) {}
@@ -6319,6 +6789,10 @@ impl log::Log for CapturedLog {
 /// The one log capture both log tests share, and a lock so they don't read each other's lines.
 static LOG: CapturedLog = CapturedLog(Mutex::new(Vec::new()));
 static LOG_TESTS: Mutex<()> = Mutex::new(());
+// The same lines kept per thread, for a test that expects silence: tests without the lock log too.
+thread_local! {
+    static THIS_THREAD_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// A filesystem failure is logged with a fixed description and the error kind only: neither the
 /// private path nor the raw error text reaches the log, and a missing path logs nothing.
@@ -6347,6 +6821,54 @@ fn filesystem_diagnostics_leave_out_the_path_and_the_raw_error() {
     let missing = crate::fsio::present(std::fs::read(d.path().join("absent.md")), "Reading a note file");
     assert!(missing.is_none());
     assert!(LOG.0.lock().unwrap().is_empty(), "a missing file is silent");
+}
+
+/// Listings and removals that fail for a reason other than "not there" are logged with the error
+/// kind only, and a missing folder stays silent.
+#[test]
+fn failed_listings_and_note_removals_are_logged_and_missing_ones_are_not() {
+    let _one_at_a_time = LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = log::set_logger(&LOG);
+    log::set_max_level(log::LevelFilter::Trace);
+    let d = tempfile::tempdir().unwrap();
+    let not_a_folder = d.path().join("private-client-folder");
+    std::fs::write(&not_a_folder, b"a file, not a folder").unwrap();
+    // A folder where the note file should be can't be removed as a file, and that isn't "not found" anywhere.
+    let notes_dir = d.path().join("private-client-folder-notes");
+    std::fs::create_dir_all(notes_dir.join("1.json")).unwrap();
+
+    THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
+    assert!(notes::claim(&not_a_folder).is_empty());
+    assert!(!notes::take_back(&notes_dir, 1));
+    assert!(locate::main_program(&not_a_folder).is_none());
+    let _ = locate::inventory(&not_a_folder);
+    assert!(stacks::found_in(&not_a_folder).is_none());
+    assert!(question::recent_files(&not_a_folder).is_empty());
+    let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
+    let expected = [
+        "Listing the waiting notes",
+        "Taking a note back",
+        "Listing a program folder",
+        "Listing a game folder",
+        "Listing a project folder",
+        "Listing an app folder",
+    ];
+    for what in expected {
+        let line = format!("{what} failed");
+        assert!(logged.contains(&line), "{line}: {logged}");
+    }
+    assert!(!logged.contains("private-client-folder"), "the path is logged: {logged}");
+
+    THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
+    let absent = d.path().join("absent");
+    assert!(notes::claim(&absent).is_empty());
+    assert!(!notes::take_back(&absent, 1));
+    assert!(locate::main_program(&absent).is_none());
+    let _ = locate::inventory(&absent);
+    assert!(stacks::found_in(&absent).is_none());
+    assert!(question::recent_files(&absent).is_empty());
+    let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
+    assert!(logged.is_empty(), "a missing folder is silent: {logged}");
 }
 
 /// A site or model address with a password and a key in it never reaches the log, nor does an error

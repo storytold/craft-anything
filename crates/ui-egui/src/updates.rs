@@ -158,7 +158,12 @@ impl Updates {
         });
     }
 
-    fn install_using(&mut self, ctx: &egui::Context, install: impl FnOnce() -> Result<self_update::Restart, String> + Send + 'static) {
+    /// Whether an update is downloading, installing or about to restart the app.
+    pub(crate) fn installing(&self) -> bool {
+        self.installing
+    }
+
+    pub(crate) fn install_using(&mut self, ctx: &egui::Context, install: impl FnOnce() -> Result<self_update::Restart, String> + Send + 'static) {
         self.installing = true;
         self.message = tr("Downloading and verifying the update…");
         let (tx, rx) = channel();
@@ -175,8 +180,9 @@ impl Updates {
             self.message = error.to_string();
         }
     }
-    /// Returns true while installing: the caller pauses editing and starting work until restart.
-    pub fn show(&mut self, ctx: &egui::Context, safe_to_install: bool) -> bool {
+    /// Take the worker's reply, and restart once an update is installed. Draws nothing, so it
+    /// also runs while the window is hidden.
+    pub fn poll(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.read_outcome_requested)
             && let Ok(paths) = Paths::for_app(&APP)
         {
@@ -211,7 +217,7 @@ impl Updates {
             _ => {}
         }
         if self.restart.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            crate::closing::quit(ctx);
         } else if self.installing && ctx.input(|i| i.viewport().close_requested()) {
             // The platform helper may be replacing files. Keep this process alive until it finishes.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -219,6 +225,11 @@ impl Updates {
         if self.worker.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Show the updates window while it is open. Returns true while installing: the caller
+    /// pauses editing and starting work until restart.
+    pub fn show(&mut self, ctx: &egui::Context, safe_to_install: bool) -> bool {
         if self.open {
             let mut open = true;
             let mut install = false;
@@ -350,6 +361,7 @@ mod tests {
             input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
         }
         let mut output = ctx.run_ui(input, |ui| {
+            updates.poll(ui.ctx());
             updates.show(ui.ctx(), safe);
         });
         output.textures_delta.clear();
@@ -617,7 +629,7 @@ mod tests {
     #[test]
     fn home_offers_a_found_release_and_later_hides_it() {
         use egui_kittest::kittest::Queryable as _;
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
+        let mut harness = crate::test_harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
             crate::CraftApp::setup_context(&cc.egui_ctx);
             let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
             crate::demo::fill_project(&mut app);
@@ -643,7 +655,7 @@ mod tests {
 
     #[test]
     fn esc_closes_the_update_window_after_settings_over_it_but_not_while_installing() {
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
+        let mut harness = crate::test_harness::builder().with_size(egui::vec2(1280.0, 900.0)).with_max_steps(32).build_eframe(|cc| {
             crate::CraftApp::setup_context(&cc.egui_ctx);
             let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
             app.state.settings_open = true;
@@ -701,15 +713,18 @@ mod tests {
         let (tx, rx) = channel();
         drop(tx);
         let mut updates = Updates { worker: Some(rx), installing: true, ..Updates::default() };
-        assert!(!updates.show(&egui::Context::default(), false));
+        // No ui pass, as while the window is hidden: the reply is still taken.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| updates.poll(ctx));
         assert!(updates.message.contains("stopped unexpectedly"));
+        assert!(!updates.show(&ctx, false));
     }
     #[test]
     fn the_manual_result_window_is_visible_without_network() -> Result<(), String> {
         use egui_kittest::kittest::Queryable as _;
         let mut updates = Updates { open: true, message: "You're up to date.".into(), ..Updates::default() };
         let mut first = true;
-        let mut harness = egui_kittest::Harness::builder().with_size(egui::vec2(640.0, 360.0)).build_ui(|ui| {
+        let mut harness = crate::test_harness::builder().with_size(egui::vec2(640.0, 360.0)).build_ui(|ui| {
             if std::mem::take(&mut first) {
                 crate::theme::install_fonts(ui.ctx());
                 ui.ctx().request_repaint();

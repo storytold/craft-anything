@@ -115,12 +115,16 @@ pub fn ask(
     let deep = settings.deep_mode;
     super::refuse_deep_session_reuse_in_clean_room(ws, &entry.config.model, &entry.options.args, deep)?;
     let cli = |resume: Option<String>| -> Box<dyn Conversation> {
+        let (key, key_notice, key_destination) = crate::cli_agents::acp::key_lookup(&hub.keys, &entry);
         let spec = CliSpec {
             question: true,
             deep,
+            original: super::local_original(ws),
             logs: logs.clone(),
             resume,
-            key: crate::cli_agents::acp::key_for(&hub.keys, &entry.config.model, &entry.config.name, entry.config.kind),
+            key,
+            key_notice,
+            key_destination,
             preamble: Some(PREAMBLE.into()),
             ..CliSpec::new(entry.config.clone(), entry.options.clone(), false, Some(ws.root.clone()))
         };
@@ -137,11 +141,16 @@ pub fn ask(
             let native_session = crate::cli_agents::adapter_for(&entry.config.model).resumes();
             let from = answered_from(session.as_deref(), native_session);
             let builder_session = session.clone();
+            let (key, key_notice, key_destination) = crate::cli_agents::acp::key_lookup(&hub.keys, &entry);
             let spec = CliSpec {
                 question: true,
                 deep,
+                original: super::local_original(ws),
                 logs: logs.clone(),
                 resume: session,
+                key,
+                key_notice,
+                key_destination,
                 preamble: Some(PREAMBLE.into()),
                 ..CliSpec::new(entry.config.clone(), entry.options.clone(), false, Some(ws.root.clone()))
             };
@@ -319,7 +328,7 @@ pub fn recent_files(app: &Path) -> Vec<(PathBuf, String)> {
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     let mut stack = vec![(app.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        for e in crate::fsio::present(std::fs::read_dir(&dir), "Listing an app folder").into_iter().flatten().flatten() {
             if found.len() >= SCAN_FILES {
                 break;
             }
@@ -336,7 +345,7 @@ pub fn recent_files(app: &Path) -> Vec<(PathBuf, String)> {
                     stack.push((e.path(), depth + 1));
                 }
             } else if kind.is_file()
-                && let Ok(at) = e.metadata().and_then(|m| m.modified())
+                && let Some(at) = crate::fsio::present(e.metadata().and_then(|m| m.modified()), "Reading the change time of an app file")
             {
                 found.push((at, e.path()));
             }

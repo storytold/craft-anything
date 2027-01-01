@@ -21,8 +21,19 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      os: '["ubuntu-24.04","windows-2022"]'
+      # Keep Ubuntu on every PR; select Windows for platform/build changes or full-ci.
+      select-os: '["windows-2022"]'
+      select-crates: craft-anything-platform
+      windows-command: cargo test --locked -p craft-anything-platform
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       packages: >-
         libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
         libgtk-3-dev
+      # Block Harden-Runner egress to the shared list (craft-common-actions#611)
+      # plus the hosts this app's build reached in the audit logs.
+      egress-policy: block
+      allowed-endpoints: >
+        api.openai.com:443
+        router.requesty.ai:443

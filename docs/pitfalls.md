@@ -375,6 +375,21 @@ harmless crashpad warning (`cpufreq/scaling_max_freq`), so all five live sign-in
 that visits a server on 127.0.0.1. A helper that connects the moment the debugging port file appears must
 also wait for the first page target (`first_page`): it raced the browser's own start.
 
+**"The first page the browser lists" isn't a fixed tab.** `/json/list` puts the page that was active
+last first, so a tool that took the first page read Edge's new-tab page as the site the step before had
+opened, and a project's original capture was that new-tab page (#3151). Once a tool has loaded a page,
+the tools after it look up that tab by its target id (`SiteBrowser::opened_tab`, as `own_tab` does in
+the person's browser), and a capture checks the page is not one of the browser's own.
+
+**Vivaldi never answered a page we attached to too early.** It writes `DevToolsActivePort` about 0.1 s
+after it starts, but lists its first page with an empty `title` until that page commits (about 0.7 s,
+over 2 s on a loaded machine). A `Page.enable` sent before then is never answered, and neither is any
+later attach to that page, so every website tool ended in "the browser did not answer in time" (#2915).
+A fixed delay fails under load and a retry can't recover a wedged page. `Browser::launch` now polls
+`/json/list` over HTTP, without attaching, until a page has a title (`await_first_page`); Chromium has
+one within 50 ms (Chromium 158), and Chrome and Edge on Windows 11 within 0.2 s; Brave was not tried. A browser that is attached to by a different path (`launch_app`, `cdp_endpoint`) is not
+held up.
+
 **A separate config folder hides the agent's own settings.** To keep a live run from touching the
 real `config.toml`, `XDG_CONFIG_HOME` was pointed at a scratch folder; the agent CLI we start reads
 the same variable, lost its own provider settings, and failed with "unsupported provider". Back up
@@ -868,6 +883,12 @@ navigation vanished from the run's network capture. Only the code that owns a ru
 drains its event queue; steps leave events where they are, and the run keeps them all, tagged
 with the step they arrived in.
 
+**A lexical path check let a planted link carry writes out.** `game_pak_extract` checked each pak
+path for `..` and drives, then made its folders with `create_dir_all`, which follows a link already
+under the output folder, so a hostile pak plus a planted link wrote outside it (#3031). Checking
+the names isn't checking the disk: resolve the root once, make folders one level at a time and
+refuse any part that is a link (`platform::fs::create_new_within`), and test with a real link.
+
 **Exclusive creation left a permission window.** Opening a private temporary file with default
 permissions could let another process retain a readable descriptor before a later chmod. Set
 mode 0600 in the first Unix open for private files. Temporary names must also stay short and
@@ -1062,6 +1083,12 @@ whole label in some translations, so the side panel's cards ran past it. egui tr
 `Panel` that grew past its size from its left edge, so the feed was drawn over the panel's left
 edge rather than the panel being cut on the right. `tests/side_panel.rs` checks the panel in
 every language.
+
+**Reading a collapsing header's state from outside it.** egui makes a `CollapsingHeader`'s id
+inside a `ui.vertical` of its own, so `ui.make_persistent_id(salt)` beside it names a different
+id, and `CollapsingState::load` with it never finds the header open (#3104: the header's words
+stayed "Show {n} more" once it was open). To change the words with the state, keep the state
+yourself and pass it with `.open(Some(open))`, flipping it when `header_response.clicked()`.
 
 **Long content above a fixed prompt box.** Answers to questions were cards between the feed and
 the prompt box, sized to their text; the feed got what was left, so a long answer squeezed it and
@@ -1293,6 +1320,14 @@ filter answers by its own mode.
 
 **A command read as Bash and run by cmd.** Auto mode's read exception (#2484) parsed a command's quotes as Bash does, but `build_command_run` asked under the name `Bash` and ran the command with `cmd /C` on Windows, and ACP agents' commands were asked about as `Bash` whatever shell ran them. cmd.exe takes `'` as text, so `cat 'x & del ..\craft.json & rem '`, one quoted word to the parser, deleted the manifest (found in review of #2535). A command is judged in the shell that runs it: ask under the name of that shell (`CommandShell`), treat a shell you don't know as cmd, and test the cmd path on Linux through the typed value, not `cfg(windows)`.
 
+**A shell command passed to cmd as an ordinary argument.** Rust escapes a `"` in it as `\"`, which cmd doesn't understand: a quoted relative path meant one at the root of the drive, so `rmdir "x"` in a project removed `C:\x` and reported success (#3359). Run a command line with `Process::shell`, which hands it over as written, and test it with quotes on Windows.
+
+**Text handed on without the mode it was written in.** Clean room never resumed a Deep session, but a
+new conversation was given the project's copy of that session and its last reply as text, and neither
+recorded its mode. The rule covers the words, not only the session id: whatever one run hands to the
+next carries the mode it was written in, text with no recorded mode counts as Deep, and a test runs
+Clean room beside each thing a Deep run leaves behind.
+
 **Lower-casing a command, then comparing its paths.** Auto mode lower-cased a shell command to
 match keywords, then checked its paths against the project folder with that same text; Windows
 compares paths without case, so only a Mac showed it: deleting `/Users/…/app/Build` in the
@@ -1302,6 +1337,12 @@ The same check split the command at every space, quotes included, so `"…/MyGam
 began with the project's path and went through; it had been noted as "only refuses too much"
 without trying a folder named like the project. Read arguments as the shell does, and test a
 path rule with the folder beside the target, not only the target.
+Clean room's command check then looked only for the original's full path in the text, so
+`cd ../../<original> && cat x` and a link in app/ to the original went through in Auto mode
+(#3029). A check that keeps a folder out has to resolve what the command opens: its `cd`s and
+operands from where it runs, followed through links, not only the folder's spelling.
+A wildcard was still matched only against the original's own path, so `type lnk\*.txt` read it
+through a link: a wildcard is checked against what it matches on disk, links included.
 
 **A path read as outside before its `cd`.** Auto mode's delete check treated every `..` as
 outside, so `cd app && rm -r ../reports/<run>` (the project's own folder) was refused even though
@@ -1332,6 +1373,14 @@ past it, the root through `.`/`./` and a link, the temp folder, a link out, a qu
 spaces, a link swapped before a `cd`, ordinary separator deletes, a shell name as an operand, an
 unexpanded `$VAR`/`%VAR%` target, a `CDPATH` assignment, an attached `&`, a grouped command, a
 relative delete after each mover, and each spelling of `cd` and of the delete command.
+
+**Teaching the delete guard an exception.** The guard sometimes refuses a harmless shell command.
+Proving such a command harmless by reading it whole, with only known programs and options, was tried
+and withdrawn (#3466): each review found another way a "known" command ran something nobody had
+checked. The reader counted on something the shell might not have done, a file the command wrote was
+then run by a program it allowed, or a path led somewhere else for the shell than for the reader.
+Answer a false refusal in this guard by telling the person why it was refused and letting them choose
+Ask, not by teaching the guard an exception.
 
 **A lexical check on an untrusted path.** The asset tools checked a builder's `save_as` (and a
 picture to read) only with `resolve` and `inside`, which compare text: a link inside app/ led out
