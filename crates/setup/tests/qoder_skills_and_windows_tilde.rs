@@ -29,7 +29,7 @@ fn qoder_config_dir_override_moves_skills_with_settings() {
     let req = PlanRequest {
         clients: vec!["qoder".into()],
         all_detected: false,
-        command: vec![cli.display().to_string(), "mcp".into()],
+        command: clients::mcp_command(cli.display().to_string(), &home),
         include_skill: true,
         session_server: Vec::new(),
     };

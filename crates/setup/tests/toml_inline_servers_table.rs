@@ -105,7 +105,7 @@ fn setup_plan_apply_doctor_and_uninstall_work_with_inline_mcp_servers() {
     let req = PlanRequest {
         clients: vec!["codex".into()],
         all_detected: false,
-        command: vec![bin.display().to_string(), "mcp".into()],
+        command: clients::mcp_command(bin.display().to_string(), &home),
         include_skill: false,
         session_server: Vec::new(),
     };

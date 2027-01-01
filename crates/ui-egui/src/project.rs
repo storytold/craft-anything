@@ -73,6 +73,15 @@ fn delivery_notice(notice: feed::DeliveryNotice<'_>) -> String {
 
 // ---- controller -------------------------------------------------------------------------------
 
+/// A build waiting for its builder to be chosen off the window thread.
+pub(crate) struct PendingBuilder {
+    pub job: u64,
+    pub ws: Workspace,
+    pub opts: RunOptions,
+    /// The open project: the screen moves to it when the choice comes back.
+    pub foreground: bool,
+}
+
 impl CraftApp {
     /// Read the project list from disk. A write this app started to the open project is waited
     /// out first, so the list can't show the file from before it.
@@ -137,7 +146,7 @@ impl CraftApp {
             self.start_after_roles = Some(draft);
             return;
         }
-        let Some(backend) = self.builder_backend(draft.ai.as_deref()) else { return self.need_builder(true) };
+        let Some(backend) = self.build_with(draft.ai.as_deref()) else { return self.need_builder(true) };
         // Make's pictures are still being checked: start once they are in.
         if self.pending_make_checks > 0 {
             // Retain this draft. Editing Make while the checks run cancels the deferred Start (the
@@ -199,7 +208,15 @@ impl CraftApp {
     }
 
     /// A project from [`Self::start_make`] was made: its build starts.
-    pub(crate) fn created(&mut self, ws: Workspace, request: String, backend: String, pictures: Option<String>, attached: bool, saved_feed: Vec<FeedItem>) {
+    pub(crate) fn created(
+        &mut self,
+        ws: Workspace,
+        request: String,
+        backend: Option<String>,
+        pictures: Option<String>,
+        attached: bool,
+        saved_feed: Vec<FeedItem>,
+    ) {
         self.conversation_jobs.reading = None;
         if let Some(e) = pictures {
             self.toast(format!("{} {}", tr("Couldn't add the pictures:"), e), true);
@@ -214,12 +231,12 @@ impl CraftApp {
         // the person to send later, because a second start can't run beside it.
         if self.runs.is_running(&root) || self.runs.position(&root).is_some() {
             self.read_conversation(&ws);
-            self.start_run(ws, Some(backend), message, None, Vec::new());
+            self.start_run(ws, backend, message, None, Vec::new());
             return;
         }
         // An attached project uses the builder it saved; a new one uses the one Make was started with.
         let backend = if attached {
-            let Some(saved) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+            let Some(saved) = self.build_with(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
             saved
         } else {
             backend
@@ -234,7 +251,7 @@ impl CraftApp {
         } else {
             self.state.feed = vec![FeedItem::User(UserItem::Text(request.clone()))];
         }
-        self.start_run(ws, Some(backend), message.clone(), message, Vec::new());
+        self.start_run(ws, backend, message.clone(), message, Vec::new());
         // Keep an edited draft; clear it only once this request is running or queued.
         if self.state.make.request.trim() == request && (self.runs.is_running(&root) || self.runs.position(&root).is_some()) {
             self.state.make = MakeDraft::default();
@@ -299,6 +316,10 @@ impl CraftApp {
     }
 
     fn start_run_with(&mut self, ws: Workspace, opts: RunOptions) {
+        if self.defers_builder_choice(&ws, &opts) {
+            self.choose_builder(ws, opts, true);
+            return;
+        }
         self.preview = None;
         self.state.screen = Screen::Project;
         let started = self.launch(ws.clone(), opts);
@@ -333,6 +354,50 @@ impl CraftApp {
             self.read_conversation(&ws);
         }
         self.refresh_projects();
+    }
+
+    /// An unnamed local-first build has to see which server answers. That opens TCP connections,
+    /// and an SSH tunnel when the server is on another computer, so it runs on a worker. The
+    /// window reads the name and only then starts the run.
+    fn defers_builder_choice(&self, ws: &Workspace, opts: &RunOptions) -> bool {
+        opts.backend.is_none() && self.hub.config().local_first && rebuild::project_builder(&self.hub.config(), ws).is_none()
+    }
+
+    fn choose_builder(&mut self, ws: Workspace, opts: RunOptions, foreground: bool) {
+        let root = ws.root.clone();
+        if self.pending_builder.iter().any(|p| p.ws.root == root) {
+            return;
+        }
+        let cfg = self.hub.config();
+        let job = self.jobs.spawn(tr("Choose a builder"), false, move |_| {
+            let entry = rebuild::builder_backend(&cfg, None).map_err(|e| e.for_people())?;
+            Ok(Done::BuilderChosen { name: entry.config.name })
+        });
+        self.pending_builder.push(PendingBuilder { job, ws, opts, foreground });
+    }
+
+    pub(crate) fn finish_builder_choice(&mut self, pending: PendingBuilder, name: Result<String, String>) {
+        let PendingBuilder { ws, mut opts, foreground, .. } = pending;
+        match name {
+            Ok(name) => {
+                opts.backend = Some(name);
+                if foreground {
+                    self.start_run_with(ws, opts);
+                } else if let Err(e) = self.launch(ws, opts) {
+                    self.toast(e.message, true);
+                }
+            }
+            Err(message) => {
+                if foreground {
+                    self.preview = None;
+                    self.state.screen = Screen::Project;
+                    self.workspace = Some(ws);
+                    self.state.feed.push(FeedItem::Error { message, remediation: None, log: None });
+                } else {
+                    self.toast(message, true);
+                }
+            }
+        }
     }
 
     /// Show a project: a building one's conversation comes from its run, any other's from what
@@ -433,9 +498,9 @@ impl CraftApp {
             return;
         }
         let Some(ws) = self.workspace.clone() else { return };
-        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+        let Some(backend) = self.build_with(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
-        let opts = RunOptions { continuing: true, ..self.run_options(Some(backend), None, None, Vec::new()) };
+        let opts = RunOptions { continuing: true, ..self.run_options(backend, None, None, Vec::new()) };
         self.start_run_with(ws, opts);
     }
 
@@ -804,9 +869,11 @@ impl CraftApp {
             } else if !left.is_empty() {
                 // Another project's notes start its next run in the background.
                 let Ok(ws) = Workspace::open(&root) else { continue };
-                let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { continue };
-                let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), Some(message), Some(shown), pictures) };
-                if let Err(e) = self.launch(ws, opts) {
+                let Some(backend) = self.build_with(ws.manifest.builder.as_deref()) else { continue };
+                let opts = RunOptions { carried_notes, ..self.run_options(backend, Some(message), Some(shown), pictures) };
+                if self.defers_builder_choice(&ws, &opts) {
+                    self.choose_builder(ws, opts, false);
+                } else if let Err(e) = self.launch(ws, opts) {
                     self.toast(e.message, true);
                 }
             }
@@ -1235,6 +1302,8 @@ pub struct Facts {
     pub program: bool,
     /// Pictures of the original to match.
     pub references: usize,
+    /// An API builder's conversation is kept, also from a turn that ended before any reply.
+    pub transcript: bool,
     /// Generated assets: how many, what they cost.
     pub assets: (usize, f64),
     /// The builder's open questions, most important first.
@@ -1250,6 +1319,7 @@ impl Facts {
             site: rebuild::site_dir(&dir).is_some(),
             program: craft_anything_engine::outputs::launch_in(&dir, godot, cargo).is_some(),
             references: ws.references().len(),
+            transcript: ws.transcript_path().is_file(),
             // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
             // A failed generation that may have been charged has a cost but no file.
             assets: (a.iter().filter(|x| !x.file.is_empty()).count(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
@@ -1491,15 +1561,15 @@ fn limits_card(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
             let checked = craft_anything_ai::cli_agents::adapter_for(&b.model).remote_billing_check();
             Some(trf(
                 if checked {
-                    "{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count."
+                    "{builder} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be read asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold."
                 } else {
-                    "{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds."
+                    "{builder} runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. With no limit set, builds go on without asking. With a limit set, a build asks first whether to go on without this limit, or stops under Auto mode."
                 },
                 &[("builder", &b.name)],
             ))
         }
         craft_anything_ai::Billing::AgentSignIn => Some(trf(
-            "If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; Claude Code also stops itself at what is left. Builds on a plan don't count.",
+            "If {builder} uses an API key, the spending it reports counts against this limit. It is checked between the builder's turns, so one turn may go over the limit; an agent that takes a budget cap also stops itself at what is left. Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be told asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold.",
             &[("builder", &b.name)],
         )),
         craft_anything_ai::Billing::OwnServer => {
@@ -1588,7 +1658,11 @@ fn current_step(app: &CraftApp, ws: &Workspace) -> Option<(Step, bool)> {
     if ws.manifest.status == Status::Ready && !running {
         return Some((Step::Done, false));
     }
-    let last = app.state.feed.iter().rev().find_map(|i| if let FeedItem::Step { step, .. } = i { Some(*step) } else { None })?;
+    // Asking for a new conversation adds a line, and the build is still where it was.
+    let last = app.state.feed.iter().rev().find_map(|i| match i {
+        FeedItem::Step { step, .. } if !is_fresh_conversation_note(i) => Some(*step),
+        _ => None,
+    })?;
     // Before its first step, the last one in the feed is where the run before it ended.
     if running && last == Step::Done {
         return None;
@@ -1781,6 +1855,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         {
             app.ask_pin(&ws.root);
         }
+        fresh_conversation_row(app, ui, ws);
         crate::manage::rows(app, ui, ws);
         if !app.beginner()
             && widgets::action_row(ui, "microscope", "Open in the workbench", false).on_hover_text(tr("The full toolset, evidence and logs.")).clicked()
@@ -1805,6 +1880,31 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         limits_card(app, ui, ws);
     });
     ui.add_space(theme::space::LG);
+}
+
+/// Start the builder's next turn in a new conversation (#2436): a long one is sent again on every
+/// turn. Only for a project that has had a builder turn, and not while it builds or waits to;
+/// once asked, a line says so instead.
+fn fresh_conversation_row(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    let m = &ws.manifest;
+    if app.runs.is_busy(&ws.root) || (m.agent_session.is_none() && m.last_reply.is_empty() && !app.facts.transcript) {
+        return;
+    }
+    if m.fresh_conversation {
+        let t = Tokens::get(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.add_space(theme::space::SM + theme::ControlSize::Medium.icon());
+            let words = tr("The builder's next turn starts a new conversation.");
+            ui.add(egui::Label::new(RichText::new(words).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
+        });
+        return;
+    }
+    if widgets::action_row(ui, "message-square", "Start a new builder conversation", false)
+        .on_hover_text(tr("The builder's next turn starts fresh from the brief and what the project kept, instead of carrying the whole earlier conversation. Long builds cost much less this way."))
+        .clicked()
+    {
+        app.act(craft_anything_ai::rebuild::tools::FRESH_CONVERSATION_TOOL, serde_json::json!({"project": ws.root}), tr("Start a new builder conversation"));
+    }
 }
 
 /// How to see what was made: open the built site, or start the built program.
@@ -2250,6 +2350,11 @@ fn size_mark(item: &FeedItem) -> Option<SizeMark> {
     Some((std::mem::discriminant(item), a, b))
 }
 
+/// The line left by asking for a new builder conversation: nothing has run since what's above it.
+fn is_fresh_conversation_note(item: &FeedItem) -> bool {
+    matches!(item, FeedItem::Step { text, .. } if text == craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE)
+}
+
 /// Whether items out of view are needed this frame: a screen reader reads them, the keyboard may
 /// move into them or be in them, and a selection that loses an end is dropped.
 fn needs_whole_feed(ui: &Ui) -> bool {
@@ -2369,7 +2474,8 @@ fn draw_items(
                         {
                             app.open_log(l);
                         }
-                        let last = i + 1 == items.len();
+                        // Asking for a new conversation (#2436) adds a line, and the build still failed.
+                        let last = items[i + 1..].iter().all(is_fresh_conversation_note);
                         // A pause or a stop part-way gets the Continue card below instead.
                         if last && !app.running() && !can_continue(app, ws) {
                             ui.add_space(theme::space::SM);
@@ -3223,8 +3329,8 @@ impl CraftApp {
     fn resume_with_notes(&mut self, message: Option<String>, shown: Option<String>, pictures: Vec<PathBuf>, carried_notes: Vec<rebuild::notes::Carried>) {
         let Some(ws) = self.workspace.clone() else { return };
         let ws = Workspace::open(&ws.root).unwrap_or(ws);
-        let Some(backend) = self.builder_backend(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
-        let opts = RunOptions { carried_notes, ..self.run_options(Some(backend), message, shown, pictures) };
+        let Some(backend) = self.build_with(ws.manifest.builder.as_deref()) else { return self.need_builder(false) };
+        let opts = RunOptions { carried_notes, ..self.run_options(backend, message, shown, pictures) };
         self.start_run_with(ws, opts);
     }
 }
@@ -3304,6 +3410,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn asking_for_a_new_conversation_leaves_progress_where_the_build_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "Alpha", "A notes app", TargetRef::None).unwrap();
+        ws.set_status(Status::Checking, "Checking…").unwrap();
+        let mut app = app_with_runs(&rebuild::StandIns::new());
+        let note = craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE;
+        app.state.feed = vec![FeedItem::Step { step: Step::Check, text: "Checking…".into() }, FeedItem::Step { step: Step::Build, text: note.into() }];
+        assert_eq!(current_step(&app, &ws), Some((Step::Check, false)));
+    }
+
     /// #3096: a follow-up to a project whose last build was Ready shows the run that is going: its
     /// status, its stage and its plan, not the Ready, all-done stages and "Stopped here" the last
     /// run left.
@@ -3364,7 +3481,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "Make notes", TargetRef::None).unwrap();
         let app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         let mut initialized = false;
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(SIDE_W, 600.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if initialized {
                     // As wide as the panel is inside its margins. Compared with that number: egui
@@ -3410,7 +3527,7 @@ mod tests {
         let job = app.limit_jobs[COMMAND_LIMIT_TOOL];
         let shown = ws.clone();
         let mut initialized = false;
-        let mut h = egui_kittest::Harness::builder().build_ui_state(
+        let mut h = crate::test_harness::builder().build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if initialized {
                     limits_card(app, ui, &shown);
@@ -3537,7 +3654,7 @@ mod tests {
                 }
                 starter(hub, ws, opts)
             }));
-            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, feed::for_display(&ws));
+            app.created(ws.clone(), "Add search".into(), Some("Agent".into()), None, true, feed::for_display(&ws));
             let old_job = app.conversation_jobs.reading.as_ref().unwrap().job.unwrap();
             let old_read = wait_for_job(&mut app, old_job);
             // Exercise the locale-refresh route without changing the process-wide catalog
@@ -3880,7 +3997,7 @@ mod tests {
                 let other = Workspace::create(d.path(), "Beta", "Make Beta", TargetRef::None).unwrap();
                 app.runs.start(&app.hub, other, RunOptions::default()).unwrap();
             }
-            app.created(ws.clone(), "Add search".into(), "Agent".into(), None, true, stale);
+            app.created(ws.clone(), "Add search".into(), Some("Agent".into()), None, true, stale);
             settle_conversation(&mut app);
             assert!(
                 app.state.feed.iter().any(|item| matches!(item, FeedItem::Ask { request, answer: Some(answer), .. }
@@ -5094,7 +5211,7 @@ mod tests {
         let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
         let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
         assert!(app.projects.is_empty());
-        app.created(ws.clone(), "A notes app".into(), "test-backend".into(), None, false, Vec::new());
+        app.created(ws.clone(), "A notes app".into(), Some("test-backend".into()), None, false, Vec::new());
         assert!(!app.projects.is_empty(), "project is added to app.projects immediately");
         assert_eq!(app.projects[0].root, ws.root);
     }
@@ -5145,7 +5262,7 @@ mod tests {
         cfg.upsert(BackendEntry { config: local, options: Default::default() });
         app.hub.save_config(&cfg).unwrap();
         // "Off" isn't a backend: the attached project must use the builder it saved instead.
-        app.created(ws.clone(), "add a jump".into(), "Off".into(), None, true, feed::for_display(&ws));
+        app.created(ws.clone(), "add a jump".into(), Some("Off".into()), None, true, feed::for_display(&ws));
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "earlier message")), "the saved feed is kept: {:?}", app.state.feed);
         assert!(app.state.feed.iter().any(|i| matches!(i, FeedItem::User(u) if u.text() == "add a jump")), "the new request is appended: {:?}", app.state.feed);
         let saved_feed = craft_anything_ai::rebuild::feed::load(&ws);
@@ -5161,6 +5278,93 @@ mod tests {
         assert!(saved.generate_assets, "the saved asset setting is kept");
         assert_eq!(saved.stack, "Godot", "the saved stack is kept");
         app.runs.stop_all();
+    }
+
+    /// Choosing which local server answers opens ports, so the click returns before the run starts.
+    #[test]
+    fn an_unnamed_local_builder_is_chosen_off_the_window_thread() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let local = craft_anything_ai::BackendConfig {
+            name: "Lemonade".into(),
+            kind: craft_anything_ai::BackendKind::OpenaiCompatible,
+            model: "qwen".into(),
+            base_url: Some(format!("http://{}/v1", answering.local_addr().unwrap())),
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![local.clone()];
+        let mut cfg = craft_anything_ai::AiConfig { local_first: true, ..Default::default() };
+        cfg.upsert(craft_anything_ai::BackendEntry { config: local, options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+        let seen = std::sync::Arc::new(craft_anything_platform::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+        let mut inner = craft_anything_ai::rebuild::StandIns::new().starter();
+        app.runs = craft_anything_ai::rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            *seen_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = opts.backend.clone();
+            inner(hub, ws, opts)
+        }));
+        app.workspace = Some(ws.clone());
+        app.continue_build();
+        assert_eq!(app.pending_builder.len(), 1, "the choice is still running when the click returns");
+        assert!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none(), "the run has not started on the window thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pending_builder.len() == 1 && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pending_builder.is_empty(), "the window read the worker's choice");
+        assert_eq!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_deref(), Some("Lemonade"));
+        assert!(app.runs.is_running(&ws.root));
+    }
+
+    /// When no local server answers, the worker's choice is an error that names the servers it
+    /// tried, and no run starts with a server that did not answer.
+    #[test]
+    fn an_unnamed_local_builder_that_does_not_answer_is_reported_and_nothing_starts() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let d = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let local = craft_anything_ai::BackendConfig {
+            name: "Lemonade".into(),
+            kind: craft_anything_ai::BackendKind::OpenaiCompatible,
+            model: "qwen".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            ssh_host: None,
+            enabled: true,
+        };
+        app.backends = vec![local.clone()];
+        let mut cfg = craft_anything_ai::AiConfig { local_first: true, ..Default::default() };
+        cfg.upsert(craft_anything_ai::BackendEntry { config: local, options: Default::default() });
+        app.hub.save_config(&cfg).unwrap();
+        let seen = std::sync::Arc::new(craft_anything_platform::sync::Mutex::new(None));
+        let seen_in = seen.clone();
+        let mut inner = craft_anything_ai::rebuild::StandIns::new().starter();
+        app.runs = craft_anything_ai::rebuild::RunSet::new(1).with_starter(Box::new(move |hub, ws, opts| {
+            *seen_in.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = opts.backend.clone();
+            inner(hub, ws, opts)
+        }));
+        app.workspace = Some(ws.clone());
+        app.continue_build();
+        assert_eq!(app.pending_builder.len(), 1, "the choice is still running when the click returns");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.pending_builder.len() == 1 && std::time::Instant::now() < deadline {
+            app.take_finished_jobs();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pending_builder.is_empty(), "the window read the worker's choice");
+        assert!(seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none(), "no run started");
+        assert!(!app.runs.is_running(&ws.root));
+        assert!(
+            app.state.feed.iter().any(|i| matches!(i, FeedItem::Error { message, .. } if message.contains("none of these answered: Lemonade"))),
+            "{:?}",
+            app.state.feed
+        );
     }
 }
 

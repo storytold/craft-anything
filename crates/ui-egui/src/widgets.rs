@@ -182,6 +182,19 @@ pub fn menu_item(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Respon
     menu_item_layout(ui, selected, text.into(), false)
 }
 
+/// A row that picks one of a list's choices: a [`menu_item`] that assistive technology reads as an
+/// option of a list box, with its selected state, rather than as a button with a toggle state.
+/// Only the node changes; the row still clicks and paints as a `menu_item` does.
+pub fn list_option(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
+    let resp = menu_item(ui, selected, text);
+    resp.ctx.accesskit_node_builder(resp.id, |b| {
+        b.set_role(egui::accesskit::Role::ListBoxOption);
+        b.clear_toggled();
+        b.set_selected(selected);
+    });
+    resp
+}
+
 /// A dropdown row bounded to the list's width. Keep the full accessible name when its
 /// painted label needs an ellipsis (for example, a server's long model identifier).
 pub fn menu_item_truncated(ui: &mut Ui, selected: bool, text: impl Into<String>) -> Response {
@@ -1167,7 +1180,7 @@ mod tests {
     #[test]
     fn a_right_click_on_a_text_box_offers_paste() {
         use egui_kittest::kittest::Queryable;
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
             |ui, text: &mut String| {
                 ui.label("Not a box");
                 ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("key")).hint_text("Key"));
@@ -1209,7 +1222,7 @@ mod tests {
             let t = Tokens::for_kind(kind);
             for surface in [t.canvas, t.card, t.chrome, t.raised] {
                 let mut first = true;
-                let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 300.0)).build_ui_state(
+                let mut h = crate::test_harness::builder().with_size(Vec2::new(400.0, 300.0)).build_ui_state(
                     |ui, (text, prompt): &mut (String, String)| {
                         if std::mem::take(&mut first) {
                             theme::install_fonts(ui.ctx());
@@ -1306,7 +1319,7 @@ mod tests {
     #[test]
     fn the_text_box_menu_copies_the_selection_and_never_a_password() {
         use egui_kittest::kittest::Queryable;
-        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(400.0, 300.0)).build_ui_state(
             |ui, (text, secret): &mut (String, String)| {
                 ui.add(egui::TextEdit::singleline(text).id(egui::Id::unique("text")).hint_text("Text"));
                 ui.add(egui::TextEdit::singleline(secret).id(egui::Id::unique("secret")).hint_text("Secret").password(true));
@@ -1456,9 +1469,9 @@ mod tests {
     /// under it, the way `stat_row`'s value does.
     #[test]
     fn the_works_clock_never_paints_over_the_words() {
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         let began = std::time::Instant::now() - Duration::from_secs(42);
-        let mut h = Harness::new_ui_state(
+        let mut h = crate::test_harness::builder().build_ui_state(
             move |ui, first: &mut bool| {
                 crate::theme::install_fonts(ui.ctx());
                 // Installed fonts become active at the next pass, and the card's title is set in

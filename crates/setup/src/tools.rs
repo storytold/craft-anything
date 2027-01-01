@@ -202,8 +202,8 @@ mod tests {
     }
 
     /// The command to register, so the tests need no built CLI.
-    fn command() -> Vec<String> {
-        vec!["/opt/new/craft-anything-cli".into(), "mcp".into()]
+    fn command(host: &Host) -> Vec<String> {
+        crate::clients::mcp_command("/opt/new/craft-anything-cli".into(), &host.home)
     }
 
     fn hermes_entry(host: &Host) -> bool {
@@ -217,17 +217,17 @@ mod tests {
     fn setup_apply_leaves_no_entry_for_an_acp_only_hermes_profile() {
         let only_hermes = SetupParams { clients: vec!["hermes".into()], all_detected: false, skill: false };
         let (_dir, host) = hermes_home();
-        let report = apply_on(&host, &hermes_ais(&[("Live", false)]), command(), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", false)]), command(&host), &only_hermes).unwrap();
         assert!(hermes_entry(&host), "a one-shot AI keeps the entry: {report}");
 
-        let report = apply_on(&host, &hermes_ais(&[("Live", true)]), command(), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", true)]), command(&host), &only_hermes).unwrap();
         assert_eq!(report["status"], "configured", "{report}");
         assert!(!hermes_entry(&host), "ACP sessions get the server from Craft: {report}");
         let cfg = std::fs::read_to_string(host.home.join(".hermes/config.yaml")).unwrap();
         assert!(cfg.contains("other-server"), "{cfg}");
 
         let (_dir, host) = hermes_home();
-        let report = apply_on(&host, &hermes_ais(&[("Live", true), ("Batch", false)]), command(), &only_hermes).unwrap();
+        let report = apply_on(&host, &hermes_ais(&[("Live", true), ("Batch", false)]), command(&host), &only_hermes).unwrap();
         assert!(hermes_entry(&host), "{report}");
         let note = report["notes"].as_array().and_then(|n| n.first()).and_then(Value::as_str).unwrap_or_default();
         assert!(note.contains("\"Live\"") && note.contains("\"Batch\""), "{report}");

@@ -237,6 +237,60 @@ pub struct BackendConfig {
     pub enabled: bool,
 }
 
+/// `err` for a change that failed, with what happened when the earlier key was put back too: when
+/// that failed as well, its message and what to do about it are added, so the person knows which key
+/// is in use and what to fix.
+fn with_put_back(mut err: ToolError, put_back: Result<(), ToolError>) -> ToolError {
+    if let Err(restore) = put_back {
+        err.message = format!("{} Putting the earlier key back failed too: {}", err.message, restore.message);
+        let remediation: Vec<String> = [err.remediation.take(), restore.remediation].into_iter().flatten().collect();
+        err.remediation = (!remediation.is_empty()).then(|| remediation.join(" "));
+    }
+    err
+}
+
+/// The refusal for a key that has no program to be bound to (see [`keys::key_destination`]). Nothing
+/// is saved for it.
+fn no_key_program(name: &str) -> ToolError {
+    ToolError::invalid(format!("The key for {name} can't be saved: its program isn't on this computer, or it's given as a relative path."))
+        .with_remediation("Install the agent, or set its program to the full path of its executable, then add the backend again.")
+}
+
+/// What Settings and the CLI say about an API backend's saved key. `NeedsReentry`: a key is
+/// saved, but not for this backend's destination (saved before destinations were recorded, or
+/// for another address), so no request sends it until it is entered again. `Unreadable`: whether
+/// a key is saved couldn't be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKeyState {
+    Saved,
+    NeedsReentry,
+    Unreadable,
+    Absent,
+}
+
+/// The refusal for a change that would destroy or replace a saved key whose earlier record
+/// couldn't be read (`keys::Prior::Unknown`): if the configuration save after it then failed,
+/// the earlier key could not be put back. Refusing first changes nothing, so unlocking the
+/// keychain (or fixing the key file) and trying again recovers.
+fn refuse_unknown_prior(name: &str, previous: &keys::Prior, job: &str) -> Result<(), ToolError> {
+    if *previous != keys::Prior::Unknown {
+        return Ok(());
+    }
+    Err(ToolError::new(ErrorCode::NoPermission, format!("The saved key for {name} couldn't be read, so {job} was refused and nothing was changed."))
+        .with_remediation("Unlock the system keychain, or fix the key file, then try again."))
+}
+
+/// How long a backend key or configuration change waits for another Craft Anything process making
+/// one of its own (see [`AiHub::lock_backend_edits`]).
+const BACKEND_EDIT_WAIT: Duration = Duration::from_secs(30);
+
+/// The locks a backend's key or configuration change holds until it's done: this hub's, then the
+/// lock file shared with other processes. Fields drop in order, so the file lock is released first.
+struct BackendEdit<'a> {
+    _file: craft_anything_platform::fs::HeldLock,
+    _hub: craft_anything_platform::sync::MutexGuard<'a, ()>,
+}
+
 fn yes() -> bool {
     true
 }
@@ -269,8 +323,17 @@ fn kind_env_key(kind: BackendKind, base: Option<&str>) -> Option<String> {
 
 /// [`kind_env_key`] with the environment passed in, so tests need no process state.
 fn kind_env_key_with(kind: BackendKind, base: Option<&str>, get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    // The hosted OpenAI-style services get theirs by address (`providers::env_key`); this kind isn't one.
-    let own = |b: &str| kind == BackendKind::Anthropic && anthropic::is_anthropic_api(b);
+    // A service's own address typed in full is still its own: https, on the same host as the default.
+    let own = |b: &str| {
+        let official = match kind {
+            BackendKind::Anthropic => return anthropic::is_anthropic_api(b),
+            BackendKind::Openai => openai::OPENAI_BASE,
+            BackendKind::Openrouter => openai::OPENROUTER_BASE,
+            BackendKind::Gemini => openai::GEMINI_BASE,
+            _ => return false,
+        };
+        openai::https_host_path(b).zip(openai::https_host_path(official)).is_some_and(|((host, _), (expected, _))| host.eq_ignore_ascii_case(expected))
+    };
     if base.is_some_and(|b| !b.trim().is_empty() && !own(b)) {
         return None;
     }
@@ -418,6 +481,90 @@ pub fn default_builder<'a>(backends: &'a [BackendConfig], chosen: Option<&str>) 
         .or_else(|| on().find(|b| b.kind != BackendKind::AgentCli))
 }
 
+/// Host, port and URL path of an OpenAI-compatible `base_url`, as [`AiHub::build_model`] forwards
+/// them through ssh. An empty address is the local default (Ollama on port 11434).
+struct OpenAiRemote {
+    host: String,
+    port: u16,
+    path: String,
+}
+
+/// A blank address is the local default, the same one [`openai_remote`] and [`AiHub::build_model`] use.
+fn local_openai_url(base_url: Option<&str>) -> &str {
+    match base_url.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) => url,
+        None => "http://127.0.0.1:11434/v1",
+    }
+}
+
+fn openai_remote(base_url: Option<&str>) -> Result<OpenAiRemote, ToolError> {
+    let b = local_openai_url(base_url);
+    let after = b.split("://").nth(1).unwrap_or(b);
+    let hostport = after.split('/').next().unwrap_or_default();
+    let path = after.get(hostport.len()..).unwrap_or("/v1");
+    let (host, port_text) = hostport.rsplit_once(':').unwrap_or((hostport, "80"));
+    let port = port_text.parse().map_err(|_| ToolError::invalid(format!("Bad port in {b}")))?;
+    Ok(OpenAiRemote { host: host.to_string(), port, path: path.to_string() })
+}
+
+/// A local OpenAI-compatible server is probed on this computer. One reached through `ssh_host`
+/// is probed through the same tunnel [`AiHub::build_model`] opens, not at `base_url` here.
+fn openai_reachable(ssh_host: Option<&str>, base_url: Option<&str>, mut probe_tunnel: impl FnMut(&str, &str, u16) -> bool) -> bool {
+    if let Some(host) = ssh_host.map(str::trim).filter(|h| !h.is_empty()) {
+        return openai_remote(base_url).is_ok_and(|remote| probe_tunnel(host, &remote.host, remote.port));
+    }
+    detect::port_open(local_openai_url(base_url), Duration::from_millis(500))
+}
+
+fn probe_tunneled_openai(ssh_host: &str, remote_host: &str, remote_port: u16) -> bool {
+    match ssh::open_tunnel(ssh_host, remote_host, remote_port) {
+        Ok(tunnel) => forwarded_service_answers(tunnel.local_port),
+        Err(_) => false,
+    }
+}
+
+/// The ssh forward accepts as soon as `ssh` is listening. A byte back means the server on the far
+/// side answered; a refusal or a timeout does not.
+fn forwarded_service_answers(port: u16) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    if stream.write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 1];
+    matches!(stream.read(&mut buf), Ok(1))
+}
+
+/// Whether a backend can start right now, without sending it anything: a local server's port
+/// answers, an agent app's program is found, a cloud API is switched on. Used to pick the first
+/// working builder from the fallback chain.
+pub fn backend_reachable(b: &BackendEntry) -> bool {
+    if !b.config.enabled {
+        return false;
+    }
+    match b.config.kind {
+        BackendKind::OpenaiCompatible => openai_reachable(b.config.ssh_host.as_deref(), b.config.base_url.as_deref(), probe_tunneled_openai),
+        BackendKind::AgentCli => {
+            if b.config.ssh_host.as_deref().is_some_and(|h| !h.trim().is_empty()) {
+                return true;
+            }
+            cli_agents::program_of(&b.config, &b.options).is_ok_and(|p| {
+                let path = std::path::Path::new(&p);
+                if path.components().count() > 1 {
+                    path.is_file()
+                } else {
+                    !craft_anything_platform::which::which_in(&p, craft_anything_platform::which::search_path()).is_empty()
+                }
+            })
+        }
+        _ => true,
+    }
+}
+
 /// Whether `name` is a saved AI that is switched on. One saved but switched off is not set up:
 /// it's offered again when found, so it can be turned on (#423).
 pub fn is_on(backends: &[BackendConfig], name: &str) -> bool {
@@ -447,6 +594,10 @@ pub struct Detected {
     pub suggestion: BackendConfig,
     /// Plain words: "Found Ollama running with 3 models", "Found ANTHROPIC_API_KEY".
     pub reason: String,
+    /// The parts of [`Self::reason`] when it has a known form, so a UI can translate it without
+    /// parsing the English sentence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_parts: Option<detect::DetectReason>,
     /// True when a key is still needed before it works.
     pub needs_key: bool,
 }
@@ -551,6 +702,11 @@ pub trait Conversation: Send {
     /// A saved session to continue later, for agents that have one (agent CLIs).
     fn session_id(&self) -> Option<String> {
         None
+    }
+    /// This conversation is saved where a later one can continue it: an agent's session, or our
+    /// own loop's transcript once the model has answered.
+    fn can_be_continued(&self) -> bool {
+        self.session_id().is_some()
     }
     /// The saved session the last message was to continue isn't on this computer (the project
     /// was started on another one, or in another folder): that message did nothing, and the next
@@ -658,6 +814,18 @@ impl AiHub {
         AiHub { engine, settings_path: None, keys: KeyStore::system(), backend_edits: Mutex::new(()) }
     }
 
+    /// A hub for `session`, over `engine`: its settings file and keys follow the session, so a
+    /// session kept apart from this computer's setup uses its own config folder and key file
+    /// instead of the person's (see [`KeyStore::for_session`]).
+    pub fn for_session(engine: Arc<Engine>, session: &craft_anything_engine::Session) -> Self {
+        AiHub {
+            engine,
+            settings_path: session.own_config_dir().map(|dir| dir.join("config.toml")),
+            keys: KeyStore::for_session(session),
+            backend_edits: Mutex::new(()),
+        }
+    }
+
     /// A hub with explicit settings file and key store (tests, portable installs).
     pub fn with_stores(engine: Arc<Engine>, settings_path: PathBuf, keys: KeyStore) -> Self {
         AiHub { engine, settings_path: Some(settings_path), keys, backend_edits: Mutex::new(()) }
@@ -673,11 +841,66 @@ impl AiHub {
         };
         let engine = self.engine.for_a_run(busy);
         engine.session().deep_for_run = Some(deep);
+        // The run's own key store, for tools that rebuild a hub from the session (the asset-key
+        // tools): the session's config folder alone doesn't say whether its keys are the
+        // person's (keychain included) or an isolated session's file, and guessing file-only
+        // would hide and fail to remove keychain keys.
+        engine.session().ext.insert(Arc::new(self.keys.clone()));
         AiHub { engine, settings_path: self.settings_path.clone(), keys: self.keys.clone(), backend_edits: Mutex::new(()) }
     }
 
     fn settings_path(&self) -> PathBuf {
         self.settings_path.clone().unwrap_or_else(Settings::path)
+    }
+
+    /// The lock file every Craft Anything process holds while it changes this settings file's backend
+    /// keys or configuration: `<settings file name>.backend-edits.lock`, beside the settings file.
+    fn backend_edits_lock_path(&self) -> PathBuf {
+        let path = self.settings_path();
+        let mut name = path.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
+        name.push(".backend-edits.lock");
+        path.with_file_name(name)
+    }
+
+    /// Takes the locks for one backend key or configuration change, saying `job` to the tracker: this
+    /// hub's mutex, then the lock file shared with other processes (waited for at most
+    /// [`BACKEND_EDIT_WAIT`]). Every change takes them in this order, and nothing called while they
+    /// are held takes them again, since a second handle on the file would wait for the first.
+    fn lock_backend_edits(&self, job: &'static str, cancel: Option<&CancelToken>) -> Result<BackendEdit<'_>, ToolError> {
+        let hub = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        hub.label(job);
+        let path = self.backend_edits_lock_path();
+        // A missing folder is made private, as the settings file's is (see `Settings::save_to`).
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+            std::fs::create_dir_all(dir).map_err(|e| ToolError::io(dir.display(), e))?;
+            craft_anything_platform::fs::set_private_dir(dir)?;
+        }
+        let file = craft_anything_platform::fs::lock_exclusive(&path, BACKEND_EDIT_WAIT, cancel)?;
+        Ok(BackendEdit { _file: file, _hub: hub })
+    }
+
+    /// Forgets the key saved under `name` when it isn't for `destination` (`None`: there is no program
+    /// for it to be bound to), or when the backend's destination `moved`. Returns what was saved before
+    /// the forget, which a failed save of the configuration puts back; `None` when nothing was
+    /// forgotten. A key that couldn't be read is left alone unless the destination moved, since it may
+    /// be for the same place.
+    fn forget_stale_key(&self, name: &str, moved: bool, destination: Option<&str>) -> Result<Option<keys::Prior>, ToolError> {
+        let previous = self.keys.prior(name);
+        let orphaned = matches!(&previous, keys::Prior::Saved(saved) if saved.destination.as_deref() != destination);
+        if !moved && !orphaned {
+            return Ok(None);
+        }
+        // Nothing saved is nothing to forget. A record that couldn't be read is never deleted
+        // here: the configuration save after the delete could fail, and then the key that was
+        // there could not be put back.
+        if previous == keys::Prior::Absent {
+            return Ok(None);
+        }
+        refuse_unknown_prior(name, &previous, "forgetting its saved key")?;
+        if let Err(e) = self.keys.delete(name) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
+        }
+        Ok(Some(previous))
     }
 
     /// Where a failed model turn writes its log: `logs/` beside the settings file, as an agent
@@ -911,14 +1134,80 @@ impl AiHub {
         // completed even if the job is cancelled meanwhile: a key and its configuration go
         // together, never one without the other.
         cancel.check()?;
+        // Held from the read of the config and the earlier key through the save and any rollback, so
+        // a concurrent key change (set_backend_key, remove_backend) can't land in between and be
+        // overwritten by the rollback. The SSH check above runs before this, so a slow host never
+        // holds up key edits. Nothing called below takes these locks again.
+        let _edit = self.lock_backend_edits("Adding a backend", Some(cancel))?;
         let mut cfg = self.config_to_change()?;
         cancel.check()?;
-        if let Some(k) = key.filter(|k| !k.trim().is_empty()) {
-            self.keys.set(&entry.config.name, k.trim())?;
-        }
+        // The key is saved for the executable this backend runs, and what it replaces is kept so a
+        // failed config save puts it back: the config and the key then still agree.
+        let name = entry.config.name.clone();
+        let destination = keys::key_destination(&entry);
+        let replaced = match key.filter(|k| !k.trim().is_empty()) {
+            Some(k) => {
+                // Nothing is written for a program that isn't here: a key bound to no executable
+                // could never be handed out.
+                let Some(bound) = destination.as_deref() else {
+                    return Err(no_key_program(&name));
+                };
+                let k = k.trim();
+                let previous = self.keys.prior(&name);
+                refuse_unknown_prior(&name, &previous, "replacing its saved key")?;
+                if let Err(e) = self.keys.set_for(&name, k, bound) {
+                    return Err(with_put_back(e, self.keys.put_back(&name, previous)));
+                }
+                // A legacy bare keychain entry can still win over the fallback file, and then the
+                // key saved here is not the one this backend reads. Checked before the config is
+                // saved, so a backend is never added with no usable key.
+                if self.keys.get_for(&name, bound).as_deref() != Some(k) {
+                    let rollback = match self.keys.restore(&name, previous) {
+                        Ok(()) => String::new(),
+                        Err(e) => format!(" Putting the earlier key back failed too: {}", e.message),
+                    };
+                    return Err(ToolError::new(
+                        ErrorCode::NoPermission,
+                        format!("The key for {name} wasn't used: the system keychain still has an older one.{rollback}"),
+                    )
+                    .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then add the backend again."));
+                }
+                Some(previous)
+            }
+            None => {
+                // No new key: a stored key for another destination is forgotten, not left behind.
+                // Left, it would come back into use if the backend were changed back, and under
+                // an agent backend there is no forget-key path for it at all. A replacement that
+                // keeps the destination (a model change, say) keeps its key; a stored key already
+                // bound to this destination stays too. What was there is kept for the rollback
+                // below, as with a new key. A delete that can't be confirmed fails the add before
+                // the config changes, so it can be tried again.
+                // An API backend's key is read only when its destination moved, or there is no
+                // backend yet and a key left under this name may be for somewhere else. A coding
+                // agent's is always read: its key is bound to an executable, which can move without
+                // the configured text changing (a symlink retargeted, say).
+                let moved = cfg.get(&name).map(|old| keys::key_destination(old) != destination);
+                if moved == Some(false) && entry.config.kind != BackendKind::AgentCli {
+                    None
+                } else {
+                    self.forget_stale_key(&name, moved == Some(true), destination.as_deref())?
+                }
+            }
+        };
         cfg.upsert(entry);
         give_session_id(&mut cfg);
-        self.save_config(&cfg)
+        if let Err(e) = self.save_config(&cfg) {
+            // Whatever key change was made is put back, so the config and the key still agree.
+            let put_back = match replaced {
+                Some(previous) => self.keys.restore(&name, previous),
+                None => Ok(()),
+            };
+            if let Err(restore) = &put_back {
+                log::warn!("couldn't put back the earlier key for {name}: {}", restore.message);
+            }
+            return Err(with_put_back(e, put_back));
+        }
+        Ok(())
     }
 
     /// Makes this installation's OpenCode Go session id and saves it, when a Go backend is set up
@@ -949,6 +1238,7 @@ impl AiHub {
     /// usual install folders). Returns false when there was no such backend.
     pub fn set_command(&self, name: &str, command: Option<&str>) -> Result<bool, ToolError> {
         let command = command.map(str::trim).filter(|c| !c.is_empty());
+        let _edit = self.lock_backend_edits("Changing an agent's program", None)?;
         let mut cfg = self.config_to_change()?;
         let Some(b) = cfg.backends.iter_mut().find(|b| b.config.name == name) else { return Ok(false) };
         // A folder can't be started, and on a Mac an app is one (#467: the file picker returned
@@ -961,8 +1251,28 @@ impl AiHub {
             return Err(ToolError::invalid(format!("{c} is a folder, so it can't be the agent's program. On a Mac an app is a folder."))
                 .with_remediation("Pick the agent's command-line program instead, such as `agy`, or clear the program to use the usual one."));
         }
+        let before = b.clone();
         b.options.command = command.map(str::to_string);
-        self.save_config(&cfg)?;
+        let after = b.clone();
+        // A coding agent's key is bound to the executable it runs (see [`keys::key_destination`]), so
+        // a program that is another executable forgets the key, before the config is saved. The
+        // program is the same file when only its spelling changed, and then the key stays. An API
+        // backend has no program, so its key is never read here.
+        let replaced = if after.config.kind == BackendKind::AgentCli {
+            let destination = keys::key_destination(&after);
+            let moved = keys::key_destination(&before) != destination;
+            self.forget_stale_key(name, moved, destination.as_deref())?
+        } else {
+            None
+        };
+        if let Err(e) = self.save_config(&cfg) {
+            // The key is put back with the program it was saved for, so the two still agree.
+            let put_back = match replaced {
+                Some(previous) => self.keys.restore(name, previous),
+                None => Ok(()),
+            };
+            return Err(with_put_back(e, put_back));
+        }
         Ok(true)
     }
 
@@ -1183,18 +1493,23 @@ impl AiHub {
 
     /// Remove a backend and its stored key. Returns false when there was no such backend.
     pub fn remove_backend(&self, name: &str) -> Result<bool, ToolError> {
-        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        edit.label("Backend key or removal");
+        let _edit = self.lock_backend_edits("Backend key or removal", None)?;
         if self.config_to_change()?.get(name).is_none() {
             return Ok(false);
         }
         // The key first: if it can't be removed the backend stays, so this can be tried again. The
-        // settings are read after it, because the keychain can take seconds and they may change.
-        self.keys.delete(name)?;
-        let mut cfg = self.config_to_change()?;
+        // settings are read after it, because the keychain can take seconds and they may change. What
+        // was saved is kept, so that a failure after the delete puts the key back and the backend
+        // still works with it.
+        let previous = self.keys.prior(name);
+        refuse_unknown_prior(name, &previous, "removing it and its saved key")?;
+        if let Err(e) = self.keys.delete(name) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
+        }
+        let mut cfg = self.config_to_change().map_err(|e| with_put_back(e, self.keys.put_back(name, previous.clone())))?;
         let removed = cfg.remove(name);
-        if removed {
-            self.save_config(&cfg)?;
+        if removed && let Err(e) = self.save_config(&cfg) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
         }
         Ok(removed)
     }
@@ -1232,23 +1547,37 @@ impl AiHub {
             if b.config.kind == BackendKind::OpenaiCompatible {
                 // A local server holds no key; a hosted one is only ready once its key is somewhere.
                 if openai::is_opencode_go(base) || providers::of_base(base).is_some() {
-                    return self.keys.resolve(name, b.config.kind).is_some() || go_env_key(base).is_some() || providers::env_key(base).is_some();
+                    return self.keys.resolve_for(name, b).is_some() || go_env_key(base).is_some() || providers::env_key(base).is_some();
                 }
                 return true;
             }
-            !b.config.kind.needs_key() || self.keys.resolve(name, b.config.kind).is_some()
+            !b.config.kind.needs_key() || self.keys.resolve_for(name, b).is_some()
         })
     }
 
-    /// Which backends have a key saved in the app, rather than only in the environment. The
+    /// Each API backend's saved-key state in the app, rather than only in the environment. The
     /// keychain can be slow, so the app reads this on a worker.
-    pub fn stored_backend_keys(&self) -> std::collections::BTreeMap<String, bool> {
-        self.config()
-            .backends
-            .iter()
-            .filter(|b| b.config.kind != BackendKind::AgentCli)
-            .map(|b| (b.config.name.clone(), self.keys.get(&b.config.name).is_some()))
-            .collect()
+    pub fn stored_backend_keys(&self) -> std::collections::BTreeMap<String, BackendKeyState> {
+        self.config().backends.iter().filter(|b| b.config.kind != BackendKind::AgentCli).map(|b| (b.config.name.clone(), self.key_state(b))).collect()
+    }
+
+    /// One backend's saved-key state (see [`BackendKeyState`]).
+    fn key_state(&self, entry: &BackendEntry) -> BackendKeyState {
+        match self.keys.lookup_for(&entry.config.name, Some(&keys::destination_of(entry))) {
+            keys::KeyLookup::Usable(_) => BackendKeyState::Saved,
+            keys::KeyLookup::Held(keys::HeldKey::Unreadable) => BackendKeyState::Unreadable,
+            keys::KeyLookup::Held(_) => BackendKeyState::NeedsReentry,
+            keys::KeyLookup::Absent => BackendKeyState::Absent,
+        }
+    }
+
+    /// An API backend's saved-key state (see [`BackendKeyState`]); never the key.
+    pub fn backend_key_state(&self, name: &str) -> Result<BackendKeyState, ToolError> {
+        let entry = self.entry(name)?;
+        if entry.config.kind == BackendKind::AgentCli {
+            return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no saved key to report here."));
+        }
+        Ok(self.key_state(&entry))
     }
 
     /// Whether an API backend has a key saved in the app (not the environment); never the key.
@@ -1256,37 +1585,61 @@ impl AiHub {
         if self.entry(name)?.config.kind == BackendKind::AgentCli {
             return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no saved key to report here."));
         }
-        Ok(self.keys.get(name).is_some())
+        let destination = keys::destination_of(&self.entry(name)?);
+        Ok(self.keys.get_for(name, &destination).is_some())
     }
 
     /// Replace the key saved for an API backend (#1358). The backend and its options stay as they
     /// are; an older key in the system keychain must not keep winning, so the new one is read back.
     pub fn set_backend_key(&self, name: &str, key: &str) -> Result<(), ToolError> {
-        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        edit.label("Backend key or removal");
-        if self.entry(name)?.config.kind == BackendKind::AgentCli {
+        let _edit = self.lock_backend_edits("Backend key or removal", None)?;
+        let entry = self.entry(name)?;
+        if entry.config.kind == BackendKind::AgentCli {
             return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no key to save for it here."));
         }
         let key = key.trim();
         if key.is_empty() {
             return Err(ToolError::invalid("The key is empty."));
         }
-        self.keys.set(name, key)?;
+        let destination = keys::destination_of(&entry);
+        self.refuse_if_moved_elsewhere(name, &destination)?;
+        // What it replaces is kept, so a save or read-back that leaves the old key in use puts it back.
+        let previous = self.keys.prior(name);
+        refuse_unknown_prior(name, &previous, "replacing its saved key")?;
+        if let Err(e) = self.keys.set_for(name, key, &destination) {
+            return Err(with_put_back(e, self.keys.put_back(name, previous)));
+        }
         // A keychain that refused the write can leave the fallback file holding the new key while
         // the keychain still wins with the old one. Reading back makes that a loud failure; trying
         // again after unlocking the keychain is safe.
-        if self.keys.get(name).as_deref() != Some(key) {
-            return Err(ToolError::new(ErrorCode::NoPermission, format!("The new key for {name} wasn't used: the system keychain still has an older one."))
-                .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then save the key again."));
+        if self.keys.get_for(name, &destination).as_deref() != Some(key) {
+            let put_back = self.keys.restore(name, previous);
+            return Err(with_put_back(
+                ToolError::new(ErrorCode::NoPermission, format!("The new key for {name} wasn't used: the system keychain still has an older one."))
+                    .with_remediation("Unlock the keychain, or delete this AI's entry in your keychain app, then save the key again."),
+                put_back,
+            ));
         }
         Ok(())
+    }
+
+    /// Refuses a key edit for `name` when the settings file no longer names `destination` for it.
+    /// This process's copy of the settings can be behind a change another Craft Anything process
+    /// saved, and a key must not be bound to the old place when the backend now lives elsewhere.
+    /// Called under the backend-edit lock.
+    fn refuse_if_moved_elsewhere(&self, name: &str, destination: &str) -> Result<(), ToolError> {
+        let saved = AiConfig::from_settings(&Settings::load_from(&self.settings_path()));
+        if saved.get(name).is_some_and(|e| keys::destination_of(e) == destination) {
+            return Ok(());
+        }
+        Err(ToolError::new(ErrorCode::StaleRevision, format!("{name} was changed somewhere else, so its key wasn't saved."))
+            .with_remediation("Reload the AI settings, then enter the key again."))
     }
 
     /// Forget the key saved for an API backend, so the one in the environment is used again. The
     /// backend itself stays.
     pub fn remove_backend_key(&self, name: &str) -> Result<(), ToolError> {
-        let edit = self.backend_edits.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        edit.label("Backend key or removal");
+        let _edit = self.lock_backend_edits("Backend key or removal", None)?;
         if self.entry(name)?.config.kind == BackendKind::AgentCli {
             return Err(ToolError::invalid("A coding agent keeps its own sign-in; there is no saved key to forget here."));
         }
@@ -1327,25 +1680,71 @@ impl AiHub {
 
     /// The key for an API backend: one given outright wins, then the stored key, then the environment.
     /// An AI that isn't saved (`stored` false) never gets a stored key by its name: a form that reuses
-    /// a saved AI's name with another address would send that key there.
+    /// a saved AI's name with another address would send that key there. A saved key held back from
+    /// this destination, with no environment key to use instead, is refused here with the re-entry
+    /// message, so no request goes out without it and fails as if the key were rejected.
     fn key_for(&self, e: &BackendEntry, explicit: Option<String>, stored: bool) -> Result<String, ToolError> {
         let base = e.config.base_url.as_deref().unwrap_or("");
-        explicit
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .or_else(|| if stored { self.keys.resolve(&e.config.name, e.config.kind) } else { kind_env_key(e.config.kind, e.config.base_url.as_deref()) })
+        if let Some(k) = explicit.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+            return Ok(k);
+        }
+        let mut held = None;
+        if stored {
+            match self.keys.lookup_for(&e.config.name, Some(&keys::destination_of(e))) {
+                keys::KeyLookup::Usable(k) => return Ok(k),
+                keys::KeyLookup::Held(h) => held = Some(h),
+                keys::KeyLookup::Absent => {}
+            }
+        }
+        if let Some(k) = if stored { self.keys.env_key_for(e) } else { kind_env_key(e.config.kind, e.config.base_url.as_deref()) }
             .or_else(|| go_env_key(base).or_else(|| providers::env_key(base)))
-            .ok_or_else(|| {
-                let var = if openai::is_opencode_go(base) {
-                    "OPENCODEGO_API_KEY or OPENCODE_GO_API_KEY"
-                } else if e.config.kind == BackendKind::OpenaiCompatible {
-                    providers::of_base(base).map_or("an API key", |p| p.key_env)
-                } else {
-                    keys::env_var(e.config.kind).unwrap_or("an API key")
-                };
-                ToolError::new(ErrorCode::BadSettings, format!("{} has no API key.", e.config.name))
-                    .with_remediation(format!("Add the key in Settings → AI, or set {var}."))
-            })
+        {
+            return Ok(k);
+        }
+        if let Some(h) = held {
+            return Err(keys::held_key_error(&e.config.name, h, false));
+        }
+        let var = if openai::is_opencode_go(base) {
+            "OPENCODEGO_API_KEY or OPENCODE_GO_API_KEY"
+        } else if e.config.kind == BackendKind::OpenaiCompatible {
+            providers::of_base(base).map_or("an API key", |p| p.key_env)
+        } else {
+            keys::env_var(e.config.kind).unwrap_or("an API key")
+        };
+        Err(ToolError::new(ErrorCode::BadSettings, format!("{} has no API key.", e.config.name))
+            .with_remediation(format!("Add the key in Settings → AI, or set {var}.")))
+    }
+
+    /// The key for an OpenAI-compatible backend, which may need none (a local server): one given
+    /// outright, else the stored key for this address, else the address's environment key. A saved
+    /// key held back from this address, with nothing else to use, refuses the request instead of
+    /// sending it without the key, so the server's 401 is never reported as the key being rejected.
+    fn compatible_key(&self, e: &BackendEntry, explicit: Option<String>, stored: bool, base: &str) -> Result<Option<String>, ToolError> {
+        if let Some(k) = explicit.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
+            return Ok(Some(k));
+        }
+        let mut held = None;
+        if stored {
+            match self.keys.lookup_for(&e.config.name, Some(&keys::destination_of(e))) {
+                keys::KeyLookup::Usable(k) => return Ok(Some(k)),
+                keys::KeyLookup::Held(h) => held = Some(h),
+                keys::KeyLookup::Absent => {}
+            }
+        }
+        if let Some(k) = go_env_key(base).or_else(|| providers::env_key(base)) {
+            return Ok(Some(k));
+        }
+        match held {
+            Some(h) => {
+                let mut err = keys::held_key_error(&e.config.name, h, false);
+                if h != keys::HeldKey::Unreadable {
+                    err.remediation =
+                        Some(format!("{} Or forget the saved key in Settings → AI if this server needs no key.", err.remediation.take().unwrap_or_default()));
+                }
+                Err(err)
+            }
+            None => Ok(None),
+        }
     }
 
     /// Build the model for an API backend (not agent CLIs).
@@ -1362,14 +1761,9 @@ impl AiHub {
         // Over ssh: forward a local port to the server as seen from the remote host.
         let tunneled_base = match (&c.ssh_host, c.kind) {
             (Some(host), BackendKind::OpenaiCompatible) if !host.trim().is_empty() => {
-                let b = base.unwrap_or("http://127.0.0.1:11434/v1");
-                let after = b.split("://").nth(1).unwrap_or(b);
-                let hostport = after.split('/').next().unwrap_or_default();
-                let path = after.get(hostport.len()..).unwrap_or("/v1");
-                let (rh, rp) = hostport.rsplit_once(':').unwrap_or((hostport, "80"));
-                let rp: u16 = rp.parse().map_err(|_| ToolError::invalid(format!("Bad port in {b}")))?;
-                let t = ssh::open_tunnel(host, rh, rp)?;
-                let url = format!("http://127.0.0.1:{}{path}", t.local_port);
+                let remote = openai_remote(base)?;
+                let t = ssh::open_tunnel(host, &remote.host, remote.port)?;
+                let url = format!("http://127.0.0.1:{}{}", t.local_port, remote.path);
                 tunnel = Some(t);
                 Some(url)
             }
@@ -1397,11 +1791,7 @@ impl AiHub {
             BackendKind::Gemini => with_limit(openai::OpenAi::gemini(base, self.key_for(e, explicit, stored)?, &c.model)),
             BackendKind::OpenaiCompatible => {
                 let base = base.unwrap_or("http://127.0.0.1:11434/v1");
-                let key = explicit
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty())
-                    .or_else(|| stored.then(|| self.keys.get(&c.name)).flatten())
-                    .or_else(|| go_env_key(base).or_else(|| providers::env_key(base)));
+                let key = self.compatible_key(e, explicit, stored, base)?;
                 let mut o = compatible_client(&c.name, base, key, &c.model, &self.session_id());
                 o.react = e.options.react_fallback.unwrap_or(false);
                 o.asks_window = true;
@@ -1486,22 +1876,15 @@ impl AiHub {
     /// A builder conversation on an API backend: our agent loop with the Build toolset (files and
     /// commands in the project) enabled from the start, and room for a long build. In Deep mode
     /// every toolset is enabled, so it can look inside the original with all of them.
-    /// `transcript`: where the conversation is kept, and resumed from when it's there in this
-    /// mode. `deep` is the run's mode, given by the caller: a tool that starts a build holds the
-    /// session (#1102). `notes`: the build's notes folder, read between tool steps. `spend_gate`:
-    /// the build's hold on its spending limit, for a builder billed to an API key (R5.3).
-    pub fn start_builder(
-        &self,
-        entry: &BackendEntry,
-        beginner: bool,
-        transcript: Option<PathBuf>,
-        deep: bool,
-        notes: Option<PathBuf>,
-        spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
-    ) -> Result<ApiConversation, ToolError> {
+    /// `cfg.transcript`: where the conversation is kept, and resumed from when it's there in this
+    /// mode (unless `cfg.fresh`). `cfg.deep` is the run's mode, given by the caller: a tool that
+    /// starts a build holds the session (#1102). `cfg.notes`: the build's notes folder, read
+    /// between tool steps. `cfg.spend_gate`: the build's hold on its spending limit, for a builder
+    /// billed to an API key (R5.3).
+    pub fn start_builder(&self, entry: &BackendEntry, cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
-        let toolsets = if deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
-        self.start_loop(entry, &toolsets, LoopConfig { beginner, transcript, deep, lean_for_local: true, notes, spend_gate, ..LoopConfig::default() })
+        let toolsets = if cfg.deep { self.engine.registry().toolsets() } else { vec![Toolset::Core, Toolset::Build] };
+        self.start_loop(entry, &toolsets, LoopConfig { lean_for_local: true, ..cfg })
     }
 
     /// Start the asset extractor: our agent loop with the Build tools and the game archive tools,
@@ -1568,7 +1951,7 @@ impl AiHub {
                     return Err(ToolError::unavailable("Listing models on a remote server isn't supported yet.").with_remediation("Type the model name."));
                 }
                 let b = base.unwrap_or("http://127.0.0.1:11434/v1");
-                let key = self.keys.get(&e.config.name).or_else(|| go_env_key(b).or_else(|| providers::env_key(b)));
+                let key = self.compatible_key(&e, None, true, b)?;
                 if openai::is_opencode_go(b) {
                     // The chat base ends in /openai/v1; the model list answers at /v1 instead.
                     return compatible_client(&e.config.name, &opencode_go_models_base(b), key, "", "").named(name).list_models(t);
@@ -1744,10 +2127,27 @@ impl AiHub {
         let (tx, rx) = std::sync::mpsc::channel();
         for (i, e) in entries.iter().enumerate() {
             let e = e.clone();
-            let key = self.keys.resolve(&e.config.name, e.config.kind);
+            let key = self.keys.resolve_for(&e.config.name, &e);
+            // A saved key held back from this destination, with no environment key to use instead,
+            // is the answer: probing without it would report the service's refusal as a bad key.
+            let base = e.config.base_url.as_deref().unwrap_or("");
+            let held = if e.config.kind != BackendKind::AgentCli && key.is_none() && go_env_key(base).is_none() && providers::env_key(base).is_none() {
+                match self.keys.lookup_for(&e.config.name, Some(&keys::destination_of(&e))) {
+                    keys::KeyLookup::Held(h) => {
+                        let err = keys::held_key_error(&e.config.name, h, false);
+                        Some(match err.remediation {
+                            Some(fix) => format!("{} {fix}", err.message),
+                            None => err.message,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let tx = tx.clone();
             let _ = std::thread::Builder::new().name("ai-reach".into()).spawn(move || {
-                let _ = tx.send((i, reach(&e, key)));
+                let _ = tx.send((i, reach(&e, key, held)));
             });
         }
         drop(tx);
@@ -1833,7 +2233,10 @@ fn req_owned(msgs: &[Msg]) -> TurnRequest<'_> {
     }
 }
 
-fn reach(e: &BackendEntry, key: Option<String>) -> Result<u64, String> {
+fn reach(e: &BackendEntry, key: Option<String>, held: Option<String>) -> Result<u64, String> {
+    if let Some(held) = held {
+        return Err(held);
+    }
     let start = Instant::now();
     let t = Duration::from_secs(8);
     let name = e.config.name.as_str();

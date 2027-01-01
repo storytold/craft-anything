@@ -42,6 +42,17 @@ pub struct RunSet {
     held: bool,
 }
 
+/// The builder this launch will use. One call per attempt: the run that starts receives it.
+fn chosen_builder(hub: &AiHub, ws: &Workspace, opts: &RunOptions) -> Result<crate::BackendEntry, ToolError> {
+    let cfg = hub.config();
+    builder_backend(&cfg, opts.backend.as_deref().or_else(|| super::project_builder(&cfg, ws)))
+}
+
+/// `opts` with the builder already chosen, so a later lookup does not pick again.
+fn with_builder(opts: RunOptions, name: &str) -> RunOptions {
+    RunOptions { backend: Some(name.to_string()), ..opts }
+}
+
 impl std::fmt::Debug for RunSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunSet").field("limit", &self.limit).field("running", &self.active()).field("queued", &self.queue.len()).finish()
@@ -93,16 +104,26 @@ impl RunSet {
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
         let saved = queued_request::restore(&ws, &mut opts)?;
+        // Resolved once. A later reachability change cannot make the check and startup disagree.
+        // No builder at all still reaches the starter when a place is free: that is where a real
+        // run reports the error, and a stand-in run does not need one.
+        let resolved = chosen_builder(hub, &ws, &opts);
         if !self.held && self.active() < self.limit && self.queue.is_empty() {
             let root = ws.root.clone();
-            let run = (self.starter)(hub, ws.clone(), opts)?;
+            let run_opts = match &resolved {
+                Ok(entry) => with_builder(opts, &entry.config.name),
+                Err(_) => opts,
+            };
+            let run = (self.starter)(hub, ws.clone(), run_opts)?;
             queued_request::finished(&ws, saved.as_ref());
             self.runs.insert(root, run);
             return Ok(Started::Running);
         }
-        // Fail now, not when its turn comes, when no coding agent is set up.
-        let cfg = hub.config();
-        builder_backend(&cfg, opts.backend.as_deref().or_else(|| super::project_builder(&cfg, &ws)))?;
+        // Fail now, not when its turn comes, when no coding agent is set up. The queued run keeps
+        // the builder chosen here, so its turn in `poll` (the window calls it every frame) names
+        // it and never checks which local server answers.
+        let entry = resolved?;
+        let opts = with_builder(opts, &entry.config.name);
         queued_request::save(&ws, &opts)?;
         ws.set_status(Status::Stopped, "Waiting for a build slot.")?;
         self.queue.push_back((ws, opts));
@@ -121,10 +142,23 @@ impl RunSet {
             // The project as it is now (its Builder may have been changed while it waited), the copy
             // `RebuildRun::start` reads too.
             let ws = Workspace::open(&ws.root).unwrap_or(ws);
+            // A queued run already names its builder (`start` chose it), so this does not probe.
+            let entry = match chosen_builder(hub, &ws, &opts) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    let root = ws.root.clone();
+                    let message = e.for_people();
+                    let mut keep = ws;
+                    let _ = keep.set_status(Status::NeedsYou, message.clone());
+                    out.push((root, RunEvent::Finished { ok: false, message, paused: false }));
+                    continue;
+                }
+            };
+            let pinned = with_builder(opts, &entry.config.name);
             let root = ws.root.clone();
             let mut keep = ws.clone();
-            let saved = queued_request::QueuedRequest::from_options(&opts);
-            let started = queued_request::validate(&ws).and_then(|()| (self.starter)(hub, ws, opts));
+            let saved = queued_request::QueuedRequest::from_options(&pinned);
+            let started = queued_request::validate(&ws).and_then(|()| (self.starter)(hub, ws, pinned));
             match started {
                 Ok(run) => {
                     queued_request::finished(&keep, saved.as_ref());
@@ -176,6 +210,17 @@ impl RunSet {
         self.is_running(root) || self.position(root).is_some()
     }
 
+    /// Have the project's next builder turn start a new conversation (#2436). Refused while it's
+    /// working or waiting: a running turn keeps its conversation, and a queued run was set up
+    /// from the project as it was.
+    pub fn start_fresh_conversation(&self, ws: &mut Workspace) -> Result<(), ToolError> {
+        if self.is_busy(&ws.root) {
+            return Err(ToolError::new(ErrorCode::BadInput, "This project is building, so its builder's conversation can't be changed now.")
+                .with_remediation("Pause the build (or wait until it finishes), then ask for a new conversation."));
+        }
+        ws.start_fresh_conversation()
+    }
+
     /// How many are working.
     pub fn active(&self) -> usize {
         self.runs.values().filter(|r| r.is_running()).count()
@@ -222,7 +267,7 @@ impl RunSet {
 /// an MCP client may not call again for a while). `settings_path` is the session's config file,
 /// read when the session is busy. One thread per set at a time; it ends when the queue is empty
 /// or the engine is gone, and never waits on a busy session.
-pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, settings_path: PathBuf, every: Duration) {
+pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, settings_path: PathBuf, keys: crate::KeyStore, every: Duration) {
     {
         let mut s = set.lock().unwrap_or_else(PoisonError::into_inner);
         if s.watched || s.queue.is_empty() {
@@ -244,7 +289,7 @@ pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, setting
                 s.set_limit(session.settings.build.parallel);
             }
             // Each run keeps its own project's feed, so the events aren't needed here.
-            let hub = AiHub::with_stores(engine, settings_path.clone(), crate::KeyStore::system());
+            let hub = AiHub::with_stores(engine, settings_path.clone(), keys.clone());
             let _ = s.poll(&hub);
             if s.queue.is_empty() {
                 s.watched = false;
@@ -593,6 +638,31 @@ mod tests {
         set.stop_all();
     }
 
+    /// #2436: a new builder conversation can't be asked for while the project builds or waits to,
+    /// and nothing is saved; once its run is done, it can.
+    #[test]
+    fn a_new_builder_conversation_is_refused_while_the_project_builds() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
+        let mut b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, a.clone(), RunOptions::default()).unwrap();
+        assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        for ws in [&mut a, &mut b] {
+            let e = set.start_fresh_conversation(ws).unwrap_err();
+            assert!(e.message.contains("is building"), "{e:?}");
+            assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "nothing saved for {}", ws.manifest.name);
+        }
+        fake.finish(&a.root);
+        set.poll(&hub);
+        assert!(!set.is_busy(&a.root));
+        set.start_fresh_conversation(&mut a).unwrap();
+        assert!(Workspace::open(&a.root).unwrap().manifest.fresh_conversation);
+        set.stop_all();
+    }
+
     #[test]
     fn a_queued_run_that_cannot_start_says_why() {
         let d = tempfile::tempdir().unwrap();
@@ -621,11 +691,11 @@ mod tests {
         let set = Arc::new(Mutex::new(RunSet::new(1).with_starter(fake.starter())));
         set.lock().unwrap().start(&hub, a.clone(), RunOptions::default()).unwrap();
         // Nothing waits yet, so no thread is started.
-        keep_queue_moving(&set, &hub.engine, settings_path.clone(), Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path.clone(), hub.keys.clone(), Duration::from_millis(5));
         assert!(!set.lock().unwrap().watched);
         set.lock().unwrap().start(&hub, b.clone(), RunOptions::default()).unwrap();
-        keep_queue_moving(&set, &hub.engine, settings_path.clone(), Duration::from_millis(5));
-        keep_queue_moving(&set, &hub.engine, settings_path, Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path.clone(), hub.keys.clone(), Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path, hub.keys.clone(), Duration::from_millis(5));
         assert!(set.lock().unwrap().watched);
         fake.finish(&a.root);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -648,5 +718,186 @@ mod tests {
         let root = b.root.clone();
         assert!(set.start(&hub, b, RunOptions::default()).is_err());
         assert_eq!(set.position(&root), None);
+    }
+
+    /// An agent app and an API backend, so a saved builder name can be told apart from another.
+    fn two_backends() -> AiHub {
+        let mut s = craft_anything_engine::testing::session();
+        s.settings.ai = toml::from_str(
+            "[[backends]]\nname = \"Agent\"\nkind = \"agent_cli\"\nmodel = \"claude-code\"\n[[backends]]\nname = \"Key\"\nkind = \"openrouter\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        AiHub::new(Arc::new(Engine::new(s)))
+    }
+
+    /// A builder saved after the caller loaded the project is the one an immediate start uses.
+    /// An explicit `opts.backend` is not replaced by that save.
+    #[test]
+    fn an_immediate_start_reads_the_builder_saved_since_the_workspace_was_loaded() {
+        let d = tempfile::tempdir().unwrap();
+        let mut ws = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
+        ws.set_person(|m| m.builder = Some("Agent".into())).unwrap();
+        let loaded = Workspace::open(&ws.root).unwrap();
+        Workspace::open(&ws.root).unwrap().set_person(|m| m.builder = Some("Key".into())).unwrap();
+        assert_eq!(loaded.manifest.builder.as_deref(), Some("Agent"));
+
+        let hub = two_backends();
+        let fake = StandIns::new();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_in = seen.clone();
+        let mut inner = fake.starter();
+        let starter: Starter = Box::new(move |hub, ws, opts| {
+            *seen_in.lock().unwrap() = opts.backend.clone();
+            inner(hub, ws, opts)
+        });
+        let mut set = RunSet::new(1).with_starter(starter);
+        assert_eq!(set.start(&hub, loaded, RunOptions::default()).unwrap(), Started::Running);
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("Key"));
+
+        let mut other = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        other.set_person(|m| m.builder = Some("Key".into())).unwrap();
+        let loaded_other = Workspace::open(&other.root).unwrap();
+        let mut set = RunSet::new(1).with_starter({
+            let seen_in = seen.clone();
+            let mut inner = StandIns::new().starter();
+            Box::new(move |hub, ws, opts| {
+                *seen_in.lock().unwrap() = opts.backend.clone();
+                inner(hub, ws, opts)
+            })
+        });
+        let explicit = RunOptions { backend: Some("Agent".into()), ..RunOptions::default() };
+        assert_eq!(set.start(&hub, loaded_other, explicit).unwrap(), Started::Running);
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("Agent"));
+    }
+
+    /// An unnamed local_first choice is made once: the run that starts is given the name of the
+    /// server that answered, and a queued run is given the name resolved when it was queued, not
+    /// looked up again inside startup.
+    #[test]
+    fn an_automatic_builder_is_resolved_once_for_admission_and_startup() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let ws = |n: &str| Workspace::create(d.path(), n, "A game", TargetRef::None).unwrap();
+        let (a, b) = (ws("A"), ws("B"));
+        let mut session = craft_anything_engine::testing::session();
+        session.settings.ai = toml::from_str(&format!(
+            "local_first = true\n[[backends]]\nname = \"Lemonade\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:{}/v1\"\n",
+            answering.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let hub = AiHub::new(Arc::new(Engine::new(session)));
+        let fake = StandIns::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in = seen.clone();
+        let mut inner = fake.starter();
+        let starter: Starter = Box::new(move |hub, ws, opts| {
+            seen_in.lock().unwrap().push(opts.backend.clone());
+            inner(hub, ws, opts)
+        });
+        let mut set = RunSet::new(1).with_starter(starter);
+        assert_eq!(set.start(&hub, a.clone(), RunOptions::default()).unwrap(), Started::Running);
+        assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        fake.finish(&a.root);
+        set.poll(&hub);
+        assert!(set.is_running(&b.root));
+        assert_eq!(seen.lock().unwrap().as_slice(), [Some("Lemonade".to_string()), Some("Lemonade".to_string())]);
+    }
+
+    /// A queued run keeps the builder chosen when it was queued: its turn in `poll` uses that name
+    /// and does not choose again (choosing can open connections, and `poll` runs on the window).
+    #[test]
+    fn a_queued_run_keeps_the_builder_chosen_when_it_was_queued() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let ws = |n: &str| Workspace::create(d.path(), n, "A game", TargetRef::None).unwrap();
+        let (a, b) = (ws("A"), ws("B"));
+        let mut session = craft_anything_engine::testing::session();
+        session.settings.ai = toml::from_str(&format!(
+            "local_first = true\n[[backends]]\nname = \"Lemonade\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:{}/v1\"\n",
+            answering.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let hub = AiHub::new(Arc::new(Engine::new(session)));
+        let fake = StandIns::new();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        assert_eq!(set.start(&hub, a.clone(), RunOptions::default()).unwrap(), Started::Running);
+        assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        let mut cfg = hub.config();
+        for entry in &mut cfg.backends {
+            entry.config.enabled = false;
+        }
+        hub.save_config(&cfg).unwrap();
+        fake.finish(&a.root);
+        let events = set.poll(&hub);
+        let message = events
+            .iter()
+            .find_map(|(root, e)| match e {
+                RunEvent::Finished { ok: false, message, .. } if *root == b.root => Some(message.clone()),
+                _ => None,
+            })
+            .expect("the queued run reports why it could not start");
+        assert!(message.contains("is turned off"), "the queued run kept its builder: {message}");
+    }
+
+    fn local_server(name: &str, port: u16) -> String {
+        format!("[[backends]]\nname = \"{name}\"\nkind = \"openai_compatible\"\nmodel = \"qwen\"\nbase_url = \"http://127.0.0.1:{port}/v1\"\n")
+    }
+
+    /// A port that nothing listens on: bound, then released.
+    fn closed_port() -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    }
+
+    fn local_first_config(text: &str) -> crate::AiConfig {
+        toml::from_str(text).unwrap()
+    }
+
+    /// The first local server refuses connections and the second answers: the second builds,
+    /// although it is not named in `fallback_chain`.
+    #[test]
+    fn a_refused_first_local_server_gives_way_to_the_second_that_answers() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = local_first_config(&format!(
+            "local_first = true\n{}{}",
+            local_server("Lemonade", closed_port()),
+            local_server("LM Studio", answering.local_addr().unwrap().port())
+        ));
+        let names: Vec<&str> = cfg.builder_candidates().iter().map(|b| b.config.name.as_str()).collect();
+        assert_eq!(names, ["Lemonade", "LM Studio"]);
+        assert_eq!(builder_backend(&cfg, None).unwrap().config.name, "LM Studio");
+    }
+
+    /// No candidate answers: the choice is an error that names them, not the first one.
+    #[test]
+    fn when_no_local_server_answers_the_build_is_refused_and_names_them() {
+        let cfg = local_first_config(&format!("local_first = true\n{}{}", local_server("Lemonade", closed_port()), local_server("LM Studio", closed_port())));
+        let err = builder_backend(&cfg, None).unwrap_err();
+        assert!(err.message.contains("none of these answered: Lemonade, LM Studio"), "{}", err.message);
+    }
+
+    /// A builder named for the build is kept even when its server does not answer, and even when
+    /// another local server does.
+    #[test]
+    fn a_named_builder_is_kept_without_a_reachability_check() {
+        let answering = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let cfg = local_first_config(&format!(
+            "local_first = true\n{}{}",
+            local_server("Lemonade", closed_port()),
+            local_server("LM Studio", answering.local_addr().unwrap().port())
+        ));
+        assert_eq!(builder_backend(&cfg, Some("Lemonade")).unwrap().config.name, "Lemonade");
+    }
+
+    /// A Builder named in `[ai.roles]` is tried before the other local servers.
+    #[test]
+    fn a_builder_named_in_roles_comes_before_the_other_local_servers() {
+        let cfg = local_first_config(&format!(
+            "local_first = true\n[roles]\nbuilder = \"LM Studio\"\n{}{}",
+            local_server("Lemonade", closed_port()),
+            local_server("LM Studio", closed_port())
+        ));
+        let names: Vec<&str> = cfg.builder_candidates().iter().map(|b| b.config.name.as_str()).collect();
+        assert_eq!(names, ["LM Studio", "Lemonade"]);
     }
 }

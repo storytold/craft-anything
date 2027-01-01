@@ -87,6 +87,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
 | 3 | R2.11 Project goals, R2.12 More asset providers | R2.9's build lock (R2.11); R5.3's spending decision (R2.12's limits) | Goals from two wide PRs (#416, #503), taken on a line at a time |
 | 3 | R2.13 Projects in git, R2.14 The project page, redesigned | R2.14's "go back to this version" waits for R2.13 | R2.14 goes in its listed order, feed first; R2.13 starts with its decision |
+| 3 | R2.15 The app's controls come from Craft UI | R2.14 on `main` | Porting during the redesign would mean redoing reviewed work |
 | 3 | R1.5 | — | Small leftovers |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
 | Later | R4.1 macOS CLI | **decision** | Not before M5 |
@@ -725,6 +726,23 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
+- [x] #2436 (point 1): the person can have the builder's next turn start a new conversation (the
+      project page's "Start a new builder conversation", `rebuild_conversation_restart` in the CLI
+      and over MCP), since a long one is sent again on every turn (44.6M input tokens in one round,
+      3.6-5.4M per round with a new conversation each time). A person-owned `fresh_conversation` in
+      craft.json; the next run gives the agent no resume id and sends the brief with what the
+      project kept (the handoff, else the last reply), and clears it after that turn. Refused while
+      the project builds or waits to in that session - claimed: ilijachrchev, branch
+      feature/2436-fresh-builder-conversation
+- [ ] #2436: a build running in another process (the desktop app, while the CLI or an MCP client
+      asks) isn't seen by `rebuild_conversation_restart`, which only knows its own session's runs.
+      The running turn keeps its conversation either way (the request is read when a run starts),
+      but the refusal should come from a record every process can read
+- [ ] #2436: live check owed - a real Claude Code build after "Start a new builder conversation":
+      the next turn has no `--resume`, reads the project's notes first, and its input tokens drop
+- [ ] #2436: a new conversation with a coding agent leaves an API builder's `transcript.json` from
+      before it, so going back to that builder continues the older conversation
+- [ ] #2436: points 2 to 5 of the issue aren't on the roadmap yet: add a line for each that fits
 - [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
       reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
       its own shell commands; it said the limit reached none of them (#2973) — claimed:
@@ -992,6 +1010,12 @@ been run live.
       Checked against a local stand-in for each API (#3140)
 - [ ] Send real PNG, JPEG, WebP and GIF pictures to a provider that takes them. The 1,600-token
       estimate per picture isn't every model's cost (review of #1175)
+- [ ] With `[ai] local_first` on, a build that names no builder uses the first enabled local
+      server that answers, chosen off the window thread, and never a cloud backend on its own
+      (#2460, in PR #2256). Every enabled local server is tried in turn, then `fallback_chain`;
+      when none answers, the build does not start and says which ones were tried. A named
+      builder stays named. Not yet run against a live local server
+      Claimed: supersfera-online, branch feature/r5.4-local-first
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
@@ -2242,8 +2266,9 @@ Owner: open · Status: in progress
 Owner: maintainers · Status: in progress
 - [x] A remote (SSH) builder needs a craft-anything-cli that knows `--deep` and `--clean-room`.
       Every release from 0.1.0 declares both as global flags and applies them in `mcp`, and has
-      `mcp --all-tools`, the only flags a remote tool server gets; a test fails when `mcp_for`
-      gives it another. Claude Code and Codex builds over SSH now check the host has
+      `mcp --all-tools`, and since #833 the automation roots `.` (both flags are required), the only
+      flags a remote tool server gets; a test fails when `mcp_for` gives it another. A remote CLI
+      from before #833 refuses to start. Claude Code and Codex builds over SSH now check the host has
       `craft-anything-cli` before starting, as OpenCode's did — PR #1211; claimed: rmsff, branch
       test/r2.8-remote-cli-flags
 - [ ] A remote builder's `craft-anything-cli` should know `CRAFT_ANYTHING_AGENT` (#1022), which no
@@ -3227,6 +3252,42 @@ branch and merged into that one after review and green checks.
 - [ ] Queue a follow-up while a build runs, shown in the docked region
 - [ ] Advanced mode: links from the builder's prose to the workbench item it is about; the
       outline of messages, filters and pinning
+
+### R2.15 The app's controls come from Craft UI
+Owner: maintainers · Status: blocked (R2.14 reaches `main` first)
+The desktop app builds every control with egui directly. From `craft-ui` (storytold/craft-libs)
+it uses only the fonts, though the pinned `rev` already carries the shared buttons, fields,
+menus, pickers, tabs, popovers and panels. The other Craft apps are moving to those controls
+(storytold/anicraft #1006), so that a fix to focus, contrast or a control's name for a screen
+reader reaches every app at once (AGENTS.md rule 9). This item ports `crates/ui-egui` after the
+redesign (R2.14) is on `main`. A line per PR; a PR that moves controls changes no behaviour
+(rule 8) and shows its renders in both themes, in Simple and Advanced mode, with the
+accessibility tree read before and after. Layout, windows, the feed and the workbench's drawn
+surfaces stay in the app, as do edits that depend on per-event focus.
+- [ ] Move every storytold/craft-libs crate to one newer `rev` that has the controls the port
+      needs, with the storytold/egui and storytold/winit `rev`s that match it, as its own PR
+      (rule 10)
+- [ ] Install the Craft UI runtime and map the app's theme tokens, sizes, fonts and the Reduce
+      motion setting onto it. Nothing looks different yet, and a test holds the mapping in
+      both themes
+- [ ] Buttons, icon buttons, checkboxes, choices and menu items
+- [ ] Single-line, multi-line and numeric fields, pickers and drop-down lists
+- [ ] Captions, labels, dividers, notices and tooltips
+- [ ] Tabs, popovers, dialogs, the command palette and Settings
+- [ ] The sidebar and the side panel on Craft UI's panels, or a written reason they stay the
+      app's own
+- [ ] The conversation is a virtualised list, as a recycler view is: a frame lays out and paints
+      only the messages in and near view, whatever the conversation's length, also with the
+      keyboard in it, text selected, a width change or an accessibility client attached (on
+      Windows any program's first question about the window turns that on for good). It sits on
+      Craft UI's collection contract, whose list is virtualised, extended there for rows of
+      different heights, a held place while heights are measured, and jumps to a row; a test
+      counts the rows laid out with 40 and with 4,000 messages
+- [ ] What the redesign built that Craft UI lacks (the scroll bar with its rail, the selection
+      column, the "needs you" region, the one motion helper) is offered to storytold/craft-libs,
+      each as its own PR there, instead of staying an app copy
+- [ ] A check that fails when non-test code in `crates/ui-egui` calls an egui control that
+      Craft UI replaces, with a short list of the allowed exceptions
 
 ## M3 Engine depth
 
