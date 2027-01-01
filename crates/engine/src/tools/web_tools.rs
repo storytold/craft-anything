@@ -40,7 +40,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Map a position in generated (bundled/minified) JavaScript back to its original file, line, column and name through a source map (a .map file, a script's sourceMappingURL, or an inline data: map). Lines are 1-based, columns 0-based UTF-16. Returns every original position at that point and nearby original source when the map embeds it.",
             beginner: "Turn a location in squashed website code back into the original source file and line.",
             toolset: Toolset::Javascript,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<TraceLocationParams>,
             run: js_source_locate,
@@ -51,7 +51,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Read a HAR capture offline: requests, methods, statuses, hosts, timings and an API surface grouped by method + origin + path template, with JSON bodies reduced to outlines (no values). Cookies, credential headers, URL user-info and credential-like query values are never kept; secrets the caller names are redacted in raw, URL-encoded and JSON-escaped forms. Paged (offset/limit) or pick entries with record_numbers.",
             beginner: "Understand which servers an app talked to and what it asked for, from a saved recording, without exposing passwords or cookies.",
             toolset: Toolset::Formats,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<NetworkCaptureParams>,
             run: web_recording_show,
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<ToolSpec> {
             summary: "Write the backend API a HAR capture observed as one OpenAPI 3.1 document per host: one operation per method and path template, with query parameters, request and response shapes by status. A field is required only if it appeared in every sample, and every operation and field keeps its sample count (x-observed-samples). Shapes only: no body value, cookie or credential is kept, and every path segment becomes a {segment_1}, {segment_2}... parameter, versions and common words included, unless you list it in literal_segments; a listed word that matches a hidden value is dropped and only counted. Secrets the caller names are redacted. It describes what was seen once, not the full server API.",
             beginner: "Turn a saved recording of an app's network traffic into an API description other tools can read, without exposing passwords or personal data.",
             toolset: Toolset::Formats,
-            effects: Effects::EVIDENCE,
+            effects: Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             requires: Requires::Nothing,
             input_schema: schema_of::<OpenApiExportParams>,
             run: web_openapi_export,
@@ -520,13 +520,22 @@ fn default_recover_limit() -> usize {
 
 type Scripts = Vec<(String, PathBuf)>;
 
-/// The scripts under `roots`, notes about listings cut short, and the folders that couldn't be
-/// listed in full as (path from its root's name, reason).
+/// What the `max_files` limit kept out. `scripts` is a lower bound: a folder's listing can be cut
+/// short as well. `roots` counts the later inputs that were not scanned at all.
+#[derive(Default)]
+struct OverLimit {
+    scripts: usize,
+    roots: usize,
+}
+
+/// The scripts under `roots`, notes about listings cut short, the folders that couldn't be
+/// listed in full as (path from its root's name, reason), and what the `max_files` limit kept out.
 #[allow(clippy::type_complexity)]
-fn collect_scripts(ctx: &Ctx<'_>, roots: &[String], max_files: usize) -> Result<(Scripts, Vec<String>, Vec<(String, String)>), ToolError> {
+fn collect_scripts(ctx: &Ctx<'_>, roots: &[String], max_files: usize) -> Result<(Scripts, Vec<String>, Vec<(String, String)>, OverLimit), ToolError> {
     let mut out = Vec::new();
     let mut notes = Vec::new();
     let mut unlisted = Vec::new();
+    let mut over = OverLimit::default();
     // Two inputs can share a folder name (`/first/dist`, `/second/dist`): what is said about one of
     // them then names which input it is, so the person can tell where to look.
     let base_of = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "input".into());
@@ -557,13 +566,21 @@ fn collect_scripts(ctx: &Ctx<'_>, roots: &[String], max_files: usize) -> Result<
             out.push((base, path));
         }
         if out.len() >= max_files {
+            over.scripts = out.len() - max_files;
             out.truncate(max_files);
+            over.roots = roots.len() - index - 1;
             break;
         }
     }
+    if over.scripts > 0 {
+        notes.push(format!("at least {} script(s) past the max_files limit of {max_files} were not recovered", over.scripts));
+    }
+    if over.roots > 0 {
+        notes.push(format!("{} later input(s) were not scanned because the max_files limit of {max_files} was reached", over.roots));
+    }
     // The manifest keeps the notes: say there which folders, and why.
     notes.extend(unlisted_note(&unlisted));
-    Ok((out, notes, unlisted))
+    Ok((out, notes, unlisted, over))
 }
 
 /// Recover pretty-printed files, bundle modules and embedded source-map originals into a new
@@ -577,7 +594,7 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     }
     let mut roots = vec![p.path.clone()];
     roots.extend(p.additional_paths.iter().cloned());
-    let (inputs, mut notes, unlisted) = collect_scripts(ctx, &roots, p.max_files.max(1))?;
+    let (inputs, mut notes, unlisted, over) = collect_scripts(ctx, &roots, p.max_files.max(1))?;
     if inputs.is_empty() {
         // Nothing is created yet: the output folder comes after this.
         return Err(nothing_found_error("no JavaScript files found in the inputs".into(), &unlisted));
@@ -595,6 +612,9 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     // that by repeating every expanded root in its retained outputs.
     let mut source_budget = craft_anything_formats::sourcemap::InventoryLimits::default();
     let mut originals_truncated = false;
+    let mut maps_elsewhere = false;
+    // Writes that were refused, each with a note naming the input and where it was to go.
+    let mut failed = 0usize;
     for (n, (rel, abs)) in inputs.iter().enumerate() {
         ctx.cancel.check()?;
         ctx.report(Some(n as f32 / inputs.len() as f32), format!("Recovering {rel}"));
@@ -612,12 +632,23 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         // Whole-file pretty print.
         match pretty_print(rel, &text, level, &limits) {
             Ok((pretty, rewrites)) => {
-                let comps: Vec<String> = format!("pretty/{stem}").split('/').map(String::from).collect();
-                if let Ok(written) = write_new_file(&out, &comps, pretty.as_bytes()) {
-                    printed += 1;
-                    outputs.push(
-                        json!({"path": rel_to(&out, &written), "kind": "pretty", "from": rel, "sha256": sha256_hex(pretty.as_bytes()), "rewrites": rewrites}),
-                    );
+                let mut comps: Vec<String> = format!("pretty/{stem}").split('/').map(String::from).collect();
+                if recovery_path_conflicts(&out, &comps) {
+                    // Two inputs can map to one path (same folder name, or names that sanitize alike): keep
+                    // each input's copy in its own folder, by its position, rather than losing one.
+                    comps = format!("pretty-collisions/{n}/{stem}").split('/').map(String::from).collect();
+                }
+                match write_new_file(&out, &comps, pretty.as_bytes()) {
+                    Ok(written) => {
+                        printed += 1;
+                        outputs.push(
+                            json!({"path": rel_to(&out, &written), "kind": "pretty", "from": rel, "sha256": sha256_hex(pretty.as_bytes()), "rewrites": rewrites}),
+                        );
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        notes.push(format!("{rel}: pretty-printed copy not written to {}: {e}", comps.join("/")));
+                    }
                 }
             }
             Err(e) => notes.push(format!("{rel}: not pretty-printed ({e})")),
@@ -630,7 +661,11 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                 let mut mods = Vec::new();
                 for m in recovered {
                     ctx.cancel.check()?;
-                    let comps: Vec<String> = format!("{dir}/{}", m.file_name).split('/').map(String::from).collect();
+                    let mut comps: Vec<String> = format!("{dir}/{}", m.file_name).split('/').map(String::from).collect();
+                    if recovery_path_conflicts(&out, &comps) {
+                        // Another input has the same stem, so the same folder: keep this module apart.
+                        comps = format!("modules-collisions/{n}/{}", m.file_name).split('/').map(String::from).collect();
+                    }
                     match write_new_file(&out, &comps, m.text.as_bytes()) {
                         Ok(w) => {
                             modules_total += 1;
@@ -638,7 +673,10 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                             mods.push(json!({"id": m.id, "format": m.format, "byte_range": [m.start, m.end], "source_sha256": m.source_sha256, "output": path, "renamed": m.renamed, "rewrites": m.rewrites, "printed": m.printed, "note": m.note}));
                             outputs.push(json!({"path": path, "kind": "module", "from": rel, "id": m.id}));
                         }
-                        Err(e) => notes.push(format!("{rel} module {}: {e}", m.id)),
+                        Err(e) => {
+                            failed += 1;
+                            notes.push(format!("{rel} module {}: not written to {}: {e}", m.id, comps.join("/")));
+                        }
                     }
                 }
                 record["bundlers"] = json!(a.bundle.bundlers);
@@ -649,11 +687,22 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
             }
             // Originals embedded in a source map.
             if let Some(map) = find_map(abs, a.facts.source_map_url.as_deref()) {
-                for i in 0..map.sources.len() as u32 {
-                    let (Some(src), Some(content)) = (map.source_path(i), map.source_content(i)) else { continue };
-                    if map.ignore_list.contains(&i) || src.contains("node_modules") {
-                        continue;
-                    }
+                let mut maps = Vec::new();
+                with_sections(&map, &mut maps);
+                // Files of their own that the sections name aren't read.
+                let elsewhere: usize = maps.iter().map(|map| map.external_sections).sum();
+                if elsewhere > 0 {
+                    maps_elsewhere = true;
+                    notes.push(format!("{rel}: {elsewhere} part(s) of its source map are in other files, whose original sources were left out"));
+                }
+                let sources = maps.into_iter().flat_map(|map| {
+                    let ignored: std::collections::BTreeSet<u32> = map.ignore_list.iter().copied().collect();
+                    (0..map.sources.len() as u32).map(move |at| (map, at, ignored.contains(&at)))
+                });
+                for (i, (map, at, ignored)) in sources.enumerate() {
+                    ctx.cancel.check()?;
+                    let Some(content) = map.source_content(at).filter(|_| !ignored) else { continue };
+                    let Some(src) = map.source_path(at).filter(|src| !src.contains("node_modules")) else { continue };
                     let target = format!("sources/{}/{}", stem.trim_end_matches(".js"), safe_module_path(&src, ""));
                     let retained = src.len().saturating_add(target.len());
                     if source_budget.max_sources == 0 || retained > source_budget.max_bytes {
@@ -673,7 +722,10 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
                             originals_total += 1;
                             outputs.push(json!({"path": rel_to(&out, &w), "kind": "original-source", "from": rel, "input_index": n, "source_map_source": src, "source_map_index": i}));
                         }
-                        Err(e) => notes.push(format!("{rel} original {src}: {e}")),
+                        Err(e) => {
+                            failed += 1;
+                            notes.push(format!("{rel} original {src}: not written to {}: {e}", comps.join("/")));
+                        }
                     }
                 }
             }
@@ -683,24 +735,33 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     if originals_truncated {
         notes.push("source-map originals were left out: the recovery manifest's path or entry budget was reached".into());
     }
-    let manifest = json!({"format": "craft-anything-recovery", "version": 1, "originals_truncated": originals_truncated, "rewrite_level": format!("{level:?}").to_lowercase(), "inputs": provenance, "outputs": outputs, "notes": notes});
+    let excluded = json!({"scripts": over.scripts, "roots": over.roots});
+    let manifest = json!({"format": "craft-anything-recovery", "version": 1, "originals_truncated": originals_truncated, "failed_outputs": failed, "excluded_by_max_files": excluded, "rewrite_level": format!("{level:?}").to_lowercase(), "inputs": provenance, "outputs": outputs, "notes": notes});
     let mb = serde_json::to_vec_pretty(&manifest).map_err(|e| ToolError::internal(e.to_string()))?;
     write_new_file(&out, &["manifest.json".to_string()], &mb).map_err(|e| ToolError::new(ErrorCode::FileError, e))?;
     let limit = p.limit.clamp(1, 10_000);
     let page: Vec<&Value> = outputs.iter().skip(p.offset).take(limit).collect();
     let partial = if originals_truncated { " Some originals were left out when the recovery manifest's path or entry budget was reached." } else { "" };
+    let over_limit = over.scripts > 0 || over.roots > 0;
+    let mut gaps = String::new();
+    if failed > 0 {
+        gaps.push_str(&format!(" {failed} output(s) could not be written; the notes name them."));
+    }
+    if over_limit {
+        gaps.push_str(" Inputs past the max_files limit were not recovered; the notes say how many.");
+    }
     let summary = format!(
-        "Recovered {} input(s) into {}: {printed} pretty-printed, {modules_total} bundle module file(s), {originals_total} original source(s) from maps.{partial}",
+        "Recovered {} input(s) into {}: {printed} pretty-printed, {modules_total} bundle module file(s), {originals_total} original source(s) from maps.{partial}{gaps}",
         inputs.len(),
         out.display()
     );
     let mut coverage = Coverage::page(page.len() as u64, outputs.len() as u64, p.offset as u64);
-    if originals_truncated || !unlisted.is_empty() {
+    if originals_truncated || maps_elsewhere || !unlisted.is_empty() || failed > 0 || over_limit {
         coverage.status = CoverageStatus::Partial;
     }
     let mut b = EvidenceBuilder::new("js_sources_restore", Subject { kind: "javascript".into(), sha256: None, name: Some(p.path.clone()) }, env(ctx))
         .params(json!({"path": p.path, "additional_paths": p.additional_paths, "output_directory": out, "extraction_mode": format!("{:?}", p.extraction_mode).to_lowercase(), "rewrite_level": format!("{level:?}").to_lowercase()}))
-        .result(json!({"output_directory": out, "manifest": out.join("manifest.json"), "inputs": provenance, "outputs": page, "outputs_total": outputs.len(), "originals_truncated": originals_truncated, "notes": notes}))
+        .result(json!({"output_directory": out, "manifest": out.join("manifest.json"), "inputs": provenance, "outputs": page, "outputs_total": outputs.len(), "originals_truncated": originals_truncated, "failed_outputs": failed, "excluded_by_max_files": excluded, "notes": notes}))
         .summary(summary)
         .confidence(Confidence::Derived)
         .limitation(Limitation::new("rewrites_conservative", "Only rewrites that provably keep meaning are applied; local variable names stay minified."))
@@ -714,6 +775,15 @@ fn js_sources_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     // Scripts in a folder that couldn't be listed were never recovered.
     if let Some(gap) = unlisted_limitation(&unlisted) {
         b = b.limitation(gap);
+    }
+    if failed > 0 {
+        b = b.limitation(Limitation::new("output_write_failed", "Some recovered files could not be written to the output folder; the notes name them."));
+    }
+    if over_limit {
+        b = b.limitation(Limitation::new(
+            "max_files_reached",
+            "The max_files limit was reached: scripts past it were not recovered, and the notes say how many.",
+        ));
     }
     let ev = b.coverage(coverage).location(Location::new("path", out.display().to_string())).build()?;
     Ok(ToolOutput::evidence(ev))
@@ -731,6 +801,14 @@ fn recovery_path_conflicts(root: &Path, components: &[String]) -> bool {
         }
     }
     false
+}
+
+/// `map` and the maps in its sections, in order: an index map keeps its sources in those.
+fn with_sections<'a>(map: &'a craft_anything_formats::sourcemap::SourceMap, out: &mut Vec<&'a craft_anything_formats::sourcemap::SourceMap>) {
+    out.push(map);
+    for (_, _, section) in &map.sections {
+        with_sections(section, out);
+    }
 }
 
 fn find_map(script: &Path, url: Option<&str>) -> Option<craft_anything_formats::sourcemap::SourceMap> {
@@ -918,6 +996,35 @@ mod tests {
                 .iter()
                 .any(|output| { output["kind"] == "original-source" && output["source_map_source"] == "src/original.js" })
         );
+    }
+
+    /// An index map, as bundlers write for a file joined from several, has its sources in sections.
+    #[test]
+    fn recover_writes_the_originals_of_every_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("app.js");
+        std::fs::write(&input, "export const compiled = 1;\n").unwrap();
+        let part = |source: &str| json!({"version": 3, "sources": ["src/main.js", "lib.js"], "sourcesContent": [source, "ignored"], "ignoreList": [1], "names": [], "mappings": ""});
+        let at = |line: u32| json!({"line": line, "column": 0});
+        let nested = json!({"version": 3, "sections": [{"offset": at(0), "map": part("two")}]});
+        let map = json!({"version": 3, "sections": [
+            {"offset": at(0), "map": part("one")},
+            {"offset": at(5), "map": nested},
+            {"offset": at(7), "map": part("three")},
+            {"offset": at(9), "url": "fourth.js.map"},
+        ]});
+        std::fs::write(input.with_extension("js.map"), serde_json::to_vec(&map).unwrap()).unwrap();
+        let out = dir.path().join("recovered");
+        let result = call(&Engine::new(crate::testing::session()), "js_sources_restore", json!({"path": input, "output_directory": out})).unwrap();
+        let outputs = result["result"]["outputs"].as_array().unwrap();
+        let written: Vec<String> = outputs
+            .iter()
+            .filter(|o| o["kind"] == "original-source")
+            .map(|o| std::fs::read_to_string(out.join(o["path"].as_str().unwrap())).unwrap())
+            .collect();
+        assert_eq!(written, ["one", "two", "three"], "{outputs:?}");
+        assert!(result["result"]["notes"][0].as_str().unwrap().contains("1 part(s) of its source map"), "{}", result["result"]["notes"]);
+        assert_eq!(result["coverage"]["status"], "partial");
     }
 
     /// A long shared source root must not let the recovery manifest retain more expanded path
@@ -1204,5 +1311,138 @@ mod tests {
         assert_eq!(skipped, ["https://app.test/b.js", "https://app.test/c.js"]);
         assert_eq!(x["coverage"]["total"], 3);
         assert!(out.join("files/app.test/a.js").exists() && !out.join("files/app.test/b.js").exists());
+    }
+
+    fn manifest_of(out: &std::path::Path) -> Value {
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap()
+    }
+
+    fn outputs_of_kind(manifest: &Value, kind: &str) -> Vec<String> {
+        manifest["outputs"].as_array().unwrap().iter().filter(|o| o["kind"] == kind).map(|o| o["path"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// Two folders with the same name (`0/dist`, `1/dist`) both hold a `main.js`: each pretty copy is
+    /// kept with its own content, and the manifest lists both.
+    #[test]
+    fn same_named_folders_keep_both_pretty_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, body) in ["console.log(1);\n", "console.log(2);\n"].iter().enumerate() {
+            let folder = dir.path().join(i.to_string()).join("dist");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("main.js"), body).unwrap();
+        }
+        let out = dir.path().join("out");
+        let e = Engine::new(crate::testing::session());
+        let r = call(
+            &e,
+            "js_sources_restore",
+            json!({"path": dir.path().join("0/dist"), "additional_paths": [dir.path().join("1/dist")], "output_directory": out}),
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(out.join("pretty/dist/main.js")).unwrap().contains('1'));
+        assert!(std::fs::read_to_string(out.join("pretty-collisions/1/dist/main.js")).unwrap().contains('2'));
+        let manifest = manifest_of(&out);
+        assert_eq!(outputs_of_kind(&manifest, "pretty"), ["pretty/dist/main.js", "pretty-collisions/1/dist/main.js"]);
+        assert_eq!((&r["coverage"]["status"], &manifest["failed_outputs"]), (&json!("complete"), &json!(0)));
+    }
+
+    /// Names that sanitize to one path (`a!.js` and `a_.js` both become `a_.js`) keep both copies.
+    #[test]
+    fn names_that_sanitize_alike_keep_both_pretty_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a!.js"), "console.log(1);\n").unwrap();
+        std::fs::write(src.join("a_.js"), "console.log(2);\n").unwrap();
+        let out = dir.path().join("out");
+        let e = Engine::new(crate::testing::session());
+        let r = call(&e, "js_sources_restore", json!({"path": src, "output_directory": out})).unwrap();
+        let manifest = manifest_of(&out);
+        let copies = outputs_of_kind(&manifest, "pretty");
+        let contents: Vec<String> = copies.iter().map(|p| std::fs::read_to_string(out.join(p)).unwrap()).collect();
+        assert_eq!(copies.len(), 2, "{manifest}");
+        assert!(contents.iter().any(|c| c.contains('1')) && contents.iter().any(|c| c.contains('2')), "{contents:?}");
+        assert_eq!(r["coverage"]["status"], "complete");
+    }
+
+    /// Two folders with the same name each hold a bundle: the modules of both are kept, the second set
+    /// in its own folder rather than overwriting or dropping the first.
+    #[test]
+    fn same_named_bundles_keep_every_module() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..2 {
+            let folder = dir.path().join(i.to_string()).join("dist");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("main.js"), fx::WEBPACK_BUNDLE).unwrap();
+        }
+        let e = Engine::new(crate::testing::session());
+        let one = dir.path().join("one");
+        call(&e, "js_sources_restore", json!({"path": dir.path().join("0/dist"), "output_directory": one})).unwrap();
+        let single = outputs_of_kind(&manifest_of(&one), "module").len();
+        assert!(single > 0);
+        let out = dir.path().join("both");
+        let r = call(
+            &e,
+            "js_sources_restore",
+            json!({"path": dir.path().join("0/dist"), "additional_paths": [dir.path().join("1/dist")], "output_directory": out}),
+        )
+        .unwrap();
+        let manifest = manifest_of(&out);
+        let modules = outputs_of_kind(&manifest, "module");
+        assert_eq!(modules.len(), 2 * single, "{manifest}");
+        assert_eq!(modules.iter().filter(|p| p.starts_with("modules-collisions/1/")).count(), single, "{modules:?}");
+        assert!(modules.iter().all(|p| out.join(p).exists()), "{modules:?}");
+        assert_eq!(r["coverage"]["status"], "complete", "every module was written");
+    }
+
+    /// A copy whose name the disk refuses can't be written. That is reported: a note naming the input and
+    /// where it was to go, a failed count in the result and manifest, and partial coverage. Unix only:
+    /// the name limit used here is in bytes there, and in characters on Windows, where it would fit.
+    #[cfg(unix)]
+    #[test]
+    fn a_pretty_copy_that_cannot_be_written_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        // 84 three-byte letters and an `x` make a 253-byte name, which the disk allows; the pretty copy's
+        // name adds `.js`, making 256 bytes, past the 255 most filesystems allow.
+        let input = dir.path().join(format!("{}x", "漢".repeat(84)));
+        std::fs::write(&input, "console.log(1);\n").unwrap();
+        let out = dir.path().join("out");
+        let e = Engine::new(crate::testing::session());
+        let r = call(&e, "js_sources_restore", json!({"path": input, "output_directory": out})).unwrap();
+        let manifest = manifest_of(&out);
+        assert_eq!((&r["coverage"]["status"], &r["result"]["failed_outputs"], &manifest["failed_outputs"]), (&json!("partial"), &json!(1), &json!(1)));
+        let notes = r["result"]["notes"].to_string();
+        assert!(notes.contains("not written to pretty/") && notes.contains(&"漢".repeat(84)), "{notes}");
+        assert!(outputs_of_kind(&manifest, "pretty").is_empty());
+        assert!(r["summary"].as_str().unwrap().contains("could not be written"), "{}", r["summary"]);
+    }
+
+    /// Scripts past `max_files` are counted and the coverage is partial; a later input that was never
+    /// scanned is counted as well. With the limit at what there is, nothing is reported.
+    #[test]
+    fn inputs_past_max_files_are_counted_and_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for name in ["a.js", "b.js", "c.js"] {
+            std::fs::write(src.join(name), "console.log(1);\n").unwrap();
+        }
+        let other = dir.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("d.js"), "console.log(2);\n").unwrap();
+        let e = Engine::new(crate::testing::session());
+
+        let r = call(&e, "js_sources_restore", json!({"path": src, "output_directory": dir.path().join("one"), "max_files": 1})).unwrap();
+        assert_eq!(r["result"]["excluded_by_max_files"], json!({"scripts": 2, "roots": 0}));
+        assert_eq!(r["coverage"]["status"], "partial");
+        assert!(r["result"]["notes"].to_string().contains("past the max_files limit"), "{}", r["result"]["notes"]);
+
+        let r = call(&e, "js_sources_restore", json!({"path": src, "additional_paths": [other], "output_directory": dir.path().join("two"), "max_files": 1}))
+            .unwrap();
+        assert_eq!(r["result"]["excluded_by_max_files"], json!({"scripts": 2, "roots": 1}));
+        assert_eq!(manifest_of(&dir.path().join("two"))["excluded_by_max_files"], json!({"scripts": 2, "roots": 1}));
+
+        let r = call(&e, "js_sources_restore", json!({"path": src, "output_directory": dir.path().join("all"), "max_files": 3})).unwrap();
+        assert_eq!((&r["result"]["excluded_by_max_files"], &r["coverage"]["status"]), (&json!({"scripts": 0, "roots": 0}), &json!("complete")));
     }
 }

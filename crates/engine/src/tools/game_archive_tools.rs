@@ -2,6 +2,7 @@
 //! file that describe its contents are read (an Unreal pak's footer and index), and a file taken
 //! out is streamed, so a pak of many gigabytes is fine.
 
+use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, unlisted_limitation, unread_files_note, walk_dir};
 use super::native_common::{params_json, spec};
 use super::static_input::{builder, format_err};
 use super::web_common::{Image, encode_png};
@@ -15,6 +16,7 @@ use craft_anything_formats::unity_texture;
 use craft_anything_formats::unreal_iostore;
 use craft_anything_formats::unreal_pak::{self, Entry, Footer};
 use craft_anything_formats::{pixels, unreal_texture};
+use craft_anything_platform::fs::{Refused, create_new_within_staged, real_folder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,12 +30,30 @@ const MAX_INDEX: u64 = 512 << 20;
 /// The largest compressed block taken (Unreal's default block is 64 KiB).
 const MAX_BLOCK: u64 = 16 << 20;
 
+/// How far a pak's taken-out bytes may expand, independent of what its records declare: a record
+/// can claim any size, so these bound the work and memory whatever it says. A legitimate pak stays
+/// far inside them: Unreal's blocks are 64 KiB, and the largest single asset a shipped game holds is
+/// well under the entry limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PakLimits {
+    /// The most one compression block may expand to. A block is inflated in memory, so this is the
+    /// ceiling on that memory; 16 MiB is 256 times Unreal's 64 KiB block, and the inflater never holds
+    /// more than this, so a block that expands past it is refused rather than held.
+    block: u64,
+    /// The most one entry may expand to, however much its record declares.
+    entry: u64,
+    /// The most one folder extraction may write in all. A call stops at this and reports what's left.
+    folder: u64,
+}
+
+const PAK_LIMITS: PakLimits = PakLimits { block: 16 << 20, entry: 4 << 30, folder: 8 << 30 };
+
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         spec(
             "game_archives_list",
             "List a game's archives",
-            "Find the packed files in a game's folder (absolute path): Unreal paks (.pak, checked by their footer) and IoStore containers (.utoc), Unity serialized files (.assets, level<n>, globalgamemanagers) and bundles (.bundle, data.unity3d), and Godot packs (.pck, or carried at the end of a program, checked by their mark, with how many files each declares), each with its size and the tool that lists it. Looks at most 8 folders deep and at 20000 entries.",
+            "Find the packed files in a game's folder (absolute path): Unreal paks (.pak, checked by their footer) and IoStore containers (.utoc), Unity serialized files (.assets, level<n>, globalgamemanagers) and bundles (.bundle, data.unity3d), and Godot packs (.pck, or carried at the end of a program, checked by their mark, with how many files each declares), each with its size and the tool that lists it. Looks at no more than 20000 files.",
             "Find the files a game keeps its pictures, sounds and models in.",
             Toolset::Formats,
             Effects::EVIDENCE,
@@ -205,6 +225,14 @@ fn open_pak(ctx: &Ctx<'_>, raw: &str) -> Result<Pak, ToolError> {
     if !path.is_absolute() {
         return Err(ToolError::invalid(format!("{raw:?} is not an absolute path")).with_remediation("Pass the full path of the .pak file."));
     }
+    open_pak_file(&path, &|note: String| {
+        ctx.report(None, note);
+    })
+}
+
+/// [`open_pak`] once the path is known to be absolute; `note` receives what is being read.
+fn open_pak_file(path: &Path, note: &dyn Fn(String)) -> Result<Pak, ToolError> {
+    let path = path.to_path_buf();
     let mut file = File::open(&path).map_err(|e| ToolError::io(path.display(), e))?;
     let len = file.metadata().map_err(|e| ToolError::io(path.display(), e))?.len();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -218,7 +246,7 @@ fn open_pak(ctx: &Ctx<'_>, raw: &str) -> Result<Pak, ToolError> {
             "Unreal games keep their paks in <Game>/Content/Paks/. Chromium's .pak files (cef.pak, chrome_100_percent.pak) are a different format.",
         )
     })?;
-    ctx.report(None, format!("Reading the index of {name}"));
+    note(format!("Reading the index of {name}"));
     let index_bytes = read_at(&mut file, &path, footer.index_offset, footer.index_size)?;
     let mut lims = Vec::new();
     let (mount_point, file_count, files) = match unreal_pak::index(&index_bytes, &footer) {
@@ -927,7 +955,7 @@ fn game_unity_asset_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     };
     let rgba = unity_texture::decode(t.format, t.width, t.height, &pixels).map_err(|e| format_err(e, "a Unity texture's pixels"))?;
     let png = encode_png(&Image { width: t.width, height: t.height, rgba })?;
-    crate::project::write_atomic(&out, &png)?;
+    publish_new(&out, &png)?;
     let sha256 = craft_anything_evidence::sha256_hex(&png);
     let result = json!({
         "path_id": p.path_id,
@@ -1023,7 +1051,7 @@ fn unity_sound_export(
         return Err(ToolError::invalid(format!("{} already exists", out.display())).with_remediation("Pick a new file name; nothing is overwritten."));
     }
     let file = wav.unwrap_or(stored);
-    crate::project::write_atomic(&out, &file)?;
+    publish_new(&out, &file)?;
     let result = json!({
         "path_id": p.path_id,
         "name": clip.name,
@@ -1213,7 +1241,7 @@ fn game_unreal_texture_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     })?;
     let rgba = pixels::decode(layout, mip.width, mip.height, &bytes).map_err(|e| format_err(e, "an Unreal texture's pixels"))?;
     let png = encode_png(&Image { width: mip.width, height: mip.height, rgba })?;
-    crate::project::write_atomic(&out, &png)?;
+    publish_new(&out, &png)?;
     let mut lims = Vec::new();
     if (mip.width, mip.height) != (texture.width, texture.height) {
         lims.push(Limitation::new(
@@ -1248,9 +1276,8 @@ pub struct GameFolderParams {
     pub path: String,
 }
 
-/// Folders deep and entries looked at when searching a game's folder.
-const MAX_DEPTH: usize = 8;
-const MAX_ENTRIES: usize = 20_000;
+/// Files looked at when searching a game's folder.
+const MAX_FILES: usize = 20_000;
 
 /// Where a Godot pack starts in this file, when one does: at its start, or where a trailer at its
 /// end says, as long as the pack's mark is really there.
@@ -1281,34 +1308,38 @@ fn godot_declared_files(path: &Path) -> Option<u64> {
     Some(u64::from(u32::from_le_bytes(count.try_into().ok()?)))
 }
 
-/// What kind of archive a file is, and the tool that lists it; None when it isn't one.
-fn archive_kind(path: &Path) -> Option<(&'static str, &'static str)> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
+/// What kind of archive a file is, and the tool that lists it; None when it isn't one. An error
+/// when its name says it may be one and it can't be read.
+fn archive_kind(path: &Path) -> std::io::Result<Option<(&'static str, &'static str)>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let head = |n: u64| -> Option<Vec<u8>> {
-        let mut f = File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
+    let head = |n: u64| -> std::io::Result<Vec<u8>> {
+        let mut f = File::open(path)?;
+        let len = f.metadata()?.len();
         let at = if n > 0 { 0 } else { len.saturating_sub(unreal_pak::FOOTER_READ as u64) };
         let n = if n > 0 { n.min(len) } else { len - at };
-        read_at(&mut f, path, at, n).ok()
+        read_at(&mut f, path, at, n).map_err(|e| std::io::Error::other(e.message))
     };
-    match ext.as_str() {
+    Ok(match ext.as_str() {
         // Chromium's .pak files share the extension: an Unreal pak has its footer.
         "pak" => {
-            let len = std::fs::metadata(path).ok()?.len();
+            let len = std::fs::metadata(path)?.len();
             unreal_pak::footer(&head(0)?, len).ok().map(|_| ("unreal_pak", "game_pak_list"))
         }
         "utoc" => Some(("unreal_iostore", "game_iostore_list")),
-        "bundle" | "unity3d" => head(8).filter(|h| h.starts_with(unity_bundle::MAGIC)).map(|_| ("unity_bundle", "game_unity_bundle_list")),
+        "bundle" | "unity3d" => head(8)?.starts_with(unity_bundle::MAGIC).then_some(("unity_bundle", "game_unity_bundle_list")),
         "assets" => Some(("unity_assets", "game_unity_list")),
-        "pck" => head(godot_pck::MAGIC.len() as u64).filter(|h| h.starts_with(godot_pck::MAGIC)).map(|_| ("godot_pck", "core_packed_files_list")),
+        "pck" => head(godot_pck::MAGIC.len() as u64)?.starts_with(godot_pck::MAGIC).then_some(("godot_pck", "core_packed_files_list")),
         // A Godot game can carry its pack at the end of its program.
-        "exe" | "x86_64" | "x86_32" | "x86" | "arm64" | "arm32" => godot_start(path).map(|_| ("godot_pck", "core_packed_files_list")),
+        "exe" | "x86_64" | "x86_32" | "x86" | "arm64" | "arm32" => {
+            head(1)?;
+            godot_start(path).map(|_| ("godot_pck", "core_packed_files_list"))
+        }
         "" if name == "globalgamemanagers" || name.strip_prefix("level").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {
             Some(("unity_assets", "game_unity_list"))
         }
         _ => None,
-    }
+    })
 }
 
 fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -1318,33 +1349,23 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         return Err(ToolError::invalid(format!("{:?} isn't a folder", p.path)).with_remediation("Pass the full path of the game's folder."));
     }
     ctx.report(None, format!("Looking through {}", root.display()));
-    let (mut archives, mut seen, mut stack) = (Vec::new(), 0usize, vec![(root.clone(), 0usize)]);
-    while let Some((dir, depth)) = stack.pop() {
+    let options = WalkOptions { max_files: MAX_FILES, max_depth: 64, skip_dir: &|_| false, gitignore: false, include_hidden: true };
+    let walked = walk_dir(&root, &options, &ctx.cancel)?;
+    let (mut archives, mut unread) = (Vec::new(), Vec::new());
+    for file in &walked.files {
         ctx.cancel.check()?;
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > MAX_ENTRIES {
-                break;
-            }
-            let Ok(kind) = entry.file_type() else { continue };
-            let path = entry.path();
-            if kind.is_dir() && depth < MAX_DEPTH {
-                stack.push((path, depth + 1));
-            } else if kind.is_file()
-                && let Some((archive, tool)) = archive_kind(&path)
-            {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
-                let mut row = json!({"path": path.display().to_string(), "name": shown, "kind": archive, "size": size, "list_tool": tool});
+        let path = &file.abs;
+        match archive_kind(path) {
+            Ok(Some((archive, tool))) => {
+                let shown = path.strip_prefix(&root).unwrap_or(path).display().to_string();
+                let mut row = json!({"path": path.display().to_string(), "name": shown, "kind": archive, "size": file.size, "list_tool": tool});
                 if archive == "godot_pck" {
-                    row["declared_files"] = json!(godot_declared_files(&path));
+                    row["declared_files"] = json!(godot_declared_files(path));
                 }
                 archives.push(row);
             }
-        }
-        if seen > MAX_ENTRIES {
-            break;
+            Ok(None) => {}
+            Err(e) => unread.push((file.rel.clone(), e.to_string())),
         }
     }
     archives.sort_by(|a, b| a["kind"].as_str().cmp(&b["kind"].as_str()).then(b["size"].as_u64().cmp(&a["size"].as_u64())));
@@ -1355,7 +1376,7 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         [(id, _)] => id,
         _ => "mixed",
     };
-    let truncated = seen > MAX_ENTRIES;
+    let truncated = walked.truncated;
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let summary = if found.is_empty() {
         format!("{name}: no Unreal, Unity or Godot archives found.")
@@ -1364,15 +1385,17 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     };
     let mut lims = Vec::new();
     if truncated {
-        lims.push(Limitation::new("entries_capped", format!("Only the first {MAX_ENTRIES} files and folders were looked at.")));
+        lims.push(Limitation::new("entries_capped", format!("{WALK_CUT_NOTE}; at most {MAX_FILES} files are looked at")));
     }
+    lims.extend(unlisted_limitation(&walked.unlisted));
+    lims.extend(unread_files_note(&unread).map(|note| Limitation::new("unread_files", note)));
     let shown_count = archives.len() as u64;
     let b = builder(ctx, "game_archives_list", Subject { kind: "folder".into(), sha256: None, name: Some(name) }, params_json(&p))
         .result(json!({"folder": root.display().to_string(), "engine": engine, "archives": archives, "truncated": truncated}))
         .summary(summary)
         .confidence(Confidence::Observed)
         .limitations(lims)
-        .coverage(if truncated { super::static_input::partial(shown_count) } else { Coverage::complete(shown_count) })
+        .coverage(if truncated || !unread.is_empty() { super::static_input::partial(shown_count) } else { Coverage::complete(shown_count) })
         .location(Location::new("path", p.path.clone()));
     Ok(ToolOutput::evidence(b.build()?))
 }
@@ -1396,16 +1419,38 @@ pub(super) fn new_output(raw: &str) -> Result<PathBuf, ToolError> {
     Ok(out)
 }
 
-/// `rel` (a pak path, `/`-separated) under `root`, or None when a part could climb out or name a drive.
-fn inside(root: &Path, rel: &str) -> Option<PathBuf> {
-    let mut out = root.to_path_buf();
-    for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']) {
-            return None;
+/// Publish a new output file: never replacing one, so a file that appears after [`new_output`] looked
+/// is kept. The error says that nothing was overwritten, since these exports have no overwrite option.
+pub(super) fn publish_new(out: &Path, bytes: &[u8]) -> Result<(), ToolError> {
+    crate::project::write_new_atomic(out, bytes).map_err(|mut e| {
+        if std::fs::symlink_metadata(out).is_ok() {
+            ToolError::invalid(format!("{} already exists, so nothing was overwritten.", out.display()))
+                .with_remediation("Pick a new file name; the export wrote nothing over the existing file.")
+        } else {
+            // The shared writer's advice can offer overwrite=true, which these exports do not take:
+            // keep the hard-link guidance, drop the option that isn't there.
+            if e.remediation.as_deref().is_some_and(|r| r.contains("overwrite")) {
+                e.remediation = Some(
+                    "If this folder is on a filesystem without hard links (a FAT or exFAT volume, for example), \
+                     a save that must not replace an existing file cannot be committed there. Pick a folder on a \
+                     filesystem that supports hard links."
+                        .into(),
+                );
+            }
+            e
         }
-        out.push(part);
-    }
-    Some(out)
+    })
+}
+
+/// The parts of `rel` (a pak path, `/`-separated), or None when a part could climb out or name a drive.
+fn plain_parts(rel: &str) -> Option<Vec<&str>> {
+    rel.split('/').map(|part| (!(part.is_empty() || part == "." || part == ".." || part.contains(['\\', ':']))).then_some(part)).collect()
+}
+
+/// Note a refused entry: its line for the examples and its reason's count.
+fn refuse(refused: &mut Vec<String>, reasons: &mut std::collections::BTreeMap<&'static str, usize>, kind: &'static str, line: String) {
+    refused.push(line);
+    *reasons.entry(kind).or_default() += 1;
 }
 
 /// Whether a pak entry can be read here, and whether it's zlib-compressed.
@@ -1428,9 +1473,15 @@ fn entry_bytes(pak: &mut Pak, e: &Entry, cancel: &CancelToken) -> Result<Vec<u8>
     if e.uncompressed_size > MAX_INDEX {
         return Err(ToolError::new(ErrorCode::OverLimit, format!("{} is {} bytes; the limit is {MAX_INDEX}", shown(e), e.uncompressed_size)));
     }
-    let mut sink = Sink { file: Vec::with_capacity(e.uncompressed_size as usize), hash: Default::default(), written: 0 };
-    copy_entry(pak, e, zlib, &mut sink, Path::new(&e.path), cancel)?;
+    let mut sink = Sink { file: Vec::with_capacity(e.uncompressed_size as usize), hash: Default::default(), written: 0, cap: e.uncompressed_size };
+    copy_entry(pak, e, zlib, &mut sink, Path::new(&e.path), cancel, PAK_LIMITS)?;
     Ok(sink.file)
+}
+
+/// The refusal for an entry that declares more than the limit allows to be taken out.
+fn too_large_entry(e: &Entry, limit: u64) -> ToolError {
+    ToolError::new(ErrorCode::OverLimit, format!("{} is {} bytes; the most one entry may be taken out is {limit}", shown(e), e.uncompressed_size))
+        .with_remediation("Only this entry is refused; the rest of the pak can still be read.")
 }
 
 /// Where a file being taken out goes: its bytes, counted and hashed as they're written.
@@ -1438,11 +1489,17 @@ struct Sink<W: Write> {
     file: W,
     hash: sha2::Sha256,
     written: u64,
+    /// The most it takes: the entry's declared size. Data past it is refused as it arrives, so what is
+    /// written is bounded by the entry's own limit whatever the bytes turn out to be.
+    cap: u64,
 }
 
 impl<W: Write> Sink<W> {
     fn put(&mut self, bytes: &[u8], out: &Path) -> Result<(), ToolError> {
         use sha2::Digest;
+        if self.written.saturating_add(bytes.len() as u64) > self.cap {
+            return Err(damaged(format!("{} holds more data than its entry declares ({} bytes)", out.display(), self.cap)));
+        }
         self.file.write_all(bytes).map_err(|e| ToolError::io(out.display(), e))?;
         self.hash.update(bytes);
         self.written += bytes.len() as u64;
@@ -1450,8 +1507,22 @@ impl<W: Write> Sink<W> {
     }
 }
 
-/// Copy `e` out of the pak into `sink`: stored bytes as they are, zlib blocks inflated.
-fn copy_entry<W: Write>(pak: &mut Pak, e: &Entry, zlib: bool, sink: &mut Sink<W>, out: &Path, cancel: &CancelToken) -> Result<(), ToolError> {
+/// Copy `e` out of the pak into `sink`: stored bytes as they are, zlib blocks inflated. An entry that
+/// declares more than `limits.entry` is refused before any of it is read. Each block inflates into at
+/// most `limits.block` bytes, so a block that expands past that is refused, not held in memory; the
+/// total is held to the declared size, which the entry limit has already bounded.
+fn copy_entry<W: Write>(
+    pak: &mut Pak,
+    e: &Entry,
+    zlib: bool,
+    sink: &mut Sink<W>,
+    out: &Path,
+    cancel: &CancelToken,
+    limits: PakLimits,
+) -> Result<(), ToolError> {
+    if e.uncompressed_size > limits.entry {
+        return Err(too_large_entry(e, limits.entry));
+    }
     if zlib {
         for &(start, end) in &e.blocks {
             cancel.check()?;
@@ -1459,9 +1530,18 @@ fn copy_entry<W: Write>(pak: &mut Pak, e: &Entry, zlib: bool, sink: &mut Sink<W>
                 return Err(damaged(format!("a block of {} lies outside it", shown(e))));
             }
             let raw = read_at(&mut pak.file, &pak.path, start, end - start)?;
-            let room = e.uncompressed_size.saturating_sub(sink.written);
-            let block = craft_anything_formats::firmware::inflate(&raw, true, room, true)
-                .map_err(|err| damaged(format!("a block of {} didn't inflate ({err})", shown(e))))?;
+            let remaining = e.uncompressed_size.saturating_sub(sink.written);
+            let room = remaining.min(limits.block);
+            let block = match craft_anything_formats::firmware::inflate(&raw, true, room, true) {
+                Ok(block) => block,
+                Err(craft_anything_formats::firmware::InflateError::TooLarge) if limits.block < remaining => {
+                    return Err(ToolError::new(
+                        ErrorCode::OverLimit,
+                        format!("a block of {} expands past {} bytes, the most one block may hold", shown(e), limits.block),
+                    ));
+                }
+                Err(err) => return Err(damaged(format!("a block of {} didn't inflate ({err})", shown(e)))),
+            };
             sink.put(&block.data.unwrap_or_default(), out)?;
         }
     } else {
@@ -1502,7 +1582,7 @@ fn game_pak_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     })?;
     let file = shown(&entry).to_string();
     ctx.report(None, format!("Taking {file} out of {}", pak.name));
-    let (size, sha256) = take_out(&mut pak, &entry, &out, &ctx.cancel.clone())?;
+    let (size, sha256) = take_out(&mut pak, &entry, &out, &ctx.cancel.clone(), PAK_LIMITS)?;
     let result = json!({"file": file, "output": out.display().to_string(), "size": size, "sha256": sha256, "compression": entry.compression});
     let b = builder(ctx, "game_pak_extract", Subject { kind: "archive".into(), sha256: None, name: Some(pak.name.clone()) }, params_json(&p))
         .result(result)
@@ -1517,26 +1597,231 @@ fn encrypted_index(pak: &Pak) -> ToolError {
     ToolError::unsupported(format!("{}'s index is encrypted, so its files can't be found without the game's AES key.", pak.name))
 }
 
-/// Write `e` into the new file `out`; returns its size and SHA-256. A failed copy leaves nothing behind.
-fn take_out(pak: &mut Pak, e: &Entry, out: &Path, cancel: &CancelToken) -> Result<(u64, String), ToolError> {
-    let zlib = readable(e)?;
-    let target = std::fs::OpenOptions::new().write(true).create_new(true).open(out).map_err(|err| ToolError::io(out.display(), err))?;
-    let mut sink = Sink { file: target, hash: Default::default(), written: 0 };
-    if let Err(err) = copy_entry(pak, e, zlib, &mut sink, out, cancel) {
-        drop(sink);
-        let _ = std::fs::remove_file(out);
-        return Err(err);
+/// Write `e` into the new file `out`; returns its size and SHA-256. Nothing is left at `out` unless the
+/// whole entry is written and published.
+fn take_out(pak: &mut Pak, e: &Entry, out: &Path, cancel: &CancelToken, limits: PakLimits) -> Result<(u64, String), ToolError> {
+    readable(e)?;
+    // Refused before anything is staged, so a too-large entry leaves nothing at `out`.
+    if e.uncompressed_size > limits.entry {
+        return Err(too_large_entry(e, limits.entry));
     }
-    use sha2::Digest;
-    Ok((sink.written, hex::encode(sink.hash.finalize())))
+    let (Some(parent), Some(name)) = (out.parent(), out.file_name().and_then(|n| n.to_str())) else {
+        return Err(ToolError::invalid(format!("{} doesn't name a file", out.display())));
+    };
+    // The folder must already exist, as it did for a plain create; it is resolved so the staged write is
+    // checked against its real path.
+    let real = std::fs::canonicalize(parent).map_err(|err| ToolError::io(parent.display(), err))?;
+    stage_entry(pak, e, limits, cancel, &real, &[name], out).map_err(|why| why.into_tool(out))
+}
+
+/// Why an entry wasn't written: the destination was refused, or the copy itself failed
+/// (cancellation included). Either way it carries how many bytes were written to the staged
+/// temporary before it failed, so a folder call can charge failed copies against its cumulative
+/// write budget instead of only counting what was published.
+enum Staged {
+    Refused(Refused, u64),
+    Failed(ToolError, u64),
+}
+
+impl Staged {
+    fn into_tool(self, named: &Path) -> ToolError {
+        match self {
+            Staged::Failed(err, _) => err,
+            Staged::Refused(Refused::Exists(_), _) => ToolError::io(named.display(), std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            Staged::Refused(why, _) => ToolError::io(named.display(), std::io::Error::other(why.to_string())),
+        }
+    }
+}
+
+/// Write `e` to the file `parts` under `root` (a real folder, as [`create_new_within_staged`] needs), staged:
+/// the bytes go to a private temporary beside it and are published under the name only when the whole
+/// entry is in and synced. A copy that fails or is cancelled, and a name already taken, leave nothing new
+/// behind. Errors name the file as `named`, the way the person gave its folder. Returns the size and SHA-256.
+fn stage_entry(pak: &mut Pak, e: &Entry, limits: PakLimits, cancel: &CancelToken, root: &Path, parts: &[&str], named: &Path) -> Result<(u64, String), Staged> {
+    let zlib = readable(e).map_err(|err| Staged::Failed(err, 0))?;
+    let mut copied: Option<Result<(u64, String), ToolError>> = None;
+    let mut written = 0u64;
+    let published = create_new_within_staged(root, parts, |file| {
+        use sha2::Digest;
+        let mut sink = Sink { file, hash: Default::default(), written: 0, cap: e.uncompressed_size };
+        let result = copy_entry(pak, e, zlib, &mut sink, named, cancel, limits).map(|()| (sink.written, hex::encode(sink.hash.finalize())));
+        written = sink.written;
+        let failed = result.as_ref().err().map(|err| err.message.clone());
+        copied = Some(result);
+        match failed {
+            None => Ok(()),
+            Some(message) => Err(std::io::Error::other(message)),
+        }
+    });
+    match (copied, published) {
+        (Some(Err(err)), _) => Err(Staged::Failed(err, written)),
+        (Some(Ok(taken)), Ok(_)) => Ok(taken),
+        // A publication refusal after a whole copy still wrote the staged bytes; one before the
+        // copy started wrote none. `written` tells the two apart.
+        (_, Err(why)) => Err(Staged::Refused(why, written)),
+        (None, Ok(_)) => Err(Staged::Failed(ToolError::new(ErrorCode::FileError, format!("{} wasn't copied", named.display())), written)),
+    }
 }
 
 const MAX_FOLDER_FILES: usize = 5000;
 
+/// Where a folder extraction writes, and how many files one call takes.
+struct FolderPlan<'a> {
+    /// The folder inside the pak, as the person named it, with its trailing `/`.
+    prefix: &'a str,
+    /// The real folder that is checked and written through.
+    root: &'a Path,
+    /// The folder as the person named it, for what is reported.
+    named: &'a Path,
+    /// Most files taken in one call.
+    limit: usize,
+}
+
+/// What one folder call took out, and what it left.
+struct FolderRun {
+    taken: usize,
+    there: usize,
+    /// Bytes published under their final names.
+    bytes: u64,
+    /// Bytes written in all, published or staged-and-failed: what the folder's cumulative write
+    /// budget is charged, so repeated failing copies cannot write past it.
+    charged: u64,
+    /// Entries looked at, in order; the rest are left for a later call.
+    looked: usize,
+    refused: Vec<String>,
+    reasons: BTreeMap<&'static str, usize>,
+    /// The call stopped at the folder's size limit, before the next entry.
+    size_limited: bool,
+    /// An entry was refused by the fixed per-entry or per-block size limit, which calling again
+    /// cannot get past, so coverage is partial even when every entry was looked at.
+    policy_limited: bool,
+}
+
+/// Take the entries `under` out of `pak` into the planned folder, one at a time, stopping at
+/// `plan.limit` files or `limits.folder` bytes. An entry is refused, not written, when it is larger than
+/// the entry limit, when its name or the folder can't take it, or when its data can't be read. A copy
+/// that fails, or is cancelled, removes the file it started.
+fn take_folder(
+    pak: &mut Pak,
+    under: &[Entry],
+    plan: &FolderPlan<'_>,
+    limits: PakLimits,
+    cancel: &CancelToken,
+    report: &dyn Fn(Option<f32>, String),
+) -> Result<FolderRun, ToolError> {
+    let mut run = FolderRun {
+        taken: 0,
+        there: 0,
+        bytes: 0,
+        charged: 0,
+        looked: 0,
+        refused: Vec::new(),
+        reasons: BTreeMap::new(),
+        size_limited: false,
+        policy_limited: false,
+    };
+    let entry_cap = limits.entry.min(limits.folder);
+    for e in under {
+        if run.taken == plan.limit {
+            break;
+        }
+        cancel.check()?;
+        let file = shown(e);
+        // Entries that can never be taken out here are refused before the folder budget is
+        // tested: one of them larger than the allowance left must not stop the call and keep
+        // later entries that would fit from being reached.
+        let Some(parts) = file.get(plan.prefix.len()..).and_then(plain_parts) else {
+            run.looked += 1;
+            refuse(&mut run.refused, &mut run.reasons, "unsafe_name", format!("{file}: its path would leave the folder"));
+            continue;
+        };
+        if let Err(err) = readable(e) {
+            run.looked += 1;
+            refuse(&mut run.refused, &mut run.reasons, "unsupported", format!("{file}: {}", err.message));
+            continue;
+        }
+        if e.uncompressed_size > entry_cap {
+            run.looked += 1;
+            run.policy_limited = true;
+            refuse(&mut run.refused, &mut run.reasons, "entry_size_limit", too_large_entry(e, entry_cap).message);
+            continue;
+        }
+        if run.charged.saturating_add(e.uncompressed_size) > limits.folder {
+            // Stopped before this entry, which stays for a later call. The charge counts failed
+            // staged copies too, so the writes one call makes stay within the folder allowance.
+            run.size_limited = true;
+            break;
+        }
+        run.looked += 1;
+        if run.taken.is_multiple_of(100) {
+            report(Some(run.looked as f32 / under.len() as f32), format!("Taking {file} out of {}", pak.name));
+        }
+        let shown_as = parts.iter().fold(plan.named.to_path_buf(), |at, part| at.join(part));
+        match stage_entry(pak, e, limits, cancel, plan.root, &parts, &shown_as) {
+            Ok((size, _)) => {
+                run.taken += 1;
+                run.bytes += size;
+                run.charged += size;
+            }
+            Err(Staged::Refused(Refused::Exists(_), written)) => {
+                run.there += 1;
+                run.charged += written;
+            }
+            Err(Staged::Refused(why, written)) => {
+                run.charged += written;
+                refuse(&mut run.refused, &mut run.reasons, why.kind(), format!("{file}: {}", why.shown_under(plan.root, plan.named)));
+            }
+            Err(Staged::Failed(err, _)) if err.code == ErrorCode::Cancelled => return Err(err),
+            Err(Staged::Failed(err, written)) if err.code == ErrorCode::OverLimit => {
+                run.charged += written;
+                run.policy_limited = true;
+                refuse(&mut run.refused, &mut run.reasons, "size_limit", format!("{file}: {}", err.message));
+            }
+            Err(Staged::Failed(err, written)) => {
+                run.charged += written;
+                refuse(&mut run.refused, &mut run.reasons, "copy_failed", format!("{file}: {}", err.message));
+            }
+        }
+    }
+    Ok(run)
+}
+
+/// The limitations a folder call carries for the size limits it hit: the cumulative folder
+/// allowance, which a later call can carry on from, and the fixed per-entry or per-block cap,
+/// which it cannot.
+fn folder_limitations(size_limited: bool, policy_limited: bool) -> Vec<Limitation> {
+    let mut limitations = Vec::new();
+    if size_limited {
+        limitations.push(Limitation::new("size_limit", "This call stopped at the folder's size limit; call again with the same folder to take out more."));
+    }
+    if policy_limited {
+        limitations.push(Limitation::new(
+            "size_limit",
+            "Some entries were refused by the fixed per-entry or per-block size limit; calling again will not take those entries out.",
+        ));
+    }
+    limitations
+}
+
+/// A folder call's coverage: partial when entries are left for a later call, and also when the
+/// fixed entry or block cap refused some of what was looked at, even if nothing is left.
+fn folder_coverage(looked: usize, total: usize, policy_limited: bool) -> Coverage {
+    if policy_limited {
+        Coverage {
+            status: craft_anything_evidence::CoverageStatus::Partial,
+            examined: Some(looked as u64),
+            total: Some(total as u64),
+            next_offset: (looked < total).then_some(looked as u64),
+        }
+    } else {
+        Coverage::page(looked as u64, total as u64, 0)
+    }
+}
+
 /// Every file under a pak folder into `output`, keeping the layout; files already there are skipped.
 fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, ToolError> {
-    let root = PathBuf::from(&p.output);
-    if !root.is_absolute() {
+    let named = PathBuf::from(&p.output);
+    if !named.is_absolute() {
         return Err(ToolError::invalid("output must be an absolute path"));
     }
     let mut pak = open_pak(ctx, &p.path)?;
@@ -1549,56 +1834,34 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
         return Err(ToolError::new(ErrorCode::NotFound, format!("There are no files under {prefix} in {}.", pak.name))
             .with_remediation("game_pak_list shows the paths inside; its filter narrows them."));
     }
+    // `root` is for the checks and the writing; what's reported is the folder as it was named.
+    // Resolved once: links under it are refused, so a hostile pak and a planted link can't write elsewhere (#3031).
+    let root = real_folder(&named)?;
     let limit = p.limit.clamp(1, MAX_FOLDER_FILES);
     let cancel = ctx.cancel.clone();
-    let (mut taken, mut there, mut bytes, mut looked) = (0usize, 0usize, 0u64, 0usize);
-    let mut refused = Vec::new();
-    for e in &under {
-        if taken == limit {
-            break;
-        }
-        cancel.check()?;
-        looked += 1;
-        let file = shown(e);
-        let Some(out) = file.get(prefix.len()..).and_then(|rel| inside(&root, rel)) else {
-            refused.push(format!("{file}: its path would leave the folder"));
-            continue;
-        };
-        if out.exists() {
-            there += 1;
-            continue;
-        }
-        if taken % 100 == 0 {
-            ctx.report(Some(looked as f32 / under.len() as f32), format!("Taking {file} out of {}", pak.name));
-        }
-        let made = out.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|err| ToolError::io(out.display(), err));
-        match made.and_then(|()| take_out(&mut pak, e, &out, &cancel)) {
-            Ok((size, _)) => {
-                taken += 1;
-                bytes += size;
-            }
-            Err(err) if err.code == ErrorCode::Cancelled => return Err(err),
-            Err(err) => refused.push(format!("{file}: {}", err.message)),
-        }
-    }
+    let plan = FolderPlan { prefix: &prefix, root: &root, named: &named, limit };
+    let FolderRun { taken, there, bytes, charged: _, looked, refused, reasons, size_limited, policy_limited } =
+        take_folder(&mut pak, &under, &plan, PAK_LIMITS, &cancel, &|fraction, note| ctx.report(fraction, note))?;
     let left = under.len() - looked;
     let more = if left > 0 { format!(" {left} more are left: call again with the same folder to carry on.") } else { String::new() };
     let summary = format!(
         "Took {taken} files ({bytes} bytes) under {prefix} out of {} into {}; {there} were already there and {} couldn't be taken out.{more}",
         pak.name,
-        root.display(),
+        named.display(),
         refused.len()
     );
     let result = json!({
-        "folder": prefix, "output": root.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
-        "already_there": there, "refused": refused.len(), "refused_examples": refused.iter().take(20).collect::<Vec<_>>(), "left": left,
+        "folder": prefix, "output": named.display().to_string(), "files": under.len(), "taken": taken, "bytes": bytes,
+        "already_there": there, "refused": refused.len(), "refused_by_reason": reasons, "refused_examples": refused.iter().take(20).collect::<Vec<_>>(), "left": left,
+        "size_limited": size_limited, "policy_limited": policy_limited,
     });
     let b = builder(ctx, "game_pak_extract", Subject { kind: "archive".into(), sha256: None, name: Some(pak.name.clone()) }, params_json(&p))
         .result(result)
         .summary(summary)
         .confidence(Confidence::Observed)
-        .coverage(Coverage::page(looked as u64, under.len() as u64, 0))
-        .location(Location::new("path", root.display().to_string()));
+        .limitations(folder_limitations(size_limited, policy_limited))
+        .coverage(folder_coverage(looked, under.len(), policy_limited))
+        .location(Location::new("path", named.display().to_string()));
     Ok(ToolOutput::evidence(b.build()?))
 }
 
@@ -1606,6 +1869,21 @@ fn extract_folder(ctx: &mut Ctx<'_>, p: ExtractParams) -> Result<ToolOutput, Too
 mod tests {
     use crate::{CallOptions, Caller, Engine};
     use serde_json::json;
+
+    /// A destination that appears after the early check is kept, and the error says nothing was overwritten.
+    /// The publication helper is the seam: the export has no hook to make a file appear mid-run.
+    #[test]
+    fn a_new_output_that_appears_late_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("late.png");
+        std::fs::write(&out, b"appeared after the check").unwrap();
+        let err = super::publish_new(&out, b"the export").unwrap_err();
+        assert!(err.message.contains("nothing was overwritten"), "{}", err.message);
+        assert_eq!(std::fs::read(&out).unwrap(), b"appeared after the check");
+        let fresh = dir.path().join("fresh.png");
+        super::publish_new(&fresh, b"the export").unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"the export");
+    }
 
     fn pak() -> Vec<u8> {
         craft_anything_testkit::games::unreal_pak(&[
@@ -2325,6 +2603,47 @@ mod tests {
         assert!(e.call("game_archives_list", json!({"path": "relative"}), CallOptions::new(Caller::Mcp)).is_err());
     }
 
+    /// Archives more than eight folders deep, in a folder that couldn't be listed or in a file that
+    /// couldn't be read were left out of a list said to be complete.
+    #[test]
+    fn what_a_games_folder_keeps_from_the_search_is_said() {
+        use super::super::artifact_tools::walk_testing::{assert_names_unlisted, close, unlisted_message};
+        let dir = tempfile::tempdir().unwrap();
+        let deep = "Game.app/Contents/Resources/Data/StreamingAssets/aa/StandaloneOSX/world/one/two";
+        for folder in [deep, "closed"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("world.bundle"), craft_anything_testkit::games::unity_bundle()).unwrap();
+        }
+        let programs = ["game.exe", "game.pak", "game.pck", "ui.bundle"].map(|name| dir.path().join(name));
+        for path in &programs {
+            std::fs::write(path, craft_anything_testkit::games::unity_bundle()).unwrap();
+        }
+        let e = Engine::new(crate::testing::session());
+        let list = || e.call("game_archives_list", json!({"path": dir.path()}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        let names = |v: &serde_json::Value| -> Vec<String> {
+            let mut names: Vec<_> = v["result"]["archives"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().replace('\\', "/")).collect();
+            names.sort();
+            names
+        };
+        let unread =
+            |v: &serde_json::Value| v["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "unread_files").map(|l| l["message"].to_string());
+        let whole = list();
+        assert_eq!(names(&whole), [&format!("{deep}/world.bundle"), "closed/world.bundle", "ui.bundle"]);
+        assert_eq!((&whole["coverage"]["status"], unlisted_message(&whole), unread(&whole)), (&json!("complete"), None, None));
+
+        let Some(closed) = close(&dir.path().join("closed")) else { return };
+        let cut = list();
+        drop(closed);
+        assert_eq!(names(&cut), [&format!("{deep}/world.bundle"), "ui.bundle"]);
+        assert_names_unlisted(&cut, "closed");
+        let held: Vec<_> = programs.iter().map(|path| close(path)).collect();
+        let cut = list();
+        drop(held);
+        assert_eq!((names(&cut).len(), &cut["coverage"]["status"]), (2, &json!("partial")), "{cut}");
+        let said = unread(&cut).unwrap();
+        assert!(["game.exe (", "game.pak (", "game.pck (", "ui.bundle ("].iter().all(|name| said.contains(name)), "{said}");
+    }
+
     #[test]
     fn finds_godot_packs_on_their_own_and_inside_a_program() {
         use craft_anything_testkit::games::{GodotFile, godot_embedded, godot_pck};
@@ -2416,10 +2735,269 @@ mod tests {
 
     #[test]
     fn a_pak_path_never_leaves_the_folder() {
-        let root = std::path::Path::new("/out");
-        assert_eq!(super::inside(root, "Maps/Level.umap"), Some(root.join("Maps").join("Level.umap")));
+        assert_eq!(super::plain_parts("Maps/Level.umap"), Some(vec!["Maps", "Level.umap"]));
         for bad in ["../x", "Maps/../../x", "C:/x", "a\\..\\b", "", "a//b", "./x"] {
-            assert_eq!(super::inside(root, bad), None, "{bad}");
+            assert_eq!(super::plain_parts(bad), None, "{bad}");
         }
+    }
+
+    /// The folder call with the test pak, into `out`.
+    #[cfg(unix)]
+    fn take_content(out: &std::path::Path) -> serde_json::Value {
+        let e = Engine::new(crate::testing::session());
+        let p = craft_anything_testkit::temp_file("Game-Windows.pak", &pak());
+        e.call("game_pak_extract", json!({"path": p, "file": "game/content/", "output": out}), CallOptions::new(Caller::Mcp)).unwrap().to_json()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_under_the_folder_is_refused_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        std::fs::create_dir(&out).unwrap();
+        std::os::unix::fs::symlink(outside.path(), out.join("Maps")).unwrap();
+        let v = take_content(&out);
+        let r = &v["result"];
+        assert_eq!((r["taken"].as_u64(), r["refused"].as_u64(), r["refused_by_reason"]["link"].as_u64()), (Some(0), Some(2), Some(2)), "{v}");
+        assert!(r["refused_examples"][0].as_str().unwrap().contains("is a link"), "{v}");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0, "nothing is written through the link");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_is_a_link_is_followed_once_and_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        std::os::unix::fs::symlink(real.path(), &out).unwrap();
+        // A link inside the real folder still can't take a file out.
+        std::fs::create_dir(real.path().join("Maps")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("x"), real.path().join("Maps").join("Level.uexp")).unwrap();
+        let v = take_content(&out);
+        let r = &v["result"];
+        assert_eq!((r["taken"].as_u64(), r["refused_by_reason"]["link"].as_u64()), (Some(1), Some(1)), "{v}");
+        assert_eq!(std::fs::read(real.path().join("Maps").join("Level.umap")).unwrap(), b"level bytes");
+        assert_eq!(r["output"].as_str(), out.to_str(), "the folder as it was named");
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_where_a_folder_goes_is_refused_and_the_rest_continue() {
+        let e = Engine::new(crate::testing::session());
+        let p = craft_anything_testkit::temp_file("Game-Windows.pak", &pak());
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Original");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("Content"), b"a file").unwrap();
+        let v = e.call("game_pak_extract", json!({"path": p, "file": "game/", "output": out}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        let r = &v["result"];
+        assert_eq!((r["taken"].as_u64(), r["refused_by_reason"]["not_a_folder"].as_u64()), (Some(0), Some(2)), "{v}");
+        assert_eq!(std::fs::read(out.join("Content")).unwrap(), b"a file");
+        // The folder is reported as it was named, not as `\\?\C:\…`.
+        assert_eq!(r["output"].as_str(), out.to_str());
+        let example = r["refused_examples"][0].as_str().unwrap();
+        assert!(example.contains(&out.join("Content").display().to_string()) && !example.contains(r"\\?\"), "{example}");
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    /// A pak with one zlib entry (`Level.umap`, 11 bytes, one block) and one stored entry (`Level.uexp`, 4 bytes).
+    fn pak_file() -> PathBuf {
+        let bytes = craft_anything_testkit::games::unreal_pak(&[
+            ("Game/Content/Maps/", "Level.umap", b"level bytes", true),
+            ("Game/Content/Maps/", "Level.uexp", b"more", false),
+        ]);
+        craft_anything_testkit::temp_file("Limits-Windows.pak", &bytes)
+    }
+
+    fn entry(pak: &Pak, name: &str) -> Entry {
+        pak.files.iter().find(|e| shown(e).eq_ignore_ascii_case(name)).cloned().expect("entry in the fixture")
+    }
+
+    #[test]
+    fn an_entry_declaring_more_than_the_entry_limit_is_refused_and_leaves_no_file() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let limits = PakLimits { entry: 5, ..PAK_LIMITS };
+        let dir = tempfile::tempdir().unwrap();
+        let umap = dir.path().join("umap.bin");
+        let e = entry(&pak, "Game/Content/Maps/Level.umap");
+        let refused = take_out(&mut pak, &e, &umap, &CancelToken::default(), limits);
+        assert!(matches!(&refused, Err(err) if err.code == ErrorCode::OverLimit), "{refused:?}");
+        assert!(!umap.exists(), "nothing is left for a refused entry");
+        let uexp = dir.path().join("uexp.bin");
+        let e = entry(&pak, "Game/Content/Maps/Level.uexp");
+        take_out(&mut pak, &e, &uexp, &CancelToken::default(), limits).unwrap();
+        assert_eq!(std::fs::read(&uexp).unwrap(), b"more", "an entry under the limit still comes out");
+    }
+
+    #[test]
+    fn a_compression_block_that_expands_past_the_block_limit_is_refused_and_leaves_no_file() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("umap.bin");
+        let limits = PakLimits { block: 4, ..PAK_LIMITS };
+        let e = entry(&pak, "Game/Content/Maps/Level.umap");
+        let refused = take_out(&mut pak, &e, &out, &CancelToken::default(), limits);
+        assert!(matches!(&refused, Err(err) if err.code == ErrorCode::OverLimit && err.message.contains("expands past")), "{refused:?}");
+        assert!(!out.exists(), "a failed copy removes the file it started");
+        let e = entry(&pak, "Game/Content/Maps/Level.umap");
+        let taken = take_out(&mut pak, &e, &out, &CancelToken::default(), PAK_LIMITS).unwrap();
+        assert_eq!(taken.0, 11, "the same block is fine within the default limit");
+    }
+
+    #[test]
+    fn a_folder_stops_at_its_cumulative_limit_and_reports_what_is_left() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let under: Vec<Entry> = pak.files.iter().filter(|e| shown(e).starts_with("Game/Content/Maps/")).cloned().collect();
+        assert_eq!(under.len(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        let limits = PakLimits { folder: 11, ..PAK_LIMITS };
+        let run = take_folder(&mut pak, &under, &plan, limits, &CancelToken::default(), &|_, _| {}).unwrap();
+        assert!(run.size_limited, "the cumulative limit stopped the call");
+        assert_eq!((run.taken, run.looked), (1, 1), "one file fits; the next one is left for a later call");
+        assert!(run.bytes <= limits.folder);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "only the taken file is on disk");
+        assert!(!folder_limitations(run.size_limited, run.policy_limited).is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_extraction_leaves_no_partial_file() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        for name in ["Game/Content/Maps/Level.umap", "Game/Content/Maps/Level.uexp"] {
+            let out = dir.path().join(name.rsplit('/').next().unwrap());
+            let e = entry(&pak, name);
+            let stopped = take_out(&mut pak, &e, &out, &cancel, PAK_LIMITS);
+            assert!(matches!(&stopped, Err(err) if err.code == ErrorCode::Cancelled), "{name}: {stopped:?}");
+            assert!(!out.exists(), "{name} left a partial file");
+        }
+    }
+
+    #[test]
+    fn data_past_the_declared_size_is_refused_whatever_the_record_says() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // A stored entry whose record now declares 2 of its 4 bytes: the 4 read are refused as they arrive.
+        let mut stored = entry(&pak, "Game/Content/Maps/Level.uexp");
+        stored.uncompressed_size = 2;
+        let out = dir.path().join("short.bin");
+        let refused = take_out(&mut pak, &stored, &out, &CancelToken::default(), PAK_LIMITS);
+        assert!(matches!(&refused, Err(err) if err.message.contains("more data than its entry declares")), "{refused:?}");
+        assert!(!out.exists());
+        // A compressed entry whose block inflates to 11 bytes against a declared 4: refused, not written.
+        let mut zlib = entry(&pak, "Game/Content/Maps/Level.umap");
+        zlib.uncompressed_size = 4;
+        let out = dir.path().join("short-block.bin");
+        let refused = take_out(&mut pak, &zlib, &out, &CancelToken::default(), PAK_LIMITS);
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(!out.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_single_file_keeps_a_linux_name_with_a_colon() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a:b.bin");
+        let e = entry(&pak, "Game/Content/Maps/Level.uexp");
+        take_out(&mut pak, &e, &out, &CancelToken::default(), PAK_LIMITS).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"more");
+    }
+
+    #[test]
+    fn unsupported_and_unsafe_entries_do_not_stop_a_folder_call_at_its_budget() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let uexp = entry(&pak, "Game/Content/Maps/Level.uexp");
+        let umap = entry(&pak, "Game/Content/Maps/Level.umap");
+        // Both refused entries declare far more than the allowance left after the first file;
+        // the supported entry after them still fits exactly and must be reached.
+        let mut unsupported = umap.clone();
+        unsupported.path = "Game/Content/Maps/Big.oodle".into();
+        unsupported.compression = "Oodle".into();
+        unsupported.uncompressed_size = 1_000;
+        let mut unsafe_name = umap.clone();
+        unsafe_name.path = "Game/Content/Maps/../escape.bin".into();
+        unsafe_name.uncompressed_size = 1_000;
+        let under = vec![uexp, unsupported, unsafe_name, umap];
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        let limits = PakLimits { folder: 15, ..PAK_LIMITS };
+        let run = take_folder(&mut pak, &under, &plan, limits, &CancelToken::default(), &|_, _| {}).unwrap();
+        assert_eq!((run.taken, run.looked), (2, 4));
+        assert!(!run.size_limited, "the refused entries did not stop the call");
+        assert_eq!((run.reasons.get("unsupported"), run.reasons.get("unsafe_name")), (Some(&1), Some(&1)), "{:?}", run.reasons);
+    }
+
+    #[test]
+    fn a_failed_staged_copy_is_charged_against_the_folder_budget() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        // Declares 10 bytes, stores 4: the copy writes those 4, then fails the size check.
+        let mut short = entry(&pak, "Game/Content/Maps/Level.uexp");
+        short.uncompressed_size = 10;
+        let umap = entry(&pak, "Game/Content/Maps/Level.umap");
+        let under = vec![short, umap];
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        // 4 charged for the failure leaves 10 of 14, so the 11-byte entry stays for a later call.
+        let limits = PakLimits { folder: 14, ..PAK_LIMITS };
+        let run = take_folder(&mut pak, &under, &plan, limits, &CancelToken::default(), &|_, _| {}).unwrap();
+        assert_eq!((run.taken, run.bytes, run.charged, run.looked), (0, 0, 4, 1));
+        assert!(run.size_limited, "the failed copy consumed part of the allowance");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing was published");
+    }
+
+    #[test]
+    fn entry_and_block_limit_refusals_report_partial_coverage() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let umap = entry(&pak, "Game/Content/Maps/Level.umap");
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        for limits in [PakLimits { entry: 5, ..PAK_LIMITS }, PakLimits { block: 4, ..PAK_LIMITS }] {
+            let run = take_folder(&mut pak, std::slice::from_ref(&umap), &plan, limits, &CancelToken::default(), &|_, _| {}).unwrap();
+            assert_eq!((run.taken, run.looked), (0, 1), "{limits:?}");
+            assert!(run.policy_limited && !run.size_limited, "{limits:?}");
+            let coverage = folder_coverage(run.looked, 1, run.policy_limited);
+            assert_eq!(coverage.status, craft_anything_evidence::CoverageStatus::Partial, "{limits:?}");
+            assert_eq!((coverage.examined, coverage.total, coverage.next_offset), (Some(1), Some(1), None));
+            let limitations = folder_limitations(run.size_limited, run.policy_limited);
+            assert!(limitations.iter().any(|l| l.message.contains("calling again will not")), "{limitations:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_file_already_on_disk_is_counted_and_left_as_it_was() {
+        let path = pak_file();
+        let mut pak = open_pak_file(&path, &|_: String| {}).unwrap();
+        let under: Vec<Entry> = pak.files.iter().filter(|e| shown(e).starts_with("Game/Content/Maps/")).cloned().collect();
+        let dir = tempfile::tempdir().unwrap();
+        let root = craft_anything_platform::fs::real_folder(&dir.path().join("out")).unwrap();
+        std::fs::write(root.join("Level.uexp"), b"keep").unwrap();
+        let plan = FolderPlan { prefix: "Game/Content/Maps/", root: &root, named: &root, limit: 500 };
+        let run = take_folder(&mut pak, &under, &plan, PAK_LIMITS, &CancelToken::default(), &|_, _| {}).unwrap();
+        assert_eq!((run.taken, run.there), (1, 1), "the .umap is taken, the .uexp already there is left");
+        assert_eq!(std::fs::read(root.join("Level.uexp")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(root.join("Level.umap")).unwrap(), b"level bytes");
+        assert!(run.refused.is_empty(), "{:?}", run.refused);
     }
 }

@@ -92,6 +92,17 @@ pub fn specs() -> Vec<ToolSpec> {
             run: rebuild_stop,
         },
         ToolSpec {
+            id: FRESH_CONVERSATION_TOOL,
+            title: "Start a new builder conversation",
+            summary: "Have a project's next builder turn start a new conversation instead of continuing the saved one. A long conversation is sent again on every turn, so it costs more each time; the new one gets the brief and what the project kept of the earlier conversation, and carries on from what's in the project. Asking deletes nothing, and the project's files stay; once the new conversation is under way it replaces the saved one (an API builder's transcript.json is overwritten). Refused while the project is building or waiting to build in this session; takes effect from the next build, also from the CLI and over MCP, and the project's feed says so.",
+            beginner: "Lets the builder start its next turn with a fresh conversation, which costs less.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM.union(Effects::MUTATES_PROJECT),
+            requires: Requires::Nothing,
+            input_schema: schema_of::<ProjectParams>,
+            run: rebuild_conversation_restart,
+        },
+        ToolSpec {
             id: QUESTION_TOOL,
             title: "Ask about a build",
             summary: "Ask a question about a project's build (\"where are the latest files?\", \"why this engine?\") without starting a build or a round, and without changing anything. Claude Code answers from a copy of the builder's own session, which isn't kept, reading files only (none in Clean room); an AI with an API key answers with the tools that change nothing. Other coding agents are refused: name an AI that can answer in `backend`. Safe while a build runs: it doesn't interrupt it. Returns the answer, how it was answered and its cost, and keeps it in the project (`rebuild_questions_list`); `usage_not_kept` says why when the cost couldn't be added to the project's usage.",
@@ -273,7 +284,7 @@ fn engine(ctx: &Ctx<'_>) -> Option<Arc<Engine>> {
 fn refresh(ctx: &Ctx<'_>, set: &mut RunSet) {
     set.set_limit(ctx.session.settings.build.parallel);
     if let Some(engine) = engine(ctx) {
-        let hub = AiHub::with_stores(engine, ctx.session.config_dir().join("config.toml"), crate::KeyStore::system());
+        let hub = AiHub::for_session(engine, ctx.session);
         let _ = set.poll(&hub);
     }
 }
@@ -313,7 +324,7 @@ fn rebuild_question_ask(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let mut settings = ctx.session.settings.clone();
     settings.deep_mode = !ctx.session.clean_room();
     let answered = super::question::ask(
-        &AiHub::new(engine),
+        &AiHub::for_session(engine, ctx.session),
         &settings,
         Some(crate::failure_log::dir_in(&ctx.session.config_dir())),
         &ws,
@@ -489,13 +500,13 @@ fn rebuild_start(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     };
     // A tool runs with the session locked, so the hub reads the saved file: use this session's
     // config file (the person's own in the app), not the machine's default one.
-    let hub = AiHub::with_stores(engine, ctx.session.config_dir().join("config.toml"), crate::KeyStore::system());
+    let hub = AiHub::for_session(engine, ctx.session);
     let mut out = match set.start(&hub, ws, opts)? {
         Started::Running => json!({"project": root.display().to_string(), "started": true}),
         Started::Queued { position } => {
             // It starts when a place comes free, whether or not another tool is called.
             drop(set);
-            runs::keep_queue_moving(&runs.0, &hub.engine, ctx.session.config_dir().join("config.toml"), QUEUE_TICK);
+            runs::keep_queue_moving(&runs.0, &hub.engine, ctx.session.config_dir().join("config.toml"), hub.keys.clone(), QUEUE_TICK);
             json!({"project": root.display().to_string(), "started": false, "queued": position})
         }
     };
@@ -568,6 +579,19 @@ fn rebuild_note_withdraw(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput,
         Some(note) => Ok(ToolOutput::Value(json!({"withdrawn": note.text}))),
         None => Err(ToolError::new(ErrorCode::BadInput, format!("Note {} isn't waiting: the agent has read it, or it isn't from this session.", p.id))),
     }
+}
+
+/// The tool that makes a project's next builder turn start a new conversation (#2436).
+pub const FRESH_CONVERSATION_TOOL: &str = "rebuild_conversation_restart";
+
+fn rebuild_conversation_restart(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ProjectParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    let runs = runs(ctx);
+    let mut set = runs.0.lock().unwrap_or_else(PoisonError::into_inner);
+    refresh(ctx, &mut set);
+    set.start_fresh_conversation(&mut ws)?;
+    Ok(ToolOutput::Value(json!({"project": ws.root.display().to_string(), "fresh_conversation": true})))
 }
 
 fn rebuild_stop(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -940,6 +964,28 @@ mod tests {
             .unwrap();
         assert_eq!(set["builder"], "Claude");
         assert_eq!(Workspace::open(&ws.root).unwrap().manifest.builder.as_deref(), Some("Claude"));
+    }
+
+    /// #2436 review: asking for a new builder conversation reads no target, so it runs in Clean
+    /// room, the default mode; asking again saves nothing new and says it once in the feed.
+    #[test]
+    fn a_new_builder_conversation_is_asked_for_in_clean_room() {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = craft_anything_engine::testing::session();
+        s.settings.deep_mode = false;
+        assert!(s.clean_room());
+        let e = Engine::shared(s, specs());
+        let ws = Workspace::create(d.path(), "Notes", "A notes app", TargetRef::None).unwrap();
+        for _ in 0..2 {
+            let set = e.call(FRESH_CONVERSATION_TOOL, json!({"project": ws.root}), CallOptions::new(Caller::Cli)).unwrap();
+            assert_eq!(set.to_json()["result"]["fresh_conversation"], true);
+        }
+        let ws = Workspace::open(&ws.root).unwrap();
+        assert!(ws.manifest.fresh_conversation);
+        let note = craft_anything_engine::workspace::FRESH_CONVERSATION_NOTE;
+        let said = craft_anything_engine::feed::load(&ws);
+        let said = said.iter().filter(|i| matches!(i, craft_anything_engine::feed::FeedItem::Step { text, .. } if text == note)).count();
+        assert_eq!(said, 1);
     }
 
     /// With nothing able to build, the tool still reads the choice and still accepts `default`:

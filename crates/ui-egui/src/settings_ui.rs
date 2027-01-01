@@ -16,8 +16,19 @@ const FRAME: f32 = 18.0;
 
 /// Draws the Settings modal and the content for its selected tab.
 pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
+    // Reopening Settings re-reads the saved-key state: a keychain unlocked since the last
+    // look must not keep showing the unreadable warning it left behind.
+    let was_open = ctx.data_mut(|d| {
+        let id = egui::Id::unique("settings-was-open");
+        let was = d.get_temp::<bool>(id).unwrap_or(false);
+        d.insert_temp(id, app.state.settings_open);
+        was
+    });
     if !app.state.settings_open {
         return;
+    }
+    if !was_open {
+        app.check_backend_keys();
     }
     let t = Tokens::get(ctx);
     let mut open = true;
@@ -540,6 +551,10 @@ fn engines(app: &mut CraftApp, ui: &mut Ui) {
     row(ui, "Ghidra", "Adds its decompiler to Deep mode. Craft Anything can download and set it up for you.", |ui| {
         crate::engine_ui::ghidra_status(app, ui);
     });
+    // Under the row, at the page's full width: it holds a path and a command.
+    if crate::engine_ui::no_decompiler_note(app, ui) {
+        ui.add_space(theme::space::MD);
+    }
     row(
         ui,
         "Memory for Ghidra",
@@ -990,7 +1005,7 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                 // backends keep their controls.
                 ui.add_space(theme::space::SM);
                 ui.add_enabled_ui(!app.backend_key_pending.contains(&b.name), |ui| {
-                    let saved = app.backend_keys.as_ref().and_then(|keys| keys.get(&b.name).copied()) == Some(true);
+                    let key_state = app.backend_keys.as_ref().and_then(|keys| keys.get(&b.name).copied());
                     let key = key_drafts.entry(b.name.clone()).or_default();
                     controls(ui, |ui| {
                         let width = ui.available_width().clamp(0.0, 260.0);
@@ -1001,13 +1016,49 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                             // Keep the draft until the save succeeds; a failure must not lose it.
                             save_key = Some((b.name.clone(), k));
                         }
-                        if saved {
-                            widgets::pill(ui, "Key saved", t.success, t.raised);
-                            if widgets::ghost(ui, None, "Forget the key").clicked() {
-                                forget_key = Some(b.name.clone());
+                        match key_state {
+                            Some(craft_anything_ai::BackendKeyState::Saved) => {
+                                widgets::pill(ui, "Key saved", t.success, t.raised);
                             }
+                            Some(craft_anything_ai::BackendKeyState::NeedsReentry) => {
+                                widgets::pill(ui, "Saved key needs re-entry", t.warning, t.raised);
+                            }
+                            Some(craft_anything_ai::BackendKeyState::Unreadable) => {
+                                widgets::pill(ui, "Saved key couldn't be read", t.warning, t.raised);
+                            }
+                            Some(craft_anything_ai::BackendKeyState::Absent) | None => {}
+                        }
+                        if matches!(
+                            key_state,
+                            Some(
+                                craft_anything_ai::BackendKeyState::Saved
+                                    | craft_anything_ai::BackendKeyState::NeedsReentry
+                                    | craft_anything_ai::BackendKeyState::Unreadable
+                            )
+                        ) && widgets::ghost(ui, None, "Forget the key").clicked()
+                        {
+                            forget_key = Some(b.name.clone());
                         }
                     });
+                    // A held-back key is never sent, so say what entering it again does here,
+                    // where it is entered, instead of leaving a 401 to be read as a rejected key.
+                    match key_state {
+                        Some(craft_anything_ai::BackendKeyState::NeedsReentry) => {
+                            ui.label(
+                                RichText::new(tr(
+                                    "A key is saved for this AI, but not for this address, so it isn't sent. Enter it again above to use it here, or forget it if this server needs no key.",
+                                ))
+                                .color(t.warning),
+                            );
+                        }
+                        Some(craft_anything_ai::BackendKeyState::Unreadable) => {
+                            ui.label(
+                                RichText::new(tr("Whether a key is saved for this AI couldn't be read, so no saved key is sent. Unlock the system keychain, then reopen Settings."))
+                                    .color(t.warning),
+                            );
+                        }
+                        _ => {}
+                    }
                 });
             }
             ui.add_space(theme::space::MD);
@@ -1253,16 +1304,18 @@ fn ai(app: &mut CraftApp, ui: &mut Ui) {
                     }
                 }
             } else if !d.needs_key && widgets::primary(&mut right_ui, "Add").clicked() {
-                app.add_backend_with_options(d.suggestion.clone(), options.clone(), None);
+                let config = card_config(app, &d);
+                app.add_backend_with_options(config, options.clone(), None);
             }
             let right = right_ui.min_rect();
             // Nothing on the right (a key to paste below instead): the text takes the whole width.
             let text_right = if right.width() > 0.0 { right.left() - ui.spacing().item_spacing.x } else { top.right() };
             let mut left_ui =
                 ui.new_child(egui::UiBuilder::new().max_rect(top.with_max_x(text_right.max(top.left()))).layout(egui::Layout::top_down(egui::Align::Min)));
+            let reason = crate::detect_tabs::reason_words(&d);
             left_ui.add(egui::Label::new(RichText::new(&d.suggestion.name).font(theme::medium(theme::SMALL))).wrap());
             left_ui.add(
-                egui::Label::new(RichText::new(&d.reason).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
+                egui::Label::new(RichText::new(&reason).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap(),
             );
             ui.advance_cursor_after_rect(left_ui.min_rect().union(right));
             // A host from ~/.ssh/config may run the agent under another name or path: give it
@@ -1312,6 +1365,11 @@ fn kind_label(b: &BackendConfig) -> String {
     }
 }
 
+/// On a card that is ready because its key is in the environment: lists the service's models.
+const CHOOSE_MODEL: &str = "Choose a model";
+/// Beside the reason why that list didn't come.
+const TRY_AGAIN: &str = "Try again";
+
 /// How a card that asks for a key looks: its field, and the button that adds it.
 pub(crate) struct KeyCard {
     pub first_run: bool,
@@ -1320,8 +1378,24 @@ pub(crate) struct KeyCard {
     pub connect: &'static str,
 }
 
+/// The AI a card adds, with the model picked on it when there is one to be seen. The pick stays: the
+/// card is there until the AI is added, and a second press adds the same.
+pub(crate) fn card_config(app: &CraftApp, d: &Detected) -> BackendConfig {
+    let mut config = d.suggestion.clone();
+    if let Some(choice) = app.card_models.get(&config.name)
+        && choice.shown()
+        && !choice.chosen().is_empty()
+    {
+        config.model = choice.chosen().to_string();
+    }
+    config
+}
+
 /// The key field of a card, then (once a key has been pasted) the models it offers, then the button
 /// that adds the AI with the one chosen. First run and Settings share it.
+///
+/// A card that is ready because its key is in the environment lists its models when asked to:
+/// showing the card alone sends that key nowhere.
 pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: KeyCard) {
     let name = d.suggestion.name.clone();
     let key = {
@@ -1332,18 +1406,30 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
         widgets::named(r, &trf("{name} key", &[("name", &name)]));
         key.trim().to_string()
     };
-    let ask = model_pick::key_looks_real(&key).then(|| Ask { kind: d.suggestion.kind, base_url: d.suggestion.base_url.clone(), key: key.clone() });
-    let listing = ask.is_some();
     let slot = Slot::Card(name.clone());
+    let ask_with = |key: String| Ask { kind: d.suggestion.kind, base_url: d.suggestion.base_url.clone(), key };
+    let ask = if model_pick::key_looks_real(&key) {
+        Some(ask_with(key.clone()))
+    } else {
+        // No key given: the listing takes the one in the environment.
+        (!d.needs_key && model_pick::choice_mut(app, &slot).wanted).then(|| ask_with(String::new()))
+    };
+    let listing = ask.is_some();
     model_pick::drive(app, ui, &slot, ask, &d.suggestion.model, model_pick::Start::Chat);
     ui.add_space(theme::space::XS);
-    let mut connect = false;
+    let (mut connect, mut choose) = (false, false);
     let height = widgets::control_height();
     // Keep the model picker and button centred; stack them if a narrow card cannot fit both.
     let size = theme::ControlSize::Medium;
-    let button_width = widgets::label_galley(ui, &tr(card.connect), size.text(), Tokens::get(ui.ctx()).text).size().x + 2.0 * size.pad_x();
+    let text_width = |label: &str| widgets::label_galley(ui, &tr(label), size.text(), Tokens::get(ui.ctx()).text).size().x;
+    let button_width = text_width(card.connect) + 2.0 * size.pad_x();
     let gap = ui.spacing().item_spacing.x;
-    let narrow = listing && ui.available_width() < button_width + gap + 80.0;
+    let beside = match (listing, d.needs_key) {
+        (true, _) => Some(80.0),
+        (false, false) => Some(text_width(CHOOSE_MODEL)),
+        (false, true) => None,
+    };
+    let narrow = beside.is_some_and(|w| ui.available_width() < button_width + gap + w);
     let actions = |ui: &mut Ui| {
         connect = widgets::primary_icon(ui, None, card.connect, !key.is_empty()).clicked() && !key.is_empty();
         if listing {
@@ -1351,6 +1437,10 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 model_pick::model_picker(ui, ("card-model", &name), model_pick::choice_mut(app, &slot), width);
             });
+        } else if !d.needs_key {
+            // Where the picker comes, under the start of the key field. The picker's typing field has the
+            // same id there, so it takes over the link's keyboard focus.
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| choose = widgets::link(ui, CHOOSE_MODEL).clicked());
         }
     };
     if narrow {
@@ -1358,18 +1448,33 @@ pub(crate) fn key_controls(app: &mut CraftApp, ui: &mut Ui, d: &Detected, card: 
     } else {
         ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), height), egui::Layout::right_to_left(egui::Align::Center), actions);
     }
+    let mut again = None;
     if listing {
-        model_pick::status_line(ui, model_pick::choice_mut(app, &slot), None);
+        let choice = model_pick::choice_mut(app, &slot);
+        // With the key in the environment nothing can be typed that would ask again.
+        let failed = key.is_empty() && choice.error.is_some();
+        let words = widgets::label_galley(ui, &tr(TRY_AGAIN), theme::CAPTION, Tokens::get(ui.ctx()).text).size().x;
+        let width = ui.available_width() - if failed { words + gap } else { 0.0 };
+        let line = Vec2::new(ui.available_width(), model_pick::STATUS_H);
+        ui.allocate_ui_with_layout(line, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            model_pick::status_line_w(ui, choice, None, width, false);
+            if failed {
+                again = Some(widgets::caption_link(ui, TRY_AGAIN)).filter(egui::Response::clicked);
+            }
+        });
+    }
+    if choose || again.is_some() {
+        let choice = model_pick::choice_mut(app, &slot);
+        choice.want(ask_with(String::new()));
+        // This link goes while the list is on its way.
+        choice.focus_field = again.is_some_and(|link| link.has_focus());
+        ui.ctx().request_repaint();
     }
     if connect {
-        let mut config = d.suggestion.clone();
-        let chosen = model_pick::choice_mut(app, &slot).chosen().to_string();
-        if !chosen.is_empty() {
-            config.model = chosen;
-        }
+        let config = card_config(app, d);
+        app.card_models.remove(&name);
         // The key goes to the keychain; the app keeps no copy of it.
         app.key_inputs.remove(&name);
-        app.card_models.remove(&name);
         app.add_backend(config, Some(key));
     }
 }
@@ -2369,13 +2474,22 @@ mod tests {
                 .join("\n")
         };
 
-        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), true)]));
+        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), craft_anything_ai::BackendKeyState::Saved)]));
         let text = render(&mut app);
         assert!(text.contains("Key saved"), "a saved key says so: {text}");
         assert!(text.contains("Forget the key"), "and can be forgotten without removing the AI: {text}");
         assert!(text.contains("API key (stored in your system keychain)"), "and replaced without forgetting it first: {text}");
 
-        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), false)]));
+        // A key saved before destinations were recorded, or for another address, is held back:
+        // Settings says it needs entering again, and it can still be forgotten.
+        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), craft_anything_ai::BackendKeyState::NeedsReentry)]));
+        let text = render(&mut app);
+        assert!(text.contains("Saved key needs re-entry"), "a held-back key says so: {text}");
+        assert!(text.contains("isn't sent"), "and that it isn't sent: {text}");
+        assert!(text.contains("Forget the key"), "and can be forgotten: {text}");
+        assert!(!text.contains("Key saved"), "but not as a usable saved key: {text}");
+
+        app.backend_keys = Some(BTreeMap::from([("OpenAI test".to_string(), craft_anything_ai::BackendKeyState::Absent)]));
         let text = render(&mut app);
         assert!(text.contains("API key (stored in your system keychain)"), "a backend without one asks for it: {text}");
         assert!(text.contains("Save"));
@@ -2390,7 +2504,7 @@ mod tests {
             ssh_host: None,
             enabled: true,
         }];
-        app.backend_keys = Some(BTreeMap::from([("Local test".to_string(), false)]));
+        app.backend_keys = Some(BTreeMap::from([("Local test".to_string(), craft_anything_ai::BackendKeyState::Absent)]));
         let text = render(&mut app);
         assert!(text.contains("API key (stored in your system keychain)"), "a local server can take a key too: {text}");
 
@@ -2402,7 +2516,7 @@ mod tests {
             ssh_host: None,
             enabled: true,
         }];
-        app.backend_keys = Some(BTreeMap::from([("Agent test".to_string(), false)]));
+        app.backend_keys = Some(BTreeMap::from([("Agent test".to_string(), craft_anything_ai::BackendKeyState::Absent)]));
         let text = render(&mut app);
         assert!(!text.contains("Key saved"));
         assert!(!text.contains("Forget the key"));
@@ -2416,11 +2530,21 @@ mod tests {
 
         let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
         app.backend_keys_request = 2;
-        app.backend_keys = Some(BTreeMap::from([("OpenAI".to_string(), true)]));
-        app.handle_done(Finished { job: 1, result: Ok(Done::BackendKeys { request: 1, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&true), "the newer state stays");
-        app.handle_done(Finished { job: 2, result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), false)]) }) });
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "the current check applies");
+        app.backend_keys = Some(BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]));
+        app.handle_done(Finished {
+            job: 1,
+            result: Ok(Done::BackendKeys { request: 1, keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]) }),
+        });
+        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&craft_anything_ai::BackendKeyState::Saved), "the newer state stays");
+        app.handle_done(Finished {
+            job: 2,
+            result: Ok(Done::BackendKeys { request: 2, keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]) }),
+        });
+        assert_eq!(
+            app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")),
+            Some(&craft_anything_ai::BackendKeyState::Absent),
+            "the current check applies"
+        );
     }
 
     /// #3102: an AI whose key was just saved can be asked at once, so which keys are missing is read
@@ -2459,14 +2583,18 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), false)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]),
                 error: Some("keychain is locked".into()),
                 saved_key: None,
                 forgot: false,
             }),
         });
         assert_eq!(app.backend_key_inputs.get("OpenAI").map(String::as_str), Some("sk-draft"), "a failure keeps the draft");
-        assert_eq!(app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")), Some(&false), "a failure still refreshes the shown status");
+        assert_eq!(
+            app.backend_keys.as_ref().and_then(|keys| keys.get("OpenAI")),
+            Some(&craft_anything_ai::BackendKeyState::Absent),
+            "a failure still refreshes the shown status"
+        );
 
         app.backend_key_inputs.insert("OpenAI".into(), "sk-edited".into());
         app.handle_done(Finished {
@@ -2474,7 +2602,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]),
                 error: None,
                 saved_key: Some("sk-saved".into()),
                 forgot: false,
@@ -2488,7 +2616,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]),
                 error: None,
                 saved_key: Some("sk-saved".into()),
                 forgot: false,
@@ -2502,7 +2630,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), true)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Saved)]),
                 error: Some("keychain is locked".into()),
                 saved_key: None,
                 forgot: true,
@@ -2515,7 +2643,7 @@ mod tests {
             result: Ok(Done::BackendKeyResult {
                 request: 1,
                 name: "OpenAI".into(),
-                keys: BTreeMap::from([("OpenAI".to_string(), false)]),
+                keys: BTreeMap::from([("OpenAI".to_string(), craft_anything_ai::BackendKeyState::Absent)]),
                 error: None,
                 saved_key: None,
                 forgot: true,
@@ -2618,7 +2746,7 @@ mod tests {
     #[test]
     fn identical_model_names_are_shown_once_in_the_shared_picker() {
         use craft_anything_ai::{AgentModel, BackendEntry, ModelContext};
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         let context = ModelContext {
             backend: BackendEntry {
                 config: BackendConfig {
@@ -2645,7 +2773,7 @@ mod tests {
         };
         // Fonts installed in a pass bind from the next one: draw from the second pass.
         let mut fonts = false;
-        let mut harness = Harness::builder().build_ui(move |ui| {
+        let mut harness = crate::test_harness::builder().build_ui(move |ui| {
             if !std::mem::replace(&mut fonts, true) {
                 theme::install_fonts(ui.ctx());
                 return;
@@ -2662,7 +2790,7 @@ mod tests {
     #[test]
     fn shared_picker_warnings_name_the_configured_agent() {
         use craft_anything_ai::{BackendEntry, ModelContext};
-        use egui_kittest::{Harness, kittest::Queryable};
+        use egui_kittest::kittest::Queryable;
         for (agent, name) in [("copilot", "GitHub Copilot"), ("opencode", "OpenCode")] {
             let context = ModelContext {
                 backend: BackendEntry {
@@ -2680,7 +2808,7 @@ mod tests {
             };
             let mut picker = AgentModelPicker { request: 1, context, model: Some("missing-model".into()), thinking: None, result: Some(Ok(Vec::new())) };
             let mut fonts = false;
-            let harness = Harness::builder().build_ui(move |ui| {
+            let harness = crate::test_harness::builder().build_ui(move |ui| {
                 if !std::mem::replace(&mut fonts, true) {
                     theme::install_fonts(ui.ctx());
                     return;
@@ -3092,10 +3220,7 @@ mod model_options_tests {
     #[test]
     fn env_detected_providers_allow_pasting_a_custom_key_in_settings() {
         use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
+        use egui_kittest::kittest::{NodeT, Queryable};
 
         let tmp = tempfile::tempdir().unwrap();
         let keys_path = tmp.path().join("keys.toml");
@@ -3114,6 +3239,7 @@ mod model_options_tests {
                 },
                 reason: "Found OPENAI_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3126,6 +3252,7 @@ mod model_options_tests {
                 },
                 reason: "Found REQUESTY_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3138,6 +3265,7 @@ mod model_options_tests {
                 },
                 reason: "Paste a key from Google AI Studio.".into(),
                 needs_key: true,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3150,6 +3278,7 @@ mod model_options_tests {
                 },
                 reason: "Found Ollama running with 2 models.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3162,11 +3291,12 @@ mod model_options_tests {
                 },
                 reason: "Found the claude command on this computer.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
         ]);
 
         let mut ready = false;
-        let mut h = Harness::builder().with_size(egui::vec2(720.0, 900.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(720.0, 900.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if !ready {
                     CraftApp::setup_context(ui.ctx());
@@ -3227,13 +3357,19 @@ mod model_options_tests {
         assert!(h.state().hub.backends().iter().any(|b| b.name == "OpenAI"), "OpenAI backend was added");
         assert!(h.state().hub.saved_backend_key("OpenAI").unwrap(), "pasted key was saved to the key store");
         let store = KeyStore::file_only(keys_path.clone());
+        // The same provider default the test added above (no base address: OpenAI's own).
+        let openai_config =
+            BackendConfig { name: "OpenAI".into(), kind: BackendKind::Openai, model: "gpt-4o".into(), base_url: None, ssh_host: None, enabled: true };
+        let openai_entry = craft_anything_ai::BackendEntry { config: openai_config.clone(), options: Default::default() };
         assert_eq!(
-            store.resolve_with("OpenAI", BackendKind::Openai, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
+            store.resolve_for_with("OpenAI", &openai_entry, |v| (v == "OPENAI_API_KEY").then(|| "sk-stale-env".into())).as_deref(),
             Some("sk-custom-override"),
             "pasted key must win over a stale OPENAI_API_KEY environment variable"
         );
+        let unpasted_entry =
+            craft_anything_ai::BackendEntry { config: BackendConfig { name: "Unpasted".into(), ..openai_config }, options: Default::default() };
         assert_eq!(
-            store.resolve_with("Unpasted", BackendKind::Openai, |v| (v == "OPENAI_API_KEY").then(|| "sk-from-env".into())).as_deref(),
+            store.resolve_for_with("Unpasted", &unpasted_entry, |v| (v == "OPENAI_API_KEY").then(|| "sk-from-env".into())).as_deref(),
             Some("sk-from-env"),
             "a backend added without pasting still falls back to the environment variable"
         );
@@ -3278,10 +3414,7 @@ mod model_options_tests {
     #[test]
     fn first_run_allows_pasting_a_custom_key_for_env_detected_provider() {
         use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
-        use egui_kittest::{
-            Harness,
-            kittest::{NodeT, Queryable},
-        };
+        use egui_kittest::kittest::{NodeT, Queryable};
 
         let tmp = tempfile::tempdir().unwrap();
         let keys_path = tmp.path().join("keys.toml");
@@ -3301,6 +3434,7 @@ mod model_options_tests {
                 },
                 reason: "Found OPENAI_API_KEY in your environment".into(),
                 needs_key: false,
+                reason_parts: None,
             },
             Detected {
                 suggestion: BackendConfig {
@@ -3313,11 +3447,12 @@ mod model_options_tests {
                 },
                 reason: "Found Ollama running.".into(),
                 needs_key: false,
+                reason_parts: None,
             },
         ]);
 
         let mut ready = false;
-        let mut h = Harness::builder().with_size(egui::vec2(820.0, 900.0)).build_ui_state(
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(820.0, 900.0)).build_ui_state(
             move |ui, app: &mut CraftApp| {
                 if !ready {
                     CraftApp::setup_context(ui.ctx());
@@ -3358,5 +3493,187 @@ mod model_options_tests {
         assert!(h.state().hub.saved_backend_key("OpenAI").unwrap());
         let stored = std::fs::read_to_string(&keys_path).unwrap_or_default();
         assert!(stored.contains("sk-first-run-key"), "{stored}");
+    }
+
+    /// Settings → AI or the first run, with one card that is ready because its key is in the
+    /// environment, after a second and a half on screen.
+    fn ready_card(first_run: bool) -> (tempfile::TempDir, egui_kittest::Harness<'static, CraftApp>) {
+        use craft_anything_ai::{AiHub, BackendConfig, BackendKind, Detected, KeyStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        let keys = KeyStore::file_only(tmp.path().join("keys.toml"));
+        app.hub = std::sync::Arc::new(AiHub::with_stores(app.engine.clone(), tmp.path().join("settings.toml"), keys));
+        app.backends.clear();
+        app.state.first_run = crate::state::FirstRunStep::Brain;
+        app.detected = Some(vec![Detected {
+            suggestion: BackendConfig {
+                name: "OpenRouter".into(),
+                kind: BackendKind::Openrouter,
+                model: "usual/model".into(),
+                // Not the service's own address, so a key in this computer's environment is never used.
+                base_url: Some("http://127.0.0.1:9/v1".into()),
+                ssh_host: None,
+                enabled: true,
+            },
+            reason: "Found OPENROUTER_API_KEY in your environment".into(),
+            needs_key: false,
+            reason_parts: None,
+        }]);
+        let mut ready = false;
+        let mut h = crate::test_harness::builder().with_size(egui::vec2(820.0, 900.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+            move |ui, app: &mut CraftApp| {
+                if !ready {
+                    CraftApp::setup_context(ui.ctx());
+                    ready = true;
+                    return;
+                }
+                if first_run {
+                    crate::first_run::show(app, ui);
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| ai(app, ui));
+                }
+            },
+            app,
+        );
+        h.run_steps(100);
+        (tmp, h)
+    }
+
+    /// The service's answer to the listing that the card waits for.
+    fn models_arrive(h: &mut egui_kittest::Harness<'_, CraftApp>, models: &[&str]) {
+        use crate::model_pick::{Slot, listed};
+        let seq = h.state().card_models["OpenRouter"].awaiting.expect("the models were asked for");
+        let models = models.iter().map(|m| craft_anything_ai::openai::ListedModel::plain((*m).into())).collect();
+        listed(h.state_mut(), &Slot::Card("OpenRouter".into()), seq, Ok(models));
+        h.run_steps(2);
+    }
+
+    /// The card's model control: the first run has a form with one of its own below.
+    fn card_model<'t>(h: &'t egui_kittest::Harness<'_, CraftApp>) -> egui_kittest::Node<'t> {
+        use egui_kittest::kittest::Queryable;
+        let key = h.get_by_label("OpenRouter key").rect().bottom();
+        let below = |n: &egui_kittest::Node| (n.rect().top() - key).abs();
+        h.get_all_by_label("Model").min_by(|a, b| below(a).total_cmp(&below(b))).expect("a model control")
+    }
+
+    /// The model of the AI that the card's own button adds.
+    fn added_model(h: &mut egui_kittest::Harness<'_, CraftApp>, button: &str) -> String {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        // Twice, as a double click does: the card is there until the AI is added.
+        for _ in 0..2 {
+            h.get_all_by_label(button).find(|n| !n.accesskit_node().is_disabled()).expect("the card is ready").click();
+            h.run_steps(2);
+        }
+        let started = std::time::Instant::now();
+        while !h.state().jobs.list.is_empty() && started.elapsed() < std::time::Duration::from_secs(5) {
+            for finished in h.state_mut().jobs.poll() {
+                h.state_mut().handle_done(finished);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let added = h.state().hub.backends();
+        assert_eq!(added.len(), 1, "one AI is added");
+        added[0].model.clone()
+    }
+
+    /// A card that is ready because its key is in the environment lists the service's models once
+    /// it is asked to, and adds the AI with the one picked, in Settings → AI and on the first run.
+    #[test]
+    fn a_card_ready_by_an_environment_key_picks_a_model() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        for (first_run, add) in [(false, "Add"), (true, "Use this")] {
+            let (_tmp, mut h) = ready_card(first_run);
+            assert!(h.state().jobs.list.is_empty(), "showing the card sends the key nowhere");
+            let (field, choose) = (h.get_by_label("OpenRouter key").rect(), h.get_by_label("Choose a model").rect());
+            assert!((choose.left() - field.left()).abs() < 1.0, "the link {choose:?} starts where the field {field:?} does");
+
+            // By keyboard: the control that takes the link's place, and then the list, has the focus.
+            h.get_by_label("Choose a model").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+            assert!(card_model(&h).is_focused(), "the typing field takes over the link's focus");
+            let looking = h.get_by_label("Looking for models…");
+            assert_eq!(looking.accesskit_node().live(), egui::accesskit::Live::Polite, "the answer to the click is announced");
+            models_arrive(&mut h, &["usual/model", "other/model"]);
+            let list = card_model(&h);
+            assert_eq!(list.accesskit_node().role(), egui::accesskit::Role::ComboBox);
+            assert!(list.is_focused(), "the list takes over the typing field's focus");
+            list.click();
+            h.run_steps(2);
+            h.get_by_label("other/model").click();
+            h.run_steps(2);
+            assert_eq!(added_model(&mut h, add), "other/model", "{add} takes the model picked");
+            assert!(!h.state().hub.saved_backend_key("OpenRouter").unwrap(), "the key stays in the environment");
+        }
+    }
+
+    /// A list that didn't come can be asked for again: with the key in the environment there is
+    /// nothing to type that would do it.
+    #[test]
+    fn a_card_asks_again_for_a_list_that_did_not_come() {
+        use craft_anything_engine::evidence::{ErrorCode, ToolError};
+        use egui_kittest::kittest::Queryable;
+
+        for first_run in [false, true] {
+            let (_tmp, mut h) = ready_card(first_run);
+            h.get_by_label("Choose a model").click();
+            h.run_steps(3);
+            let (seq, below) = (h.state().card_models["OpenRouter"].awaiting.expect("the models were asked for"), card_model(&h).rect());
+            assert!(h.query_by_label("Try again").is_none());
+            let refused = ToolError::new(ErrorCode::TimedOut, "no answer");
+            crate::model_pick::listed(h.state_mut(), &crate::model_pick::Slot::Card("OpenRouter".into()), seq, Err(refused));
+            h.run_steps(2);
+            assert!(h.query_by_label("no answer").is_some() && card_model(&h).rect() == below, "the reason is told in its place");
+            h.get_by_label("Try again").focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(3);
+            assert_ne!(h.state().card_models["OpenRouter"].awaiting, Some(seq), "a new request");
+            assert!(h.query_by_label("Try again").is_none() && card_model(&h).is_focused(), "the model field has the focus of the link that is gone");
+            models_arrive(&mut h, &["usual/model", "other/model"]);
+            assert!(card_model(&h).is_focused());
+        }
+    }
+
+    /// A model typed on a card is the one it adds: also when the list comes after it, and not once
+    /// the field it was typed in is gone.
+    #[test]
+    fn a_model_typed_on_a_card_is_used_while_it_shows() {
+        use egui_kittest::kittest::Queryable;
+
+        let (_tmp, mut h) = ready_card(false);
+        h.get_by_label("Choose a model").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        h.get_by_label("Model").type_text("typed/mod");
+        h.run_steps(2);
+        models_arrive(&mut h, &["usual/model", "other/model"]);
+        let field = h.get_by_label("Custom model");
+        assert!(field.is_focused(), "the typing goes on beside the list");
+        field.type_text("el");
+        h.run_steps(2);
+        assert_eq!(added_model(&mut h, "Add"), "typed/model");
+
+        let (_tmp, mut h) = ready_card(false);
+        h.state_mut().key_inputs.insert("OpenRouter".into(), "sk-another-key".into());
+        h.run_steps(2);
+        h.get_by_label("Model").focus();
+        h.run_steps(2);
+        h.get_by_label("Model").type_text("typed/model");
+        h.run_steps(2);
+        h.state_mut().key_inputs.clear();
+        h.run_steps(2);
+        assert!(h.query_by_label("Model").is_none(), "without that key there is nothing to list");
+        h.state_mut().key_inputs.insert("OpenRouter".into(), "sk-another-key".into());
+        h.run_steps(100);
+        models_arrive(&mut h, &["usual/model", "other/model"]);
+        assert_eq!(h.get_by_label("Custom model").value().as_deref(), Some("typed/model"), "the name that came back with the field stays");
+        h.state_mut().key_inputs.clear();
+        h.run_steps(2);
+        assert_eq!(added_model(&mut h, "Add"), "usual/model");
     }
 }

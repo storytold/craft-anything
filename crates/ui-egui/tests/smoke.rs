@@ -1,5 +1,7 @@
 //! UI smoke tests: every screen draws, the main controls work, and nothing blocks or panics.
 
+mod support;
+
 use craft_anything_ai::{BackendConfig, BackendKind};
 use craft_anything_engine::{Mode, TargetKind};
 use craft_anything_ui_egui::state::{ChatItem, FirstRunStep, RailKind, Screen};
@@ -13,7 +15,7 @@ fn harness(make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftA
 }
 
 fn harness_sized(size: egui::Vec2, make: impl FnOnce() -> CraftApp + 'static) -> Harness<'static, CraftApp> {
-    Harness::builder().with_size(size).with_max_steps(32).build_eframe(move |cc| {
+    support::builder().with_size(size).with_max_steps(32).build_eframe(move |cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         make()
     })
@@ -189,6 +191,7 @@ fn found(name: &str, kind: BackendKind, needs_key: bool) -> craft_anything_ai::D
         suggestion: BackendConfig { name: name.into(), kind, model: "fixture".into(), base_url: None, ssh_host: None, enabled: true },
         reason: "Controlled discovery result".into(),
         needs_key,
+        reason_parts: None,
     }
 }
 
@@ -357,7 +360,7 @@ fn make_offers_the_ai_that_takes_a_games_files_out_in_deep_mode() {
     h.state_mut().missing_key.insert("Hosted".into());
     h.run_steps(3);
     h.get_by_label("After the study, this AI takes the game's own files out for the builder. For everything you make, like Extracts in Settings → AI.");
-    // The label and the drop-down share the name, as "Built by" does: the drop-down is the second.
+    // The label and the drop-down share the name: the drop-down is the second.
     h.get_all_by_label("Extracted by").last().unwrap().click();
     h.run_steps(2);
     assert!(h.query_by_label("Hosted").is_none(), "a hosted AI without its key can't start the extraction");
@@ -507,6 +510,7 @@ fn ghidra_is_looked_up_once_and_again_only_when_asked() {
             state: GhidraState::Ready,
             install: Some(GhidraInstall { launcher: found, source: GhidraSource::UserFolder, version_hint: None }),
             java: GhidraJava::Missing,
+            missing_decompiler: None,
         });
         a
     });
@@ -534,6 +538,67 @@ fn jdk(at: &std::path::Path, version: &str) -> std::path::PathBuf {
     std::fs::write(at.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" }), b"").unwrap();
     std::fs::write(at.join("release"), format!("JAVA_VERSION=\"{version}\"\n")).unwrap();
     at.to_path_buf()
+}
+
+/// #2890: Ghidra's public macOS downloads have no decompiler program, so a finished setup doesn't
+/// say Ghidra is ready: the message, the dialog and Settings say what is left, until it is built.
+#[test]
+fn a_ghidra_without_its_decompiler_is_not_called_ready_until_it_is_built() {
+    use craft_anything_ui_egui::state::{Modal, SettingsTab};
+    let d = tempfile::tempdir().unwrap();
+    let store = d.path().join("engines");
+    let root = store.join("ghidra").join("ghidra_12.2_PUBLIC");
+    let new = ghidra_folder(&root);
+    let programs = root.join("Ghidra/Features/Decompiler/os");
+    std::fs::create_dir_all(programs.join("another_system")).unwrap();
+    let java = jdk(&d.path().join("jdk-25"), "25.0.1");
+    let mut h = harness_sized(egui::vec2(1280.0, 1000.0), move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        a.settings.deep_mode = true;
+        a.settings.engines.store_dir = Some(store);
+        a.settings.engines.only_configured = true;
+        a.settings.engines.ghidra.java_home = Some(java);
+        a
+    });
+    h.run_steps(2);
+    h.state_mut().ghidra_got(new);
+    let missing = h.state_mut().ghidra_status_cached().and_then(|st| st.missing_decompiler.clone()).unwrap();
+    let toasts = std::mem::take(&mut h.state_mut().state.toasts);
+    assert!(toasts.iter().any(|(said, _)| said.contains(&missing.command)), "{toasts:?}");
+    assert!(!toasts.iter().any(|(said, _)| said.contains("Ghidra is ready")), "{toasts:?}");
+
+    h.state_mut().state.modal = Some(Modal::Ghidra);
+    h.run_steps(3);
+    assert!(h.query_by_label("Ghidra is ready").is_none());
+    h.get_by_label_contains(&missing.command);
+    let folder = missing.folder.display().to_string();
+    h.get_by_label_contains(&folder);
+    h.get_by_label("Copy the command").click();
+    h.step();
+    let whole = |t: &str| t.contains(&missing.command) && t.contains(&folder);
+    let copied = h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if whole(t)));
+    assert!(copied, "a keyboard gets the command too");
+
+    h.state_mut().state.modal = None;
+    h.state_mut().state.settings_open = true;
+    h.state_mut().state.settings_tab = SettingsTab::Engines;
+    h.run_steps(3);
+    assert!(h.query_by_label("Installed").is_none());
+    h.get_by_label_contains(&missing.command);
+
+    let (system, exe) = match std::env::consts::OS {
+        "macos" => ("mac_arm_64", "decompile"),
+        "windows" => ("win_x86_64", "decompile.exe"),
+        "freebsd" => ("freebsd_x86_64", "decompile"),
+        _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
+        _ => ("linux_x86_64", "decompile"),
+    };
+    std::fs::create_dir_all(programs.join(system)).unwrap();
+    std::fs::write(programs.join(system).join(exe), b"").unwrap();
+    h.get_by_label("Check again").click();
+    h.run_steps(3);
+    assert!(h.query_by_label_contains(&missing.command).is_none());
+    h.get_by_label("Installed");
 }
 
 /// Confirming an upgrade makes the release just set up the one Deep mode uses: a Settings folder
@@ -922,7 +987,7 @@ fn a_project_page_says_which_remote_builders_the_limit_can_hold() {
         });
         h.run_steps(2);
         let note = format!(
-            "{name} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count."
+            "{name} runs on another computer over SSH. When a build starts, Craft Anything asks it what it is billed to: if it uses an API key, its reported spending counts against this limit (checked between the builder's turns, so one turn may go over; an agent that takes a budget cap also stops itself at what is left). Builds on a plan don't count. With no limit set, builds go on without asking. With a limit set, a build whose billing can't be read asks first whether to go on without this limit, or stops under Auto mode. The same goes for a saved-key agent whose spending it doesn't report, which this limit can't hold."
         );
         assert!(h.query_by_label(&note).is_some(), "a remote {name} build is checked at the start");
     }
@@ -952,7 +1017,7 @@ fn a_project_page_keeps_the_warning_for_a_remote_builder_that_cannot_be_asked() 
     h.run_steps(2);
     assert!(
         h.query_by_label(
-            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds."
+            "Gemini CLI runs on another computer over SSH, where Craft Anything can't ask whether it uses an API key, so this limit doesn't hold its builds. With no limit set, builds go on without asking. With a limit set, a build asks first whether to go on without this limit, or stops under Auto mode."
         )
         .is_some(),
         "an adapter with no remote billing check keeps the warning"
@@ -3087,7 +3152,7 @@ fn zoom_stays_between_half_and_double() {
 fn saved_ui_scale_and_keyboard_reset_do_not_change_native_display_scale() {
     // Physical 760×520 at a native 150%. The app independently loads a saved 150%.
     let size = egui::vec2(760.0, 520.0) / 1.5;
-    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+    let mut h = support::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, false));
         app.settings.ui_scale = Some(1.5);
@@ -3120,7 +3185,7 @@ fn ui_scale_settings_have_a_keyboard_reachable_reset() {
     use egui_kittest::kittest::NodeT;
 
     let size = egui::vec2(760.0, 520.0) / 1.5;
-    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
+    let mut h = support::builder().with_size(size).with_pixels_per_point(1.5).with_max_steps(32).build_eframe(|cc| {
         CraftApp::setup_context(&cc.egui_ctx);
         let mut app = demo::app(demo::engine(Mode::Beginner, true));
         app.settings.ui_scale = Some(1.5);
@@ -4437,6 +4502,63 @@ fn the_builders_open_questions_show_beside_the_project() {
     h.get_by_label("Answer any of them in a message below.");
 }
 
+/// Past the first five, the rest of the open questions unfold in place and fold back, by keyboard
+/// or click; the disclosure says whether it is open; a long question wraps inside the panel (#3104).
+#[test]
+fn the_open_questions_past_the_first_five_unfold_in_place() {
+    use egui_kittest::kittest::NodeT;
+    let long = format!("Should the {} be kept as it is?", ["sign-in page's wording and the footer's links"; 6].join(", and the "));
+    let questions: Vec<String> = (1..=6).map(|i| format!("Open question number {i}?")).chain([long.clone()]).collect();
+    let size = egui::vec2(1920.0, 1152.0);
+    let mut h = harness_sized(size, move || {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        demo::fill_project(&mut a);
+        a.facts.open_questions = questions;
+        a
+    });
+    h.run_steps(3);
+    h.get_by_label("Open question number 5?");
+    assert!(h.query_by_label("Open question number 6?").is_none(), "the sixth waits behind the disclosure");
+    let more = h.get_by_label("Show 2 more");
+    assert_eq!(more.accesskit_node().role(), egui::accesskit::Role::DisclosureTriangle);
+    assert_eq!(more.accesskit_node().data().is_expanded(), Some(false), "it says it is folded");
+    more.focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label(&long);
+    let fewer = h.get_by_label("Show fewer");
+    assert_eq!(fewer.accesskit_node().data().is_expanded(), Some(true), "it says it is open");
+    // The long question wraps inside the panel rather than widening it (docs/pitfalls.md, #2943).
+    let shapes = &h.output().shapes;
+    let side = shapes
+        .iter()
+        .find_map(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Progress").then_some(s.clip_rect.min.x))
+        .expect("the side panel is shown beside the feed");
+    let wrapped = shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == long && t.galley.rows.len() > 1));
+    assert!(wrapped, "the long question wraps");
+    for s in shapes.iter().filter(|s| s.clip_rect.min.x >= side) {
+        let right = s.shape.visual_bounding_rect().max.x;
+        assert!(right <= size.x + 0.5, "the side panel draws to x = {right}");
+    }
+    h.get_by_label("Show fewer").click();
+    h.run_steps(10);
+    assert!(h.query_by_label("Open question number 6?").is_none(), "folded again");
+    // Unfolded, they stay unfolded when the window narrows and the details move above the feed.
+    h.get_by_label("Show 2 more").click();
+    h.run_steps(10);
+    h.set_size(egui::vec2(760.0, 820.0));
+    // Sizes measured on one frame are used on the next.
+    h.run_steps(5);
+    h.get_by_label("Project details").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(10);
+    h.get_by_label("Open question number 6?");
+    h.get_by_label("Show fewer");
+}
+
 #[test]
 fn saves_a_picture_from_a_unity_bundle() {
     use craft_anything_testkit::games::{unity_bundle_with, unity_serialized_file, unity_texture2d};
@@ -4747,14 +4869,14 @@ fn make_says_who_builds_and_a_picked_builder_stays_with_the_project() {
     });
     h.run_steps(3);
     // The agent app builds by default, and every AI that can build is offered by name.
-    let combo = h.get_all_by_label("Built by").last().unwrap();
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
     assert_eq!(combo.value().as_deref(), Some("Automatic (Claude Code)"));
     let names: Vec<String> = h.state().builder_choices().into_iter().map(|c| c.name).collect();
     assert_eq!(names, ["Claude", "Claude Code"]);
     // Picked explicitly, though it's also the default: it stays with the project.
     h.state_mut().state.make.ai = Some("Claude Code".into());
     h.run_steps(2);
-    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("Claude Code"));
+    assert_eq!(h.query_all_by_label_contains("Built by:").last().unwrap().value().as_deref(), Some("Claude Code"));
     h.state_mut().state.make.request = "A notes app".into();
     h.state_mut().start_make();
     assert!(wait(&mut h, |a| a.creating.is_none() && a.workspace.is_some()));
@@ -4783,7 +4905,7 @@ fn a_turned_off_make_choice_says_who_builds_instead() {
     h.run_steps(3);
     // The stale draft goes back to Automatic, and the toast says who builds instead.
     assert!(h.state().state.make.ai.is_none());
-    assert_eq!(h.get_all_by_label("Built by").last().unwrap().value().as_deref(), Some("Automatic (Claude)"));
+    assert_eq!(h.query_all_by_label_contains("Built by:").last().unwrap().value().as_deref(), Some("Automatic (Claude)"));
     assert!(h.state().state.toasts.iter().any(|(t, err)| !*err && t.contains("Off") && t.contains("Claude")), "{:?}", h.state().state.toasts);
 }
 
@@ -4866,6 +4988,7 @@ fn a_tall_start_dialog_scrolls_at_1366_by_768() {
                     },
                     reason: String::new(),
                     needs_key: false,
+                    reason_parts: None,
                 })
                 .collect(),
         );
@@ -4955,6 +5078,7 @@ fn only_the_claude_desktop_app_is_named_when_nothing_can_build() {
         },
         reason: "From ~/.ssh/config".into(),
         needs_key: false,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![remote("Claude Code on box")]);
     h.run_steps(2);
@@ -5032,6 +5156,7 @@ fn a_search_that_was_left_out_is_named_beside_the_list() {
         },
         reason: "Fixture".into(),
         needs_key: false,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![provider]);
     assert!(names_the_agent_only(show(&mut h, None, &[&agent])));
@@ -5071,6 +5196,7 @@ fn settings_say_why_no_model_server_is_listed() {
         suggestion: BackendConfig { name: "Fixture".into(), kind, model: "m".into(), base_url: base_url.map(Into::into), ssh_host: None, enabled: true },
         reason: "Fixture".into(),
         needs_key: true,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![found(BackendKind::Gemini, None)]);
     h.state_mut().detect_hints = vec![DetectHint::LmStudioServerOff];
@@ -5110,6 +5236,7 @@ fn ai_discovery_controls_have_even_spacing() {
                             },
                             reason: "Controlled discovery result".into(),
                             needs_key: false,
+                            reason_parts: None,
                         })
                     })
                     .collect(),
@@ -5167,6 +5294,7 @@ fn a_found_ais_long_reason_wraps_beside_its_add_button() {
         },
         reason: reason.into(),
         needs_key: false,
+        reason_parts: None,
     };
     let mut h = harness_sized(egui::vec2(900.0, 1000.0), move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
@@ -5996,6 +6124,7 @@ fn a_key_card_picks_a_model() {
         },
         reason: "Paste your key".into(),
         needs_key: true,
+        reason_parts: None,
     };
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
@@ -6384,4 +6513,154 @@ fn saved_findings_are_browsed_and_asked_about_by_keyboard() {
         h.state().state.chat.iter().any(|i| matches!(i, ChatItem::User(t) if t.starts_with("What calls this?") && t.contains("Attached:"))),
         "the message shows its attachment"
     );
+}
+
+/// More records of one kind than a page holds are all reached, by keyboard or a screen reader's
+/// press, and stay reached while a study saves more; with fewer records the newest are shown again.
+#[test]
+fn older_saved_findings_are_reached_a_page_at_a_time() {
+    use craft_anything_engine::evidence::{Environment, EvidenceBuilder, Subject};
+    use craft_anything_engine::tools::evidence_groups::Group;
+    use craft_anything_ui_egui::state::Fill;
+    const OPERATION: &str = "native_library_calls_list";
+    fn record(engine: &craft_anything_engine::Engine, n: usize) {
+        let e = EvidenceBuilder::new(OPERATION, Subject::default(), Environment::builtin(false))
+            .summary(format!("Calls {n}"))
+            .result(serde_json::json!({ "n": n }));
+        engine.session().record(e.build().unwrap()).unwrap();
+    }
+    let mut h = harness(|| {
+        let engine = demo::engine(Mode::Experienced, true);
+        for n in 0..1_001 {
+            record(&engine, n);
+        }
+        let mut a = demo::app(engine);
+        a.state.rail = RailKind::Saved;
+        a.state.saved_group = Group::Imports;
+        a
+    });
+    let page_at = |h: &mut Harness<'static, CraftApp>, offset: u64, total: u64| {
+        let there = |a: &CraftApp| matches!(a.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["offset"] == offset && v["total"] == total);
+        assert!(wait(h, there), "the page {offset} records in, of {total}");
+        h.run_steps(2);
+    };
+    let ids = |h: &Harness<'static, CraftApp>| -> Vec<String> {
+        let Some(Fill::Value(v)) = h.state().state.lists.get(&RailKind::Saved) else { panic!("the list isn't read") };
+        v["records"].as_array().unwrap().iter().map(|r| r["evidence_id"].as_str().unwrap().to_string()).collect()
+    };
+    let press = |h: &mut Harness<'static, CraftApp>, link: &str| {
+        h.get_by_label(link).scroll_to_me();
+        h.get_by_label(link).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+    };
+    page_at(&mut h, 0, 1_001);
+    let mut reached = ids(&h);
+    press(&mut h, "… 501 older");
+    page_at(&mut h, 500, 1_001);
+    assert!(h.get_by_label("… 500 newer").is_focused(), "the keyboard is on the page it turned to");
+    let top = h.get_by_label("… 500 newer").rect();
+    reached.extend(ids(&h));
+    // A screen reader presses a link while the keyboard is somewhere else.
+    h.get_by_label("… 1 older").scroll_to_me();
+    h.get_by_label("Reload").focus();
+    h.run_steps(2);
+    h.get_by_label("… 1 older").click_accesskit();
+    page_at(&mut h, 1_000, 1_001);
+    assert!(h.get_by_label("… 1000 newer").is_focused(), "and so is a screen reader");
+    reached.extend(ids(&h));
+    assert!(h.query_by_label_contains(" older").is_none(), "nothing is older than the last page");
+    let saved: Vec<String> = h.state().engine.session().ledger().filter(|e| e.operation == OPERATION).map(|e| e.id.clone()).collect();
+    assert_eq!(reached, saved, "every record once, newest first");
+
+    // A study saves one more: the page in front of the person stays.
+    record(&h.state().engine, 1_001);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 1_000, 1_002);
+    press(&mut h, "… 1000 newer");
+    page_at(&mut h, 500, 1_002);
+    let newer = h.get_by_label("… 500 newer");
+    assert!(newer.is_focused() && newer.rect() == top, "back on a page left at its end, its start is in view");
+    newer.click();
+    page_at(&mut h, 0, 1_002);
+    h.get_by_label("… 502 older").scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label("… 502 older").click();
+    page_at(&mut h, 500, 1_002);
+    assert_eq!(h.get_by_label("… 500 newer").rect(), top, "with the mouse too");
+
+    // Reload, pressed before the older page has come, asks for that page again.
+    let engine = h.state().engine.clone();
+    let busy = engine.session();
+    h.state_mut().load_saved(1_000);
+    h.run_steps(2);
+    h.get_by_label("Reload").click();
+    h.run_steps(2);
+    drop(busy);
+    page_at(&mut h, 1_000, 1_002);
+
+    engine.session().clear_ledger();
+    record(&engine, 0);
+    h.state_mut().mark_dirty();
+    page_at(&mut h, 0, 1);
+    assert_eq!(ids(&h).len(), 1);
+}
+
+#[test]
+fn the_built_by_menu_says_and_changes_the_choice_for_assistive_tech() {
+    use craft_anything_ai::{BackendConfig, BackendKind};
+    use egui::accesskit::{Action, ActionRequest, Role};
+    use egui_kittest::kittest::{NodeT, Queryable as _};
+    let mut h = harness(|| {
+        let mut a = demo::app(demo::engine(Mode::Beginner, true));
+        let cfg = |name: &str, kind, model: &str| BackendConfig { name: name.into(), kind, model: model.into(), base_url: None, ssh_host: None, enabled: true };
+        a.backends = vec![cfg("Claude", BackendKind::Anthropic, "claude-opus-5-5"), cfg("Claude Code", BackendKind::AgentCli, "claude-code")];
+        a
+    });
+    h.run_steps(3);
+    // The drop-down's name says who builds, and its value is the same choice; it starts closed.
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().label().as_deref(), Some("Built by: Automatic (Claude Code)"));
+    assert_eq!(combo.value().as_deref(), Some("Automatic (Claude Code)"));
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false));
+    // An assistive-technology Expand opens the list, and the node says so.
+    let (node, tree) = combo.accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(ActionRequest { target_node: node, target_tree: tree, action: Action::Expand, data: None }));
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(true), "Expand opens the list");
+    // Each choice is an option of the list, with the current one selected.
+    let mut options: Vec<(String, Option<bool>)> =
+        h.query_all_by_role(Role::ListBoxOption).map(|n| (n.accesskit_node().label().unwrap_or_default(), n.accesskit_node().data().is_selected())).collect();
+    options.sort();
+    assert_eq!(options, [("Automatic (Claude Code)".to_string(), Some(true)), ("Claude".to_string(), Some(false)), ("Claude Code".to_string(), Some(false)),]);
+    // Picking another choice through assistive technology changes the project's AI and the name.
+    h.query_all_by_role(Role::ListBoxOption).find(|n| n.accesskit_node().label().as_deref() == Some("Claude")).unwrap().click_accesskit();
+    h.run_steps(3);
+    assert_eq!(h.state().state.make.ai.as_deref(), Some("Claude"));
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().label().as_deref(), Some("Built by: Claude"));
+    assert_eq!(combo.value().as_deref(), Some("Claude"));
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false), "a pick closes the list");
+    // A Click from assistive technology opens it as well, and Collapse closes it again.
+    combo.click_accesskit();
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(true), "Click opens the list");
+    let (node, tree) = combo.accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(ActionRequest { target_node: node, target_tree: tree, action: Action::Collapse, data: None }));
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label_contains("Built by:").last().unwrap().accesskit_node().data().is_expanded(), Some(false), "Collapse closes the list");
+    // The keyboard: the drop-down takes focus, Enter opens it, and Escape closes it again.
+    h.query_all_by_label_contains("Built by:").last().unwrap().focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(true), "Enter opens the list");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    let combo = h.query_all_by_label_contains("Built by:").last().unwrap();
+    assert_eq!(combo.accesskit_node().data().is_expanded(), Some(false), "Escape closes the list");
+    assert!(combo.is_focused(), "focus stays on the drop-down");
 }

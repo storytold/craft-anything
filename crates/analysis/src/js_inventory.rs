@@ -3,10 +3,10 @@
 
 use crate::js_app::Cancelled;
 use craft_anything_evidence::sha256_hex;
-use craft_anything_formats::{asar, java_class, zip};
+use craft_anything_formats::{asar, is_zip_behind_script, java_class, zip};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
 pub struct InvLimits {
@@ -107,7 +107,7 @@ pub fn sniff_kind(bytes: &[u8], name: &str) -> &'static str {
     if starts(b"dex\n") {
         return "dex";
     }
-    if zip::looks_like_zip(bytes) {
+    if zip::looks_like_zip(bytes) || is_zip_behind_script(bytes) {
         return match lower.rsplit('.').next().unwrap_or("") {
             "apk" | "aab" | "xapk" => "apk",
             "ipa" => "ipa",
@@ -260,10 +260,34 @@ impl<'c> Inventorier<'c> {
         }
     }
 
+    /// Record how the file added at entry index `at` (the count before it was added) compares with
+    /// what its archive records: a problem is a contradiction and marks it `mismatch`; a file whose
+    /// record holds a SHA-256 that matched is `verified` (`recorded_sha256`). Only that entry is
+    /// marked, and only when it was hashed: a file the budget refused adds no entry there (or an
+    /// unread one), so an earlier entry that happens to show the same path is never marked instead.
+    pub fn note_checked(&mut self, at: usize, path: &str, problem: Option<String>, recorded_sha256: bool) {
+        let Some(x) = self.inv.entries.get_mut(at).filter(|x| x.path == path && x.sha256.is_some()) else { return };
+        if problem.is_some() {
+            x.integrity = Some("mismatch".into());
+        } else if recorded_sha256 {
+            x.integrity = Some("verified".into());
+        }
+        if let Some(problem) = problem {
+            self.inv.contradictions.push(json!({"path": path, "reason": problem}));
+        }
+    }
+
     /// Record a file seen with its bytes; archives inside are expanded.
     pub fn add_file(&mut self, path: &str, bytes: &[u8], depth: u32) -> Result<(), Cancelled> {
         self.tick()?;
         if !self.room() {
+            return Ok(());
+        }
+        // Charged before anything is hashed, so the hashed total never passes the budget. A file that
+        // doesn't fit is listed as unread, and the inventory is marked partial.
+        if self.inv.hashed_bytes.saturating_add(bytes.len() as u64) > self.limits.max_total_bytes {
+            self.inv.truncated = true;
+            self.add_marker(path, "unread", depth, Some("total size budget reached".into()));
             return Ok(());
         }
         self.inv.hashed_bytes = self.inv.hashed_bytes.saturating_add(bytes.len() as u64);
@@ -374,12 +398,15 @@ impl<'c> Inventorier<'c> {
                 asar::AsarKind::File if e.unpacked => self.add_marker(&path, "unpacked", depth, Some("stored beside the archive in .asar.unpacked".into())),
                 asar::AsarKind::File => match asar::file_bytes(bytes, &a, e) {
                     Some(data) => {
+                        let at = self.inv.entries.len();
                         self.add_file(&path, data, depth)?;
-                        if let Some(int) = &e.integrity
+                        // Compared only when the bytes were hashed: one the budget refused is listed unread.
+                        let hashed = self.inv.entries.get(at).filter(|x| x.path == path).and_then(|x| x.sha256.clone());
+                        if let (Some(hash), Some(int)) = (hashed, &e.integrity)
                             && int.algorithm.eq_ignore_ascii_case("sha256")
                         {
-                            let ok = self.inv.entries.iter().rev().find(|x| x.path == path).and_then(|x| x.sha256.as_deref()) == Some(int.hash.as_str());
-                            if let Some(x) = self.inv.entries.iter_mut().rev().find(|x| x.path == path) {
+                            let ok = hash == int.hash;
+                            if let Some(x) = self.inv.entries.get_mut(at) {
                                 x.integrity = Some(if ok { "verified" } else { "mismatch" }.into());
                             }
                             if !ok {
@@ -402,6 +429,15 @@ impl<'c> Inventorier<'c> {
     }
 }
 
+/// Whether `inv` has a file at a path, or an archive around it, that couldn't be read, so nothing is
+/// known of it on that side.
+fn unread_in(inv: &Inventory) -> impl Fn(&str) -> bool {
+    let files: BTreeSet<&str> = inv.entries.iter().filter(|e| e.kind == "unread").map(|e| e.path.as_str()).collect();
+    let archives = inv.containers.iter().filter(|c| c["error"].is_string()).filter_map(|c| c["path"].as_str()?.strip_suffix("!/"));
+    let archives: BTreeSet<&str> = files.iter().copied().chain(archives).collect();
+    move |path| files.contains(path) || path.match_indices("!/").any(|(at, _)| path.get(..at).is_some_and(|archive| archives.contains(archive)))
+}
+
 /// Compare two inventories by path and content.
 pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Value {
     let lm: BTreeMap<&str, &InvEntry> = l.entries.iter().filter(|e| e.sha256.is_some()).map(|e| (e.path.as_str(), e)).collect();
@@ -414,12 +450,13 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
     // Where a file may have moved: the right's new paths by content, each taken once, so two
     // copies don't both move to one file (#283).
     let mut move_to: BTreeMap<&str, std::collections::VecDeque<&str>> = BTreeMap::new();
-    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str())) {
+    let (unknown_left, unknown_right) = (unread_in(l), unread_in(r));
+    for x in rm.values().filter(|x| !lm.contains_key(x.path.as_str()) && !unknown_left(&x.path)) {
         if let Some(h) = x.sha256.as_deref() {
             move_to.entry(h).or_default().push_back(x.path.as_str());
         }
     }
-    for (p, e) in &lm {
+    for (p, e) in lm.iter().filter(|(p, _)| !unknown_right(p)) {
         match rm.get(p) {
             Some(x) if x.sha256 == e.sha256 => unchanged += 1,
             Some(x) => changed.push(json!({"path": p, "kind": e.kind, "size": [e.size, x.size], "sha256": [e.sha256, x.sha256]})),
@@ -429,16 +466,18 @@ pub fn compare_inventories(l: &Inventory, r: &Inventory, max_rows: usize) -> Val
             },
         }
     }
-    let moved_to: std::collections::BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
-    for (p, e) in &rm {
+    let moved_to: BTreeSet<String> = moved.iter().filter_map(|m| m["to"].as_str().map(String::from)).collect();
+    for (p, e) in rm.iter().filter(|(p, _)| !unknown_left(p)) {
         if !lm.contains_key(p) && !moved_to.contains(*p) {
             added.push(json!({"path": p, "kind": e.kind, "size": e.size}));
         }
     }
     let total = added.len() + removed.len() + changed.len() + moved.len();
     let rows_capped = [added.len(), removed.len(), changed.len(), moved.len()].iter().any(|n| *n > max_rows);
+    // Two files that couldn't be read may differ.
+    let unread = l.entries.iter().chain(&r.entries).any(|e| e.kind == "unread");
     json!({
-        "identical": total == 0 && l.content_id() == r.content_id(),
+        "identical": total == 0 && !unread && l.content_id() == r.content_id(),
         "rows_capped": rows_capped,
         "left": {"root": l.root, "content_id": l.content_id(), "files": lm.len()},
         "right": {"root": r.root, "content_id": r.content_id(), "files": rm.len()},
@@ -576,5 +615,80 @@ mod tests {
             let _ = inv.add_archive("", &z[..cut], "zip", 0);
             let _ = inv.add_file("x.asar", &z[..cut], 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use craft_anything_testkit::electron as fx;
+
+    #[test]
+    fn a_file_over_the_byte_budget_is_listed_unread_and_never_hashed() {
+        let never = || false;
+        let limits = InvLimits { max_total_bytes: 10, ..InvLimits::default() };
+        let mut inv = Inventorier::new("folder", "folder", limits, &never);
+        inv.add_file("a", &[0u8; 6], 0).unwrap();
+        inv.add_file("b", &[1u8; 6], 0).unwrap();
+        let out = inv.finish();
+        assert!(out.hashed_bytes <= 10, "{}", out.hashed_bytes);
+        assert!(out.truncated);
+        assert!(out.entries.iter().any(|e| e.path == "a" && e.sha256.is_some()));
+        assert!(out.entries.iter().any(|e| e.path == "b" && e.kind == "unread" && e.sha256.is_none()));
+    }
+
+    #[test]
+    fn a_packed_asar_member_over_the_budget_is_not_hashed_and_the_inventory_is_partial() {
+        let asar = fx::asar(&[("small.js", b"12345678"), ("big.js", &[b'b'; 64])]);
+        let never = || false;
+        let limits = InvLimits { max_total_bytes: 16, ..InvLimits::default() };
+        let mut inv = Inventorier::new("app.asar", "asar", limits, &never);
+        inv.add_archive("", &asar, "asar", 0).unwrap();
+        let out = inv.finish();
+        assert!(out.hashed_bytes <= 16, "{}", out.hashed_bytes);
+        assert!(out.truncated);
+        let big = out.entries.iter().find(|e| e.path == "big.js").expect("big.js is listed");
+        assert!(big.kind == "unread" && big.sha256.is_none(), "{big:?}");
+        assert!(out.entries.iter().any(|e| e.path == "small.js" && e.sha256.is_some()));
+    }
+
+    #[test]
+    fn a_companion_that_does_not_match_its_record_is_marked_and_a_contradiction() {
+        let never = || false;
+        let mut inv = Inventorier::new("app.asar", "asar", InvLimits::default(), &never);
+        inv.add_file("app.asar.unpacked/lib.node", b"written", 0).unwrap();
+        inv.note_checked(0, "app.asar.unpacked/lib.node", Some("ASAR integrity hash does not match".into()), true);
+        let out = inv.finish();
+        let entry = out.entries.iter().find(|e| e.path == "app.asar.unpacked/lib.node").expect("listed");
+        assert_eq!(entry.integrity.as_deref(), Some("mismatch"));
+        assert_eq!(out.contradictions.len(), 1);
+    }
+
+    #[test]
+    fn a_companion_whose_record_is_not_sha256_is_not_called_verified() {
+        let never = || false;
+        let mut inv = Inventorier::new("app.asar", "asar", InvLimits::default(), &never);
+        inv.add_file("app.asar.unpacked/lib.node", b"written", 0).unwrap();
+        inv.note_checked(0, "app.asar.unpacked/lib.node", None, false);
+        let out = inv.finish();
+        let entry = out.entries.iter().find(|e| e.path == "app.asar.unpacked/lib.node").expect("listed");
+        assert_eq!(entry.integrity, None);
+        assert!(out.contradictions.is_empty());
+    }
+
+    #[test]
+    fn a_companion_the_entry_limit_refused_does_not_mark_an_earlier_entry_with_its_path() {
+        let never = || false;
+        let limits = InvLimits { max_entries: 1, ..InvLimits::default() };
+        let mut inv = Inventorier::new("app.asar", "asar", limits, &never);
+        // A packed member that shows under the same path the companion would.
+        inv.add_file("app.asar.unpacked/lib.node", b"packed", 0).unwrap();
+        let at = inv.inv.entries.len();
+        inv.add_file("app.asar.unpacked/lib.node", b"tampered", 0).unwrap();
+        inv.note_checked(at, "app.asar.unpacked/lib.node", Some("ASAR integrity hash does not match".into()), true);
+        let out = inv.finish();
+        assert_eq!(out.entries.len(), 1);
+        assert_eq!(out.entries[0].integrity, None, "the packed member is not the companion that was checked");
+        assert!(out.contradictions.is_empty());
     }
 }

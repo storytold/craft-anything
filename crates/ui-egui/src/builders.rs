@@ -171,6 +171,19 @@ impl CraftApp {
         self.default_builder().is_some()
     }
 
+    /// What a build is given. `None` means nothing can build. `Some(None)` means no available
+    /// choice was named and `local_first` is on: the build picks the first server that answers,
+    /// instead of being pinned to the name [`Self::default_builder`] shows. A choice the person
+    /// made that is still available is `Some(Some(name))`, as is any automatic choice while
+    /// `local_first` is off.
+    pub fn build_with(&mut self, wanted: Option<&str>) -> Option<Option<String>> {
+        let explicit = wanted.map(str::trim).filter(|name| !name.is_empty());
+        let local_first = self.hub.config().local_first;
+        let resolved = self.builder_backend(explicit)?;
+        let kept = explicit.is_some_and(|name| self.builder_choices().iter().any(|c| c.name == name));
+        if !kept && local_first { Some(None) } else { Some(Some(resolved)) }
+    }
+
     /// Resolve the saved choice or the default before a build commits it.
     pub(crate) fn resolve_builder(&self, wanted: Option<&str>) -> Option<String> {
         wanted.filter(|name| self.builder_choices().iter().any(|choice| choice.name == *name)).map(str::to_string).or_else(|| self.default_builder())
@@ -453,19 +466,53 @@ pub fn built_by(app: &mut CraftApp, ui: &mut Ui) {
     let automatic = trf("Automatic ({name})", &[("name", &default)]);
     let shown = app.state.make.ai.clone().unwrap_or_else(|| automatic.clone());
     ui.label(RichText::new(tr("Built by")).size(theme::BODY).color(t.text_dim));
+    // Read before the drop-down is shown, so a request from assistive technology opens or closes
+    // it in this frame. Expand and Collapse set the open state rather than toggle it: egui's own
+    // toggle runs on Click only, so the two cannot cancel out, and a request seen again in a second
+    // pass of the frame leaves the same state.
+    // The drop-down's id is the one `ComboBox::from_id_salt` gives: it hashes the salt as an `IdSalt`,
+    // which differs from hashing the bare string, so the id must be made the same way.
+    let combo_id = ui.make_persistent_id(egui::IdSalt::new("built-by"));
+    let popup_id = combo_id.with("popup");
+    if ui.input(|i| i.has_accesskit_action_request(combo_id, egui::accesskit::Action::Expand)) {
+        egui::Popup::open_id(ui.ctx(), popup_id);
+    }
+    if ui.input(|i| i.has_accesskit_action_request(combo_id, egui::accesskit::Action::Collapse)) {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+    }
+    let was_open = egui::ComboBox::is_open(ui.ctx(), combo_id);
     let mut pick = None;
-    let r = widgets::dropdown("built-by").selected_text(shown).width(220.0).show_ui(ui, |ui| {
-        if widgets::menu_item(ui, app.state.make.ai.is_none(), automatic).on_hover_text(tr("Whatever Settings → AI builds with.")).clicked() {
+    let r = widgets::dropdown("built-by").selected_text(shown.clone()).width(220.0).show_ui(ui, |ui| {
+        if widgets::list_option(ui, app.state.make.ai.is_none(), automatic).on_hover_text(tr("Whatever Settings → AI builds with.")).clicked() {
             pick = Some(None);
         }
         for c in &choices {
             let note = if c.found { format!("{} · {}", c.detail, tr("found on this computer; set up when you start")) } else { c.detail.clone() };
-            if widgets::menu_item(ui, app.state.make.ai.as_ref() == Some(&c.name), &c.name).on_hover_text(note).clicked() {
+            if widgets::list_option(ui, app.state.make.ai.as_ref() == Some(&c.name), &c.name).on_hover_text(note).clicked() {
                 pick = Some(Some(c.name.clone()));
             }
         }
     });
-    widgets::named(r.response, "Built by");
+    // A pick closes the list. egui closes a list only on a pointer click, but an assistive-technology
+    // or keyboard pick arrives as a click without a pointer press, so the list would stay open.
+    if pick.is_some() {
+        egui::Popup::close_id(ui.ctx(), r.response.id.with("popup"));
+    }
+    // A pick or Escape closes the list, and the focused row goes with it: hand focus back to the
+    // drop-down, so a keyboard user is not left with none. Nothing holding focus means the row went
+    // with the list; a click elsewhere holds focus on its own widget and is left alone.
+    let focus_lost = ui.memory(|m| m.focused().is_none());
+    if was_open && (pick.is_some() || focus_lost) && !egui::ComboBox::is_open(ui.ctx(), combo_id) {
+        r.response.request_focus();
+    }
+    // The name carries the choice, so a screen reader says who builds; the value is the same text.
+    let open = egui::ComboBox::is_open(ui.ctx(), r.response.id);
+    let name = trf("Built by: {choice}", &[("choice", &shown)]);
+    ui.ctx().accesskit_node_builder(r.response.id, |b| {
+        b.set_label(name);
+        b.set_expanded(open);
+        b.add_action(if open { egui::accesskit::Action::Collapse } else { egui::accesskit::Action::Expand });
+    });
     if let Some(p) = pick {
         app.state.make.ai = p;
     }
@@ -564,6 +611,33 @@ pub fn need_builder_modal(app: &mut CraftApp, ui: &mut Ui, start: bool, close: &
 }
 
 #[cfg(test)]
+mod local_first_tests {
+    use crate::demo;
+    use craft_anything_ai::{BackendConfig, BackendKind};
+
+    fn backend(name: &str, kind: BackendKind, model: &str, base_url: Option<&str>) -> BackendConfig {
+        BackendConfig { name: name.into(), kind, model: model.into(), base_url: base_url.map(str::to_string), ssh_host: None, enabled: true }
+    }
+
+    #[test]
+    fn an_automatic_local_first_build_is_not_pinned_before_it_starts() {
+        let mut app = demo::app(demo::engine(craft_anything_engine::Mode::Experienced, true));
+        app.hub.add_backend(backend("Claude Code", BackendKind::AgentCli, "claude-code", None), None).unwrap();
+        app.hub.add_backend(backend("Lemonade", BackendKind::OpenaiCompatible, "qwen", Some("http://127.0.0.1:13305/v1")), None).unwrap();
+        app.backends = app.hub.backends();
+        assert_eq!(app.build_with(None), Some(Some("Claude Code".into())));
+
+        let mut cfg = app.hub.config();
+        cfg.local_first = true;
+        cfg.fallback_chain = vec!["Claude Code".into()];
+        app.hub.save_config(&cfg).unwrap();
+        assert_eq!(app.build_with(None), Some(None), "nothing chosen: the build selects a server that answers");
+        assert_eq!(app.build_with(Some("Claude Code")), Some(Some("Claude Code".into())));
+        assert_eq!(app.build_with(Some("Gone")), Some(None), "a saved name that is not available is chosen when the build starts");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::demo;
@@ -584,6 +658,7 @@ mod tests {
             },
             reason: String::new(),
             needs_key: false,
+            reason_parts: None,
         };
         app.detected = Some(vec![agent("Claude Code on pi5", Some("pi5")), agent("Claude Code", None)]);
         let choices: Vec<String> = app.builder_choices().into_iter().map(|c| c.name).collect();
