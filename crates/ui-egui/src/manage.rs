@@ -100,7 +100,7 @@ pub fn menu(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         app.duplicate_project(&ws.root);
         ui.close();
     }
-    ui.separator();
+    widgets::separator(ui);
     if ui.add_enabled_ui(!app.runs.is_busy(&ws.root), |ui| widgets::menu_item(ui, false, tr("Delete…"))).inner.off_tip(tr("Pause the build first.")).clicked()
     {
         app.state.modal = Some(Modal::Delete(ws.root.clone()));

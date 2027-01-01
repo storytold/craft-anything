@@ -1138,7 +1138,7 @@ fn ledger(app: &mut CraftApp, ui: &mut Ui) {
                         pick = Some(id.clone());
                     }
                 }
-                ui.separator();
+                widgets::separator(ui);
             }
         }
         for e in &app.view.ledger {

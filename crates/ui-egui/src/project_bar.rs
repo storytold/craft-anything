@@ -159,7 +159,7 @@ fn more(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, words: bool, size: Cont
                 ui.close();
             }
         }
-        ui.separator();
+        widgets::separator(ui);
         // Not while it builds, as `delete_project` refuses it then; the reason is on the entry.
         let (label, icon) = menu_entry(AppCommand::DeleteProject);
         let delete = ui.add_enabled_ui(!busy, |ui| widgets::menu_action(ui, icon, &label, true)).inner.off_tip(tr("Pause the build first."));

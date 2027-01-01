@@ -6,6 +6,8 @@ use crate::motion::{self, Motion};
 use crate::theme::{self, ControlSize, Tokens, confidence_label};
 use crate::tooltip::{Hover as _, Tip, Tone};
 use craft_anything_engine::evidence::Confidence;
+use craft_ui::contract::Show as _;
+use craft_ui::display::Divider;
 use egui::{Color32, Frame, Response, RichText, Sense, Stroke, Ui, Vec2};
 
 /// Lay out `text` in the label style ([`theme::label_text`]) for painting.
@@ -699,6 +701,17 @@ pub fn divider(ui: &mut Ui) {
     // As tall as egui's own separator, so nothing around it moves.
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.divider));
+}
+
+/// The quiet rule between groups (the parts of a menu or a panel), in [`Tokens::separator`]: Craft
+/// UI's divider, in the room egui's own separator took, so nothing around it moves.
+pub fn separator(ui: &mut Ui) {
+    // The room egui's separator takes: the width on offer (none while a menu is measured), 6 high.
+    let width = if ui.is_sizing_pass() { 0.0 } else { ui.available_size_before_wrap().x };
+    let (rect, _) = ui.allocate_at_least(Vec2::new(width, 6.0), Sense::hover());
+    // The line goes through the middle of that room, as egui's does.
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    Divider::horizontal().show(&mut row);
 }
 
 /// A card frame: a soft rounded box with a hairline edge.

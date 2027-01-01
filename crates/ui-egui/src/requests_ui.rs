@@ -85,7 +85,7 @@ pub(crate) fn list(app: &mut CraftApp, ui: &mut Ui, close: &mut bool) {
         }
         ui.label(line);
     }
-    ui.separator();
+    widgets::separator(ui);
     if live.finished.is_empty() {
         ui.label(tr("No request is finished yet."));
     }

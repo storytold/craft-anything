@@ -628,7 +628,7 @@ fn more_entries(app: &CraftApp, ui: &mut Ui, f: Fit, w: &Widths, parts: &Parts, 
         }
         if f.mode == Shown::More && w.mode_words > 0.0 {
             if std::mem::replace(&mut section, true) {
-                ui.separator();
+                widgets::separator(ui);
             }
             heading(ui, "Mode");
             let beginner = app.beginner();
@@ -647,7 +647,7 @@ fn more_entries(app: &CraftApp, ui: &mut Ui, f: Fit, w: &Widths, parts: &Parts, 
         }
         if (f.settings_in_more && w.settings > 0.0) || (f.extras_in_more && w.extras > 0.0) {
             if section {
-                ui.separator();
+                widgets::separator(ui);
             }
             if f.settings_in_more && w.settings > 0.0 {
                 let r = widgets::menu_action(ui, crate::icons::Meaning::Settings.icon(), "Settings", false);
@@ -851,7 +851,7 @@ fn backend_menu(app: &CraftApp, ui: &mut Ui) -> Vec<(egui::Response, AiPick)> {
     }
     let r = widgets::menu_item(ui, app.state.backend.is_none(), tr("No AI (built-in engines only)"));
     entries.push((r, AiPick::Use(None)));
-    ui.separator();
+    widgets::separator(ui);
     entries.push((widgets::menu_item(ui, false, tr("Set up a brain…")), AiPick::SetUp));
     entries
 }

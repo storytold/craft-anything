@@ -216,7 +216,7 @@ pub fn show(app: &mut CraftApp, ctx: &egui::Context) {
                     }
                 });
                 ui.add_space(theme::space::SM);
-                ui.separator();
+                widgets::separator(ui);
                 // A second key is awaited: the list makes way for what it can be, and comes back
                 // when the wait ends.
                 if app.state.keys.chord.is_some() {

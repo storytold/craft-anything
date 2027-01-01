@@ -275,7 +275,7 @@ fn menu(app: &mut CraftApp, ui: &mut Ui, row: &PinRow) {
         app.state.modal = Some(Modal::PinRename(row.project.clone(), row.pin.id));
         ui.close();
     }
-    ui.separator();
+    widgets::separator(ui);
     if ui.add_enabled_ui(!row.running, |ui| widgets::menu_item(ui, false, tr("Remove…"))).inner.off_tip(tr("Close it first.")).clicked() {
         app.state.modal = Some(Modal::PinDelete(row.project.clone(), row.pin.id));
         ui.close();
