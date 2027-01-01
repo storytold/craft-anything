@@ -4,7 +4,7 @@
 use crate::DisasmError;
 use crate::decode::{Insn, Mode, decode, undecoded};
 use craft_anything_formats::{Arch, Binary, Format, SymbolKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -30,6 +30,8 @@ struct ArmModes {
     mapping: BTreeMap<u64, Option<Mode>>,
     /// At each start or end, the innermost active symbol’s original address and mode.
     symbols: BTreeMap<u64, Option<(u64, Mode)>>,
+    /// Where symbols without a size start: behind one, its mode is only a guess.
+    unsized_starts: BTreeSet<u64>,
 }
 
 fn mapping_symbol_mode(name: &str) -> Option<Option<Mode>> {
@@ -115,6 +117,7 @@ impl ArmModes {
             }
         }
         for (region, mut starts) in symbols {
+            let unsized_starts = starts.iter().filter(|(_, (size, _))| *size == 0).map(|(&addr, _)| addr).collect();
             if bin.format == Format::MachO {
                 // An unsized Thumb hint stops at the next function. Untagged starts
                 // bound it but cannot force A32 or shorten a sized function.
@@ -130,7 +133,9 @@ impl ArmModes {
                 starts.retain(|_, (_, mode)| *mode == Mode::T32);
             }
             if !starts.is_empty() {
-                regions.entry(region).or_default().index_symbols(&starts);
+                let modes = regions.entry(region).or_default();
+                modes.unsized_starts = unsized_starts;
+                modes.index_symbols(&starts);
             }
         }
         regions
@@ -160,14 +165,13 @@ impl ArmModes {
         }
     }
 
-    fn mode_at(&self, va: u64) -> Option<Mode> {
+    fn mode_at(&self, va: u64, own: Option<Mode>) -> Option<Mode> {
         let mapped = self.mapping.range(..=va).next_back().map(|(&a, &m)| (a, m));
         let sym = self.symbols.range(..=va).next_back().and_then(|(_, &hint)| hint);
         match (mapped, sym) {
             (Some((ma, mm)), Some((sa, _))) if ma >= sa => mm,
-            (Some(_), Some((_, sm))) => Some(sm),
+            (_, Some((sa, sm))) => own.filter(|_| sa != va && self.unsized_starts.contains(&sa)).or(Some(sm)),
             (Some((_, mm)), None) => mm,
-            (None, Some((_, sm))) => Some(sm),
             (None, None) => None,
         }
     }
@@ -254,16 +258,25 @@ impl Image {
     /// symbols (`$a`/`$t`/`$d`) and tagged executable symbols/exports/entry/function starts,
     /// falling back to [`Self::mode`].
     pub fn mode_at(&self, va: u64) -> Option<Mode> {
-        if self.arm_modes.is_empty() {
-            return self.mode;
-        }
-        arm_region(&self.bin, va).and_then(|r| self.arm_modes.get(&r)).and_then(|m| m.mode_at(va)).or(self.mode)
+        self.mode_in(va, None)
+    }
+
+    /// [`Self::mode_at`] for code whose function runs in `own`. That says more about `va` than an
+    /// unsized symbol somewhere before it does, and less than a mapping symbol or a sized function.
+    pub(crate) fn mode_in(&self, va: u64, own: Option<Mode>) -> Option<Mode> {
+        let hint = if self.arm_modes.is_empty() { None } else { arm_region(&self.bin, va).and_then(|r| self.arm_modes.get(&r)) };
+        hint.and_then(|m| m.mode_at(va, own)).or(own).or(self.mode)
     }
 
     /// Decode the instruction at `va`. An ARM instruction the decoder doesn't know is one of
     /// [`crate::Kind::Undecoded`], which keeps its place.
     pub fn decode(&self, va: u64, fmt: bool) -> Option<Insn> {
-        let mode = self.mode_at(va)?;
+        self.decode_in(va, None, fmt)
+    }
+
+    /// [`Self::decode`] in the mode [`Self::mode_in`] gives.
+    pub(crate) fn decode_in(&self, va: u64, own: Option<Mode>, fmt: bool) -> Option<Insn> {
+        let mode = self.mode_in(va, own)?;
         let bytes = self.read(va, mode.max_insn_len())?;
         decode(mode, bytes, va, fmt).or_else(|| undecoded(mode, bytes, va))
     }

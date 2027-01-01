@@ -532,3 +532,60 @@ fn arm_mapping_symbols_and_mixed_thumb_in_a32_entry_image() {
     let insns = prog.instructions(&img, helper, true);
     assert!(insns.iter().all(|i| i.len == 2), "{insns:?}");
 }
+
+/// A direct branch keeps the caller's mode and `blx` switches it. Both are better evidence of what
+/// stands at the target than an unsized symbol somewhere before it.
+#[test]
+fn arm_branch_targets_keep_their_mode_behind_an_unsized_symbol() {
+    let thumb_leaf: &[u8] = &[0x05, 0x20, 0x70, 0x47]; // movs r0, #5; bx lr
+    let a32_leaf: &[u8] = &[0x05, 0x00, 0xa0, 0xe3, 0x1e, 0xff, 0x2f, 0xe1]; // mov r0, #5; bx lr
+    let (thumb_ret, a32_ret) = (&thumb_leaf[2..], &a32_leaf[4..]);
+    // (name, entry, its branch to 0x1020, its return, the unsized symbol, the target's code, the target's function)
+    let cases = [
+        ("Thumb bl", 0x1001, [0x00, 0xf0, 0x0e, 0xf8], thumb_ret, 0x1018, thumb_leaf, 0x1020),
+        ("Thumb blx", 0x1001, [0x00, 0xf0, 0x0e, 0xe8], thumb_ret, 0x1019, a32_leaf, 0x1020),
+        ("Thumb b.w", 0x1001, [0x00, 0xf0, 0x0e, 0xb8], thumb_ret, 0x1018, thumb_leaf, 0x1000),
+        ("A32 bl", 0x1000, [0x06, 0x00, 0x00, 0xeb], a32_ret, 0x1019, a32_leaf, 0x1020),
+        ("A32 blx", 0x1000, [0x06, 0x00, 0x00, 0xfa], a32_ret, 0x1018, thumb_leaf, 0x1020),
+    ];
+    for (name, entry, branch, ret, unsized_symbol, target, function) in cases {
+        for format in [Format::Elf, Format::MachO] {
+            let mut code = [0; 0x40];
+            code[..4].copy_from_slice(&branch);
+            code[4..4 + ret.len()].copy_from_slice(ret);
+            code[0x20..0x20 + target.len()].copy_from_slice(target);
+            let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, format, Some(entry), &code, &[]);
+            bin.symbols = vec![func_sym("unsized", unsized_symbol, true)];
+            let img = Image::from_binary(bytes, bin);
+            let prog = Program::analyze(&img, &Limits::default(), &NoControl).expect("analyze");
+            let f = prog.function_containing(0x1020).unwrap_or_else(|| panic!("{name} {format:?}: nothing at the target"));
+            let want = vec![0x1020, 0x1020 + target.len() as u64 / 2];
+            let listed: Vec<u64> = prog.instructions(&img, f, false).iter().map(|i| i.addr).filter(|&a| a >= 0x1020).collect();
+            assert_eq!((f.entry, listed), (function, want.clone()), "{name} {format:?}: {f:?}");
+            let graph = craft_anything_disasm::dataflow::def_use(&img, &prog, f, 100, 100);
+            let nodes: Vec<u64> = graph.nodes.iter().filter_map(|n| n.addr).filter(|&a| a >= 0x1020).collect();
+            assert_eq!(nodes, want, "{name} {format:?}: {:?}", graph.nodes);
+            let pseudo = craft_anything_disasm::pseudo::lift(&img, &prog, f, &|_| None);
+            assert!(pseudo.text.contains("r0 = 5;"), "{name} {format:?}: {}", pseudo.text);
+        }
+    }
+}
+
+/// An A32 function that nothing calls is found by its `push {..., lr}`, which an unsized Thumb symbol
+/// before it doesn't turn into Thumb code.
+#[test]
+fn a32_prologue_is_read_as_a32_behind_an_unsized_thumb_symbol() {
+    let mut code = [0; 0x40];
+    // 0x1000: bx lr; 0x1010: Thumb bx lr; 0x1014: bx lr; 0x1020: push {r4, lr}; mov r0, #5; pop {r4, pc}
+    for (at, word) in [(0, 0xe12f_ff1eu32), (0x10, 0x4770), (0x14, 0xe12f_ff1e), (0x20, 0xe92d_4010), (0x24, 0xe3a0_0005), (0x28, 0xe8bd_8010)] {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let (bytes, mut bin) = make_code_and_data_binary(Arch::Arm, Format::Elf, Some(0x1000), &code, &[]);
+    bin.symbols = vec![func_sym("unsized", 0x1011, true)];
+    let img = Image::from_binary(bytes, bin);
+    let prog = Program::analyze(&img, &Limits::default(), &NoControl).expect("analyze");
+    let f = prog.functions.get(&0x1020).expect("found by its first instruction");
+    let insns = prog.instructions(&img, f, true);
+    assert_eq!((f.discovered_by, insns.len(), insns[0].mnemonic.as_str()), ("prologue", 3, "push"), "{insns:?}");
+    assert!(f.returns && insns.iter().all(|i| i.len == 4), "{insns:?}");
+}

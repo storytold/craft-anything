@@ -224,6 +224,8 @@ pub struct Program {
     symbol_noreturn: BTreeSet<u64>,
     /// The stub of each import, by its address.
     stubs: BTreeMap<u64, String>,
+    /// The mode of each function that a branch or its first instruction gave away, not a symbol.
+    found_modes: BTreeMap<u64, Mode>,
 }
 
 const NORETURN: &[&str] = &[
@@ -348,9 +350,9 @@ fn can_return(
     room: &mut usize,
     ctl: &dyn Control,
 ) -> Result<Option<bool>, DisasmError> {
-    let mut work = vec![function];
+    let mut work = vec![(function, None)];
     let mut seen = BTreeSet::new();
-    while let Some((entry, size)) = work.pop() {
+    while let Some(((entry, size), mode)) = work.pop() {
         if never.contains(&entry) && entry != function.0 || !seen.insert(entry) {
             continue;
         }
@@ -358,7 +360,8 @@ fn can_return(
             return Err(DisasmError::Cancelled);
         }
         let limits = Limits { max_insns_per_function: ctx.limits.max_insns_per_function.min(*room), ..ctx.limits.clone() };
-        let scan = scan_function(&Ctx { limits: &limits, sym_noreturn: never, ..*ctx }, entry, known);
+        let mode = ctx.img.mode_in(entry, mode);
+        let scan = scan_function(&Ctx { limits: &limits, sym_noreturn: never, ..*ctx }, entry, mode, known);
         *room = room.saturating_sub(scan.insns.len());
         if scan.truncated && *room == 0 {
             return Ok(None);
@@ -379,14 +382,14 @@ fn can_return(
                     goes_on = true;
                     // In 32-bit ARM code a return, or a jump through a register, can have a condition.
                     let leaves = |i: Insn| i.kind == Kind::Branch || i.writes.iter().any(|w| w == "r15");
-                    if matches!(ctx.mode, Mode::A32 | Mode::T32) && ctx.img.decode(a, false).is_some_and(leaves) {
+                    if matches!(ctx.mode, Mode::A32 | Mode::T32) && ctx.img.decode_in(a, mode, false).is_some_and(leaves) {
                         return Ok(Some(true));
                     }
                 }
                 Flow::Jump { target } | Flow::Cond { target } => {
                     goes_on = matches!(flow, Flow::Cond { .. });
                     import = ctx.stubs.get(&target);
-                    work.extend((import.is_none() && !inside(target)).then_some((target, 0)));
+                    work.extend((import.is_none() && !inside(target)).then_some(((target, 0), mode)));
                 }
                 Flow::Call { target } => goes_on = !never.contains(&target) && !ctx.stubs.get(&target).is_some_and(|name| is_noreturn(name)),
                 Flow::IndirectCall { slot } => goes_on = !slot.and_then(|s| ctx.slots.get(&s)).is_some_and(|s| is_noreturn(&s.name)),
@@ -396,7 +399,7 @@ fn can_return(
                     if import.is_none() && table.is_none() {
                         return Ok(Some(true));
                     }
-                    work.extend(table.iter().flat_map(|t| &t.targets).filter(|t| !inside(**t)).map(|&t| (t, 0)));
+                    work.extend(table.iter().flat_map(|t| &t.targets).filter(|t| !inside(**t)).map(|&t| ((t, 0), mode)));
                 }
             }
             // Reading stopped inside the body: at bytes that are no known instruction, or at the limit.
@@ -414,6 +417,17 @@ fn can_return(
 /// `Mode::T32`) code, leaving addresses on every other ISA unchanged.
 fn clean_code_addr(mode: Mode, addr: u64) -> u64 {
     if matches!(mode, Mode::A32 | Mode::T32) { addr & !1 } else { addr }
+}
+
+/// The mode of the code that the direct branch at `site` leads to, in a 32-bit ARM function that runs
+/// in `own`: `blx` switches it, and every other branch keeps it.
+fn branch_mode(img: &Image, site: u64, own: Option<Mode>) -> Option<Mode> {
+    let switches = || img.decode_in(site, own, true).is_some_and(|i| i.mnemonic.starts_with("blx"));
+    match img.mode_in(site, own)? {
+        Mode::A32 => Some(if switches() { Mode::T32 } else { Mode::A32 }),
+        Mode::T32 => Some(if switches() { Mode::A32 } else { Mode::T32 }),
+        _ => None,
+    }
 }
 
 struct Scan {
@@ -542,6 +556,7 @@ impl Program {
         };
         let mut known: BTreeSet<u64> = BTreeSet::new();
         let mut queue: VecDeque<(u64, &'static str)> = VecDeque::new();
+        let mut found_modes: BTreeMap<u64, Mode> = BTreeMap::new();
         for (a, src) in seeds {
             if img.is_exec(a) && known.insert(a) {
                 queue.push_back((a, src));
@@ -585,18 +600,21 @@ impl Program {
                     hit_insn_cap = true;
                     break;
                 }
-                let scan = scan_function(&ctx, entry, &known);
+                let own = img.mode_in(entry, found_modes.get(&entry).copied());
+                let scan = scan_function(&ctx, entry, own, &known);
                 total_insns += scan.insns.len();
                 for c in &scan.calls {
                     if let Some(t) = c.target
                         && img.is_exec(t)
                         && known.insert(t)
                     {
+                        found_modes.extend(branch_mode(img, c.site, own).map(|m| (t, m)));
                         queue.push_back((t, "call"));
                     }
                 }
-                for &(_, t) in &scan.tails {
+                for &(site, t) in &scan.tails {
                     if img.is_exec(t) && known.insert(t) {
+                        found_modes.extend(branch_mode(img, site, own).map(|m| (t, m)));
                         queue.push_back((t, "call"));
                     }
                 }
@@ -633,6 +651,7 @@ impl Program {
                 ctl.progress(0.9, "scanning for functions nothing calls");
                 for a in prologue_scan(img, mode, &covered) {
                     if may_start(a) && known.insert(a) {
+                        found_modes.insert(a, mode);
                         queue.push_back((a, "prologue"));
                     }
                 }
@@ -657,7 +676,8 @@ impl Program {
                         if ctl.cancelled() {
                             return Err(DisasmError::Cancelled);
                         }
-                        let (now, ..) = build_function(f.entry, f.discovered_by, scan_function(&ctx, f.entry, &known), 0);
+                        let own = img.mode_in(f.entry, found_modes.get(&f.entry).copied());
+                        let (now, ..) = build_function(f.entry, f.discovered_by, scan_function(&ctx, f.entry, own, &known), 0);
                         looked_again += now.insn_count as usize;
                         now.blocks.iter().for_each(|b| cover(&mut covered, b));
                         tails.extend(now.tail_calls);
@@ -707,8 +727,9 @@ impl Program {
                     return Err(DisasmError::Cancelled);
                 }
                 checks += 1;
+                let own = img.mode_in(slot.entry, found_modes.get(&slot.entry).copied());
                 if let Some(src) = src {
-                    let scan = scan_function(&ctx, slot.entry, &known);
+                    let scan = scan_function(&ctx, slot.entry, own, &known);
                     let room = limits.max_xrefs.saturating_sub(total_xrefs);
                     let (f, xrefs, clipped) = build_function(slot.entry, src, scan, room);
                     total_xrefs += xrefs.len();
@@ -718,7 +739,7 @@ impl Program {
                 } else {
                     let prev_len = slot.xrefs.len();
                     let room = limits.max_xrefs.saturating_sub(total_xrefs);
-                    let scan = scan_function(&ctx, slot.entry, &known);
+                    let scan = scan_function(&ctx, slot.entry, own, &known);
                     let extra: Vec<Xref> = scan.xrefs.iter().skip(prev_len).take(room).copied().collect();
                     slot.clipped = scan.xrefs.len() > prev_len.saturating_add(extra.len());
                     drop(scan.xrefs);
@@ -853,6 +874,7 @@ impl Program {
             name_index,
             symbol_noreturn: sym_noreturn,
             stubs,
+            found_modes,
         })
     }
 
@@ -948,19 +970,25 @@ impl Program {
         out
     }
 
+    /// The mode `f` runs in, for [`Image::decode_in`].
+    pub(crate) fn function_mode(&self, img: &Image, f: &Function) -> Option<Mode> {
+        img.mode_in(f.entry, self.found_modes.get(&f.entry).copied())
+    }
+
     /// Every instruction of a function, in address order, with the given formatting.
     pub fn instructions(&self, img: &Image, f: &Function, fmt: bool) -> Vec<Insn> {
         let mut out = Vec::new();
+        let own = self.function_mode(img, f);
         let mut it = crate::decode::ItBlock::default();
         for b in &f.blocks {
             let mut consts = ArmConsts::default();
             let mut a = b.start;
             while a < b.end && out.len() < 200_000 {
-                let Some(mut i) = img.decode(a, fmt) else { break };
+                let Some(mut i) = img.decode_in(a, own, fmt) else { break };
                 if self.mode == Mode::A64 {
                     consts.apply(&mut i);
                 }
-                if img.mode_at(a).unwrap_or(self.mode) == Mode::T32 {
+                if img.mode_in(a, own) == Some(Mode::T32) {
                     it.apply(&mut i);
                 }
                 a = i.end();
@@ -1211,7 +1239,7 @@ fn jump_bases(ctx: &Ctx<'_>, recent: &VecDeque<Insn>, jmp: &Insn) -> Vec<(u64, b
     out
 }
 
-fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
+fn scan_function(ctx: &Ctx<'_>, entry: u64, own: Option<Mode>, known: &BTreeSet<u64>) -> Scan {
     let img = ctx.img;
     let mut sc = Scan {
         insns: BTreeMap::new(),
@@ -1238,13 +1266,12 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
     let mut consts = ArmConsts::default();
     let mut recent: VecDeque<Insn> = VecDeque::new();
     let mut it = crate::decode::ItBlock::default();
-    let first = first_real(img, entry);
+    let first = first_real(img, entry, own);
     // Where each branch leads to and where it stands, for the switches of arm64 and of Visual C++.
     let mut branches: BTreeSet<(u64, u64)> = BTreeSet::new();
     let mut proofs = Vec::new();
     // The check and the jump of each switch of Visual C++.
     let mut checks: Vec<(u64, u64)> = Vec::new();
-    let fn_mode = img.mode_at(entry).unwrap_or(ctx.mode);
     let visual_cpp = ctx.mode == Mode::X64 && img.bin.format == Format::Pe;
     while let Some(start) = work.pop() {
         let mut a = start;
@@ -1281,12 +1308,12 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
             if !img.is_exec(a) {
                 break;
             }
-            let code_mode = img.mode_at(a).unwrap_or(fn_mode);
+            let code_mode = img.mode_in(a, own).unwrap_or(ctx.mode);
             // Behind padding stands another function, though nothing names it.
             if !gap.is_empty() && img.read(a, 4).is_some_and(|code| arm_prologue(code_mode, code)) {
                 break;
             }
-            let decoded = img.decode(a, false);
+            let decoded = img.decode_in(a, own, false);
             if let Some(i) = decoded.as_ref().filter(|i| i.kind != Kind::Undecoded) {
                 let behind = !gap.is_empty() || !sc.undecoded.is_empty();
                 if behind && i.end() <= a {
@@ -1505,8 +1532,8 @@ fn scan_function(ctx: &Ctx<'_>, entry: u64, known: &BTreeSet<u64>) -> Scan {
 }
 
 /// The first instruction of the function that isn't a landing pad (`endbr64`, `bti`).
-fn first_real(img: &Image, entry: u64) -> u64 {
-    match img.decode(entry, false) {
+fn first_real(img: &Image, entry: u64, own: Option<Mode>) -> u64 {
+    match img.decode_in(entry, own, false) {
         Some(i) if i.kind == Kind::Nop => i.end(),
         _ => entry,
     }
