@@ -1407,7 +1407,9 @@ mod tests {
         let mut settings = Settings { deep_mode: true, ..Default::default() };
         settings.engines.store_dir = Some(dir.path().to_path_buf());
         settings.engines.tools = Default::default();
-        (Engine::new(Session::new(settings)), dir)
+        let mut session = Session::isolated(dir.path());
+        session.settings = settings;
+        (Engine::new(session), dir)
     }
 
     fn frida_locatable(e: &Engine) -> bool {
