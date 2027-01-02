@@ -18,7 +18,7 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![spec(
         TEXT_READ_TOOL,
         "Read a text file",
-        "Read a text file (a script, Markdown, settings, a log) as text: an absolute path, or the active target. Paged by lines with offset/limit (200 lines by default, at most 2000, and at most 256 KiB of text a page; coverage gives the next offset). Reads UTF-8, and UTF-16 with a byte-order mark; bytes that aren't valid text show as U+FFFD and are counted. A file with a zero byte in its first 8 KiB is refused as binary (use core_target_triage or native_bytes_find). A line longer than 256 KiB comes cut to its start. Files up to 64 MiB. Nothing is run.",
+        "Read a text file (a script, Markdown, settings, a log) as text: an absolute path, or the active target. Paged by lines with offset/limit (200 lines by default, at most 2000, and at most 256 KiB of text a page; coverage gives the next offset). Reads UTF-8, and UTF-16 with a byte-order mark; bytes that aren't valid text show as U+FFFD and are counted. A file with a zero byte in its first 8 KiB is refused as binary (use core_target_triage or native_bytes_find). A line whose text and newline exceed 256 KiB comes cut to its start. Files up to 64 MiB. Nothing is run.",
         "Read a text file, such as a script or notes, a page at a time.",
         Toolset::Core,
         Effects::EVIDENCE | Effects::CARRIES_TARGET_CONTENT,
@@ -153,12 +153,12 @@ fn page<'a>(lines: impl Iterator<Item = &'a str>, start: usize, limit: usize) ->
         if out.lines >= limit {
             break;
         }
-        if out.lines > 0 && out.text.len().saturating_add(line.len()) > PAGE_BYTES {
+        if out.lines > 0 && out.text.len().saturating_add(line.len()).saturating_add(1) > PAGE_BYTES {
             out.full = true;
             break;
         }
-        // A line longer than a page comes cut to one, so reading always moves on.
-        let part = line.get(..line.floor_char_boundary(PAGE_BYTES)).unwrap_or(line);
+        // Reserve the newline that is emitted after every line, including a cut line.
+        let part = line.get(..line.floor_char_boundary(PAGE_BYTES - 1)).unwrap_or(line);
         if part.len() < line.len() {
             out.cut.push(i.saturating_add(1));
         }
@@ -196,7 +196,7 @@ fn core_text_read(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     }
     if !pg.cut.is_empty() {
         let lines = pg.cut.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-        lims.push(Limitation::new("long_lines_cut", format!("Line(s) {lines} are longer than 256 KiB, so only their start is shown.")));
+        lims.push(Limitation::new("long_lines_cut", format!("Line(s) {lines} exceed the 256 KiB budget with their newline; only their start is shown.")));
     }
     if pg.full {
         lims.push(Limitation::new("page_size", format!("This page stopped at 256 KiB of text; carry on from offset {end}.")));
@@ -361,6 +361,53 @@ mod tests {
         assert_eq!(v["result"]["lines"], 1);
         assert_eq!(v["result"]["text"].as_str().unwrap().len(), PAGE_BYTES);
         assert_eq!(v["coverage"]["next_offset"], 1);
+    }
+
+    #[test]
+    fn page_byte_limit_includes_the_first_line_separator() {
+        let ascii = "x".repeat(PAGE_BYTES);
+        let pg = super::page([ascii.as_str(), "next"].into_iter(), 0, 2);
+        assert_eq!(pg.text.len(), PAGE_BYTES);
+        assert_eq!(pg.lines, 1);
+        assert_eq!(pg.cut, vec![1]);
+        assert!(pg.text.ends_with('\n'));
+        let next = super::page([ascii.as_str(), "next"].into_iter(), 1, 2);
+        assert_eq!(next.text, "next\n");
+        assert!(next.cut.is_empty());
+    }
+
+    #[test]
+    fn page_defers_a_line_when_only_its_separator_would_overflow() {
+        let wide = "x".repeat(PAGE_BYTES - 2);
+        let pg = super::page(["a", wide.as_str()].into_iter(), 0, 2);
+        assert_eq!(pg.text.len(), 2);
+        assert_eq!(pg.text, "a\n");
+        assert_eq!(pg.lines, 1);
+        assert!(pg.full);
+        assert!(pg.cut.is_empty());
+        let next = super::page(["a", wide.as_str()].into_iter(), 1, 2);
+        assert_eq!(next.text.len(), PAGE_BYTES - 1);
+        assert_eq!(next.lines, 1);
+        assert!(next.cut.is_empty());
+    }
+
+    #[test]
+    fn page_accepts_a_line_when_its_separator_exactly_fits() {
+        let wide = "x".repeat(PAGE_BYTES - 3);
+        let pg = super::page(["a", wide.as_str()].into_iter(), 0, 2);
+        assert_eq!(pg.text.len(), PAGE_BYTES);
+        assert_eq!(pg.lines, 2);
+        assert!(!pg.full);
+        assert!(pg.cut.is_empty());
+    }
+
+    #[test]
+    fn page_preserves_a_multibyte_character_boundary() {
+        let wide = format!("{}é", "x".repeat(PAGE_BYTES - 2));
+        let pg = super::page([wide.as_str()].into_iter(), 0, 1);
+        assert_eq!(pg.text.len(), PAGE_BYTES - 1);
+        assert_eq!(pg.cut, vec![1]);
+        assert!(pg.text.ends_with('\n'));
     }
 
     #[test]
