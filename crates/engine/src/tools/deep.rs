@@ -180,6 +180,16 @@ pub fn why_not_ghidra(st: &craft_anything_engines::ghidra::get::GhidraStatus) ->
     }
 }
 
+/// Forget a remembered failure to start Ghidra for the active target, so an explicit retry tries
+/// again. A working provider is kept.
+pub(super) fn forget_failed_start(ctx: &mut Ctx<'_>) {
+    if let Ok(t) = ctx.session.active_mut()
+        && t.ext.get::<DeepSlot>().is_some_and(|slot| slot.provider.is_err())
+    {
+        t.ext.remove::<DeepSlot>();
+    }
+}
+
 /// Get (or lazily create) the deep provider for the active target. `Err(Some(why))`: Deep mode is
 /// on but Ghidra can't be used; `Err(None)`: Clean room (never launches). Either way the caller
 /// uses the built-in engine.
@@ -1122,6 +1132,115 @@ mod tests {
         assert_eq!(v["result"]["functions_by_engine"]["ghidra"], total - 1);
         assert_eq!(v["result"]["deep_fallbacks"], 1);
         assert_eq!(v["environment"]["engine"], "mixed");
+    }
+
+    #[test]
+    fn source_folder_retries_built_in_functions_only_when_asked() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+        with_deep(&e, ExportProvider::new(ExportReply::FailFirst));
+        let first = call(&e, "native_source_folder_write", json!({"folder": folder}));
+        let total = first["result"]["functions_total"].as_u64().unwrap();
+        assert_eq!(first["result"]["functions_by_engine"]["builtin"], 1);
+
+        // Deep works now. A plain rerun keeps the built-in file, as before.
+        let provider = ExportProvider::new(ExportReply::Code);
+        with_deep(&e, provider.clone());
+        let plain = call(&e, "native_source_folder_write", json!({"folder": folder}));
+        assert_eq!((&plain["result"]["written_now"], &plain["result"]["already_done"]), (&json!(0), &json!(total)));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+        let retried = call(&e, "native_source_folder_write", json!({"folder": folder, "retry_fallbacks": true}));
+        assert_eq!(retried["result"]["written_now"], 1);
+        assert_eq!(retried["result"]["replaced_missing"], 0);
+        assert_eq!(retried["result"]["functions_by_engine"]["ghidra"], total);
+        assert_eq!(retried["result"]["finished"], true);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        for function in export_state(&folder)["functions"].as_object().unwrap().values() {
+            assert_eq!(function["source"]["engine"], "ghidra");
+        }
+    }
+
+    #[test]
+    fn source_folder_retry_starts_ghidra_again_after_a_failed_start() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+        with_failed_open(&e, "Ghidra couldn't open this program.");
+        let first = call(&e, "native_source_folder_write", json!({"folder": folder}));
+        let total = first["result"]["functions_total"].as_u64().unwrap();
+        assert_eq!(first["result"]["functions_by_engine"]["builtin"], total);
+
+        // Ghidra would start now. Only the explicit retry forgets the failure.
+        let provider = ExportProvider::new(ExportReply::Code);
+        let start = Arc::new(TestProviderStart { result: Ok(provider.clone()), delay: Duration::ZERO, calls: AtomicUsize::new(0) });
+        e.session().active_mut().unwrap().ext.insert(start.clone());
+        call(&e, "native_source_folder_write", json!({"folder": folder}));
+        assert_eq!(start.calls.load(Ordering::SeqCst), 0);
+        let retried = call(&e, "native_source_folder_write", json!({"folder": folder, "retry_fallbacks": true}));
+        assert_eq!(start.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(retried["result"]["functions_by_engine"]["ghidra"], total);
+    }
+
+    #[test]
+    fn source_folder_retry_keeps_the_file_of_a_renamed_function() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+        with_deep(&e, ExportProvider::new(ExportReply::NoFunction));
+        call(&e, "native_source_folder_write", json!({"folder": folder}));
+        let before = export_state(&folder);
+        let (key, old) = before["functions"].as_object().unwrap().iter().next().unwrap();
+        let entry = u64::from_str_radix(key.trim_start_matches("0x"), 16).unwrap();
+        e.session().active_mut().unwrap().annotations.names.insert(entry, "renamed_by_hand".into());
+
+        with_deep(&e, ExportProvider::new(ExportReply::Code));
+        call(&e, "native_source_folder_write", json!({"folder": folder, "retry_fallbacks": true}));
+        let after = export_state(&folder);
+        assert_eq!(after["functions"][key]["name"], "renamed_by_hand");
+        assert_eq!(after["functions"][key]["file"], old["file"]);
+        let written = std::fs::read_dir(&folder).unwrap().filter(|f| f.as_ref().unwrap().path().extension().is_some_and(|x| x == "c")).count();
+        assert_eq!(written, after["functions"].as_object().unwrap().len());
+    }
+
+    #[test]
+    fn source_folder_bounded_retry_writes_unwritten_functions_first() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+        with_deep(&e, ExportProvider::new(ExportReply::NoFunction));
+        let params = json!({"folder": folder, "max_functions": 1, "retry_fallbacks": true});
+        call(&e, "native_source_folder_write", params.clone());
+        call(&e, "native_source_folder_write", params);
+        assert_eq!(export_state(&folder)["functions"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn source_folder_bounded_retries_reach_every_built_in_function() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+        with_deep(&e, ExportProvider::new(ExportReply::NoFunction));
+        call(&e, "native_source_folder_write", json!({"folder": folder}));
+        // Date every file well back, so a rewritten one is easy to tell apart.
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let files: Vec<_> = export_state(&folder)["functions"].as_object().unwrap().values().map(|f| folder.join(f["file"].as_str().unwrap())).collect();
+        for file in &files {
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+
+        // Deep still can't do any of them, so each bounded run has to move on to another one.
+        let params = json!({"folder": folder, "max_functions": 1, "retry_fallbacks": true});
+        call(&e, "native_source_folder_write", params.clone());
+        call(&e, "native_source_folder_write", params);
+        let rewritten = files.iter().filter(|f| std::fs::metadata(f).unwrap().modified().unwrap() != old).count();
+        assert_eq!(rewritten, 2);
     }
 
     #[test]

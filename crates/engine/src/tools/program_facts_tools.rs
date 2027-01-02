@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Largest program read whole (2 GiB).
 const MAX_PROGRAM: u64 = 2 << 30;
@@ -93,7 +93,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "native_source_folder_write",
             "Write pseudo-C to a folder",
-            "Write each function the built-in analysis found as pseudo-C to its own file, preferring Ghidra in Deep mode and falling back to the built-in decompiler with a reason. Running again with the same folder keeps finished files and continues. A versioned state file records the target's SHA-256 and each function's source; another target is refused. Stops starting functions at max_functions or max_seconds; an analysis or function already started may take longer. Files are written atomically. Refuses a folder with other files in it.",
+            "Write each function the built-in analysis found as pseudo-C to its own file, preferring Ghidra in Deep mode and falling back to the built-in decompiler with a reason. Running again with the same folder keeps finished files and continues; retry_fallbacks also redoes those written by the built-in decompiler. A versioned state file records the target's SHA-256 and each function's source; another target is refused. Stops starting functions at max_functions or max_seconds; an analysis or function already started may take longer. Files are written atomically. Refuses a folder with other files in it.",
             "Save a whole program as readable code files, a part at a time.",
             Toolset::Native,
             Effects::MUTATES_SESSION | Effects::WRITES_FILESYSTEM | Effects::CARRIES_TARGET_CONTENT,
@@ -236,6 +236,9 @@ pub struct ExportCodeParams {
     /// Stop starting new functions after this long (0..=3600, default 120).
     #[serde(default = "d_max_seconds")]
     pub max_seconds: u64,
+    /// Redo the functions an earlier run wrote with the built-in decompiler (say, Deep was unavailable), trying Deep again for them (default false).
+    #[serde(default)]
+    pub retry_fallbacks: bool,
 }
 
 fn holds(text: &str, needle_lower: &str) -> bool {
@@ -1100,6 +1103,9 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let st = native(ctx)?;
     std::fs::create_dir_all(&folder).map_err(|e| ToolError::io(folder.display(), e))?;
     save_export_state(&folder, &state)?;
+    if p.retry_fallbacks {
+        super::deep::forget_failed_start(ctx);
+    }
 
     let t = ctx.session.active()?;
     let user = user_names(t);
@@ -1119,7 +1125,17 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let mut listed = Vec::new();
     let mut stopped = "finished";
     let mut next_function = None;
-    for (i, f) in st.prog.functions.values().enumerate() {
+    let mut functions: Vec<_> = st.prog.functions.values().collect();
+    // Retries go after the functions never written, the longest-untouched file first. A retry
+    // writes its file again, so one Deep still can't do moves behind the others and bounded runs
+    // get to them all.
+    if p.retry_fallbacks {
+        functions.sort_by_cached_key(|f| -> Option<SystemTime> {
+            let done = state.functions.get(&format!("{:#x}", f.entry)).filter(|done| done.source.engine == "builtin")?;
+            std::fs::metadata(folder.join(&done.file)).and_then(|m| m.modified()).ok()
+        });
+    }
+    for (i, f) in functions.into_iter().enumerate() {
         if let Err(e) = ctx.cancel.check() {
             // What's written stays usable: the next run carries on from here.
             save_export_state(&folder, &state)?;
@@ -1127,14 +1143,25 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         }
         let key = format!("{:#x}", f.entry);
         let previous = state.functions.get(&key);
+        let mut retries_fallback = false;
         if let Some(done) = previous
             && folder.join(&done.file).is_file()
         {
-            already_done += 1;
-            *functions_by_engine.entry(done.source.engine.clone()).or_default() += 1;
-            continue;
+            if p.retry_fallbacks && done.source.engine == "builtin" {
+                retries_fallback = true;
+            } else {
+                already_done += 1;
+                *functions_by_engine.entry(done.source.engine.clone()).or_default() += 1;
+                continue;
+            }
         }
-        let replaces_missing = previous.is_some();
+        let replaces_missing = previous.is_some() && !retries_fallback;
+        // A redone function keeps its file, so a rename leaves no stale copy. The state file comes
+        // from disk, so only a plain file name of this function's own is reused.
+        let own = format!("{:016x}", f.entry);
+        let kept_file = previous
+            .filter(|done| retries_fallback && done.file.starts_with(&own) && Path::new(&done.file).file_name() == Some(std::ffi::OsStr::new(&done.file)))
+            .map(|done| done.file.clone());
         // Keep checking the remaining records after a writing budget is spent. A record whose
         // file went missing is not finished, even when this call has no time to replace it.
         if next_function.is_some() {
@@ -1214,7 +1241,7 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             }
             code.limitations.insert(0, Limitation::new("deep_engine_unavailable", why));
         }
-        let file = export_file_name(f.entry, &code.name);
+        let file = kept_file.unwrap_or_else(|| export_file_name(f.entry, &code.name));
         let engine_name = if code.source.engine == "builtin" { "the built-in decompiler" } else { &code.source.engine };
         let mut text = format!(
             "// {} requested at {key}, from {}. Approximate pseudo-C from {}.\n// Source function at {}{}.\n",
