@@ -1979,8 +1979,10 @@ Owner: open · Status: in progress
 - [x] DeepSeek Harness: send tasks on stdin so multiline and long messages can start through the
       Windows desktop launcher (see the argv note above)
       — claimed: gtxy27, branch `bugfix/r2.2-dsh-stdin`
-- [ ] DeepSeek Harness: no resume (its headless profile keeps no session), and a build on the harness's
-      desktop profile is untried
+- [ ] DeepSeek Harness: resume now passes `--session-id` beside `--json` (0.3.0-rc.3 lists both); a
+      live adapter smoke ran on Linux (2026-12-29: MCP tool call and file write, same-session marker
+      recall, and a reopened session keeping its id and MCP tools), but a build on the harness's
+      desktop profile is still untried
 - [x] DeepSeek Harness: offer the models the person already set up in the desktop app, so Settings → AI
       can choose one instead of only the harness's own default. The list comes from the desktop
       profile's provider patch layer (`$DSH_HOME/profiles/desktop/cordis.patch.yml`) plus the models

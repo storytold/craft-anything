@@ -1,17 +1,10 @@
 //! DeepSeek Harness (`dsh --profile headless`, with the task on stdin).
 //!
-//! The harness answers one task, streams its reasoning to stderr and prints its last message on
-//! stdout, so its output is the answer text, not JSON lines.
-//! This needs a headless profile that accepts piped input (verified with 0.2.2-rc.1); older
-//! versions without it reject the missing task and must be updated.
-//!
 //! It has no flag for a tool server the way other agents do: servers come from the profile's patch
 //! layers. Our tool server therefore arrives as one generated `--patch` overlay for this run, which
 //! the launcher applies after the profile's own layer, so the person's saved profile is untouched.
 //! The overlay is written into a folder of the run's own, owner-only on Unix, so a shared temporary
 //! folder can't be used to reach it.
-//! Its headless profile keeps no session to continue, so a build that stops starts again from the
-//! brief (as it does with the plain adapter).
 //!
 //! A model is chosen here too, though the headless profile takes no `--model`: the list is what the
 //! person set up in their desktop Harness profile (`profiles/desktop/cordis.patch.yml` under
@@ -36,6 +29,26 @@ const OVERLAY_ID: &str = "mcp-craft-anything-run";
 /// The run's server name: not `craft-anything`, which the person's own registration uses, as the
 /// harness refuses to start two clients with one name.
 const OVERLAY_SERVER: &str = "craft-anything-run";
+
+fn missing_session(text: &str) -> bool {
+    text.contains("session \"") && text.contains("does not exist")
+}
+
+fn failure_of(message: &str) -> TurnFailure {
+    let m = message.to_ascii_lowercase();
+    let any = |phrases: &[&str]| phrases.iter().any(|phrase| m.contains(phrase));
+    TurnFailure::new(if any(&["unauthorized", "authentication", "api key", "invalid key", "not logged in", "login required", "token expired"]) {
+        FailureKind::Authentication
+    } else if any(&["rate limit", "too many requests"]) {
+        FailureKind::RateLimited
+    } else if any(&["quota", "billing", "payment", "insufficient credit"]) {
+        FailureKind::Billing
+    } else if any(&["timeout", "timed out", "overloaded", "temporarily", "connection reset", "socket hang up", "network"]) {
+        FailureKind::Transient
+    } else {
+        FailureKind::Unknown
+    })
+}
 
 /// DeepSeek Harness run as a coding agent: one task in, its last message out.
 pub struct DeepSeekHarness;
@@ -70,18 +83,137 @@ impl AgentAdapter for DeepSeekHarness {
             let desktop = model.map(|_| read_desktop_patch().unwrap_or_default()).unwrap_or_default();
             v.extend(["--patch".into(), run_patch(cx.run_dir, &overlay_yaml(mcp, model, &desktop))]);
         }
+        if !v.iter().any(|a| a == "--json") {
+            v.push("--json".into());
+        }
+        if let Some(resume) = cx.resume.filter(|_| !v.iter().any(|a| a == "--session-id")) {
+            v.extend(["--session-id".into(), resume.to_string()]);
+        }
         // No task positional means stdin. Unlike `-`, this fails as a missing task on older
         // Harness versions without stdin support, rather than submitting a literal dash.
         v
     }
 
     fn streams_json(&self) -> bool {
-        false
+        true
     }
 
-    /// `--help` lists `--profile`, which the plain `dsh <task>` form would need anyway.
+    fn expects_terminal_result(&self) -> bool {
+        true
+    }
+
+    fn resumes(&self) -> bool {
+        true
+    }
+
     fn required_flags(&self) -> (&'static [&'static str], &'static [&'static str]) {
-        (&["--help"], &["--profile"])
+        (&["headless", "--help"], &["--json", "--session-id"])
+    }
+
+    fn missing_flags_error(&self) -> Option<(&'static str, &'static str)> {
+        Some((
+            "This DeepSeek Harness's headless profile doesn't list --json and --session-id, which Craft Anything needs to keep the conversation.",
+            "Update DeepSeek Harness until `dsh headless --help` lists --json and --session-id, then try again.",
+        ))
+    }
+
+    fn parse(&self, p: &mut StreamParser, v: &Value) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
+        if matches!(kind, "session" | "final")
+            && let Some(id) = v.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty())
+        {
+            p.session_id.get_or_insert_with(|| id.to_string());
+        }
+        match kind {
+            "session" => {}
+            "final" => {
+                p.saw_result = true;
+                let text =
+                    v.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(|| std::mem::take(&mut p.stream_text));
+                if !text.is_empty() {
+                    out.push(AgentEvent::TextDelta { text });
+                }
+                let reason = v.pointer("/reason/kind").and_then(Value::as_str);
+                if reason != Some("completed") {
+                    p.failure.get_or_insert(TurnFailure::new(FailureKind::Unknown));
+                    out.push(AgentEvent::Error {
+                        message: format!("DeepSeek Harness ended the turn: {}", reason.unwrap_or("no terminal reason")),
+                        remediation: None,
+                        log: None,
+                    });
+                }
+            }
+            "text" => {
+                if let Some(text) = v.get("text").and_then(Value::as_str) {
+                    p.stream_text.push_str(text);
+                }
+            }
+            "thinking" => {
+                if let Some(text) = v.get("text").and_then(Value::as_str) {
+                    out.push(AgentEvent::Status { text: summary_of(text) });
+                }
+            }
+            "tool_call" => match (v.get("callId").and_then(Value::as_str), v.get("tool").and_then(Value::as_str)) {
+                (Some(id), Some(tool)) => out.push(p.started(id, tool, v.get("input").cloned().unwrap_or_else(|| json!({})))),
+                _ => out.push(AgentEvent::Status { text: summary_of(&v.to_string()) }),
+            },
+            "tool_result" => match v.get("callId").and_then(Value::as_str) {
+                Some(id) => {
+                    let ok = v.get("status").and_then(Value::as_str) == Some("completed");
+                    let text = match v.get("error").filter(|e| !e.is_null()) {
+                        Some(e) => {
+                            let name = e.get("name").and_then(Value::as_str).unwrap_or("error");
+                            match e.get("reason").and_then(Value::as_str).or_else(|| e.get("message").and_then(Value::as_str)) {
+                                Some(reason) => format!("{name}: {reason}"),
+                                None => name.to_string(),
+                            }
+                        }
+                        None => content_text(v.get("result").unwrap_or(&Value::Null)),
+                    };
+                    out.push(p.finished(id, ok, &text));
+                }
+                None => out.push(AgentEvent::Status { text: summary_of(&v.to_string()) }),
+            },
+            "status" => {
+                if v.get("phase").and_then(Value::as_str) == Some("step_end")
+                    && let Some(usage) = v.get("usage").filter(|u| !u.is_null())
+                {
+                    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+                    let input = count("inputTokens").saturating_add(count("cacheReadTokens")).saturating_add(count("cacheWriteTokens"));
+                    p.input_tokens = p.input_tokens.saturating_add(input);
+                    p.output_tokens = p.output_tokens.saturating_add(count("outputTokens"));
+                    p.usage_reported = true;
+                }
+            }
+            "error" => {
+                let msg = v.get("message").and_then(Value::as_str).unwrap_or("unknown error");
+                if missing_session(msg) {
+                    p.session_missing = true;
+                } else {
+                    p.failure.get_or_insert(failure_of(msg));
+                }
+                out.push(AgentEvent::Error { message: format!("DeepSeek Harness: {msg}"), remediation: None, log: None });
+            }
+            _ => {
+                if p.seen_kinds.insert(kind.to_string()) {
+                    out.push(AgentEvent::Status { text: summary_of(&v.to_string()) });
+                }
+            }
+        }
+        out
+    }
+
+    fn parse_stderr(&self, p: &mut StreamParser, line: &str) -> Vec<AgentEvent> {
+        if !missing_session(line) || p.session_missing {
+            return Vec::new();
+        }
+        p.session_missing = true;
+        vec![AgentEvent::Error {
+            message: "DeepSeek Harness doesn't have the saved session, so the next message starts a new conversation.".into(),
+            remediation: None,
+            log: None,
+        }]
     }
 
     /// Without `--profile headless` the harness boots a whole application instead of answering, so a
@@ -407,12 +539,64 @@ mod tests {
     #[test]
     fn headless_argv_contains_only_profile_and_patch_options() {
         let (a, _) = args(&BackendOptions::default(), false);
-        assert_eq!(a[0..2], ["--profile", "headless"], "{a:?}");
-        assert_eq!(a.len(), 4, "only the profile and tool-server patch: {a:?}");
+        let named: Vec<&str> = a.iter().map(String::as_str).collect();
+        assert_eq!(named.first().copied(), Some("--profile"), "{a:?}");
+        assert_eq!(named.get(1).copied(), Some("headless"), "{a:?}");
+        assert_eq!(named.last().copied(), Some("--json"), "{a:?}");
+        assert_eq!(a.len(), 5, "only the profile, JSON stream and tool-server patch: {a:?}");
         let with_args = BackendOptions { args: vec!["--patch".into(), "extra.yml".into()], ..Default::default() };
         let (a, _) = args(&with_args, false);
-        assert_eq!(a[0..4], ["--patch", "extra.yml", "--profile", "headless"], "{a:?}");
-        assert_eq!(a.len(), 6, "custom options and the generated patch: {a:?}");
+        let named: Vec<&str> = a.iter().map(String::as_str).collect();
+        assert_eq!(named.first().copied(), Some("--patch"), "{a:?}");
+        assert_eq!(named.get(1).copied(), Some("extra.yml"), "{a:?}");
+        assert_eq!(named.get(2).copied(), Some("--profile"), "{a:?}");
+        assert_eq!(named.get(4).copied(), Some("--patch"), "the generated patch follows the app's launcher options: {a:?}");
+        assert_eq!(named.last().copied(), Some("--json"), "{a:?}");
+        assert_eq!(a.len(), 7, "custom options and the generated patch: {a:?}");
+    }
+
+    #[test]
+    fn resume_passes_the_saved_session_id() {
+        let mcp = mcp();
+        let cx = ArgsCx {
+            options: &BackendOptions::default(),
+            prompt: "carry on",
+            preamble: "PRE ",
+            mcp: &mcp,
+            resume: Some("session-saved"),
+            builder: true,
+            reads_checked: false,
+            question: false,
+            message_file: None,
+            run_dir: None,
+        };
+        let a = DeepSeekHarness.args(&cx);
+        let i = a.iter().position(|x| x == "--session-id").expect("a --session-id argument");
+        assert_eq!(a.get(i + 1).map(String::as_str), Some("session-saved"), "{a:?}");
+        assert!(a.iter().any(|x| x == "--json"), "{a:?}");
+    }
+
+    #[test]
+    fn the_persons_own_json_and_session_flags_are_not_repeated() {
+        let mcp = mcp();
+        let options = BackendOptions { args: vec!["--json".into(), "--session-id".into(), "session-theirs".into()], ..Default::default() };
+        let cx = ArgsCx {
+            options: &options,
+            prompt: "carry on",
+            preamble: "PRE ",
+            mcp: &mcp,
+            resume: Some("session-saved"),
+            builder: true,
+            reads_checked: false,
+            question: false,
+            message_file: None,
+            run_dir: None,
+        };
+        let a = DeepSeekHarness.args(&cx);
+        assert_eq!(a.iter().filter(|x| *x == "--json").count(), 1, "{a:?}");
+        assert_eq!(a.iter().filter(|x| *x == "--session-id").count(), 1, "{a:?}");
+        assert!(a.iter().any(|x| x == "session-theirs"), "their own session is the one that runs: {a:?}");
+        assert!(!a.iter().any(|x| x == "session-saved"), "{a:?}");
     }
 
     /// The run's tool server, as an overlay in a folder of its own that only its owner can read.
@@ -458,7 +642,7 @@ mod tests {
     fn a_question_gets_no_tool_server() {
         let (a, _) = args(&BackendOptions::default(), true);
         assert!(!a.iter().any(|x| x == "--patch"), "{a:?}");
-        assert_eq!(a, ["--profile", "headless"], "{a:?}");
+        assert_eq!(a, ["--profile", "headless", "--json"], "{a:?}");
     }
 
     /// Batch launchers cannot accept line breaks or long tasks in argv; stdin preserves the text.
@@ -472,7 +656,7 @@ mod tests {
                 for access in [Access::Build, Access::Question] {
                     let a = build_args(adapter.as_ref(), &BackendOptions::default(), task, preamble, &mcp(), None, access);
                     assert!(adapter.prompt_on_stdin(), "{id} must send task text on stdin");
-                    assert_eq!(a.len(), if matches!(access, Access::Question) { 2 } else { 4 }, "only options: {a:?}");
+                    assert_eq!(a.len(), if matches!(access, Access::Question) { 3 } else { 5 }, "only options: {a:?}");
                     assert!(!a.iter().any(|arg| arg.contains(task) || arg.contains(preamble)), "{a:?}");
                     assert!(a.iter().map(|arg| arg.len() + 1).sum::<usize>() < 8191, "the task must not grow argv");
                     assert_eq!(adapter.stdin_text(preamble, task), format!("{preamble}{task}"), "{id}");
@@ -486,9 +670,148 @@ mod tests {
     fn registered_not_the_plain_adapter() {
         assert!(AgentAdapters::built_in().for_agent("dsh").ids().contains(&"dsh"));
         assert!(AgentAdapters::built_in().for_agent("deepseek-harness").ids().contains(&"dsh"));
-        assert_eq!(DeepSeekHarness.required_flags(), (&["--help"][..], &["--profile"][..]));
+        assert_eq!(DeepSeekHarness.required_flags(), (&["headless", "--help"][..], &["--json", "--session-id"][..]));
         assert!(!DeepSeekHarness.plain_fallback());
-        assert!(!DeepSeekHarness.streams_json());
+        assert!(DeepSeekHarness.streams_json());
+        assert!(DeepSeekHarness.resumes());
+    }
+
+    #[test]
+    fn json_stream_keeps_the_session_tools_and_final_answer() {
+        let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+        let lines = [
+            json!({"type":"session","sessionId":"session-abc","cwd":"/work"}),
+            json!({"type":"thinking","text":"Looking at the files"}),
+            json!({"type":"text","text":"partial"}),
+            json!({"type":"tool_call","callId":"call-1","tool":"read","input":{"path":"app/src/main.rs"}}),
+            json!({"type":"tool_result","callId":"call-1","status":"completed","result":"fn main() {}"}),
+            json!({"type":"tool_result","callId":"call-2","status":"error","error":{"name":"BashFailed","reason":"exit 1"}}),
+            json!({"type":"status","phase":"step_end","usage":{"inputTokens":10,"outputTokens":5,"cacheReadTokens":3,"cacheWriteTokens":1,"reasoningTokens":2}}),
+            json!({"type":"final","sessionId":"session-abc","reason":{"kind":"completed"},"text":"The full answer."}),
+        ];
+        let events: Vec<_> = lines.iter().flat_map(|v| p.line(&v.to_string())).collect();
+        assert_eq!(p.session_id.as_deref(), Some("session-abc"));
+        assert_eq!((p.input_tokens, p.output_tokens), (14, 5));
+        assert!(p.usage_reported && p.saw_result);
+        assert!(matches!(events.first(), Some(AgentEvent::Status { text }) if text == "Looking at the files"), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolStarted { tool, .. } if tool == "read")), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolFinished { ok: false, summary, .. } if summary.contains("BashFailed"))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "The full answer.")), "{events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "partial")), "text events are capped; final is the answer");
+    }
+
+    #[test]
+    fn a_missing_session_is_recognized() {
+        let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+        let events = p.line(&json!({"type":"error","message":"session \"gone\" does not exist; omit --session-id to start a new Session"}).to_string());
+        assert!(p.session_missing, "{events:?}");
+        assert!(p.failure.is_none(), "a session that isn't there is not a failed turn to retry: {events:?}");
+        assert!(matches!(events.as_slice(), [AgentEvent::Error { .. }]), "{events:?}");
+
+        let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+        p.line(&json!({"type":"error","message":"the profile does not exist; --session-id is not accepted here"}).to_string());
+        assert!(!p.session_missing, "an unrelated diagnostic keeps the saved session");
+
+        let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+        let events = DeepSeekHarness.parse_stderr(&mut p, "dsh: session \"gone\" does not exist; omit --session-id to start a new Session");
+        assert!(p.session_missing);
+        assert!(
+            matches!(events.as_slice(), [AgentEvent::Error { .. }]),
+            "a rejected session is reported, so the turn fails and a new conversation starts: {events:?}"
+        );
+        assert!(DeepSeekHarness.parse_stderr(&mut p, "dsh: session \"gone\" does not exist; omit --session-id to start a new Session").is_empty(), "said once");
+    }
+
+    #[test]
+    fn a_final_without_text_answers_with_what_was_streamed() {
+        let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+        let lines = [
+            json!({"type":"text","text":"part one, "}),
+            json!({"type":"text","text":"part two"}),
+            json!({"type":"final","sessionId":"session-abc","reason":{"kind":"completed"}}),
+        ];
+        let events: Vec<_> = lines.iter().flat_map(|v| p.line(&v.to_string())).collect();
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { text } if text == "part one, part two")), "{events:?}");
+        assert!(p.saw_result && p.failure.is_none(), "{events:?}");
+    }
+
+    #[test]
+    fn a_final_that_is_not_completed_fails_the_turn() {
+        for final_event in [
+            json!({"type":"final","sessionId":"session-abc","reason":{"kind":"max_steps"},"text":"Stopped at the step limit."}),
+            json!({"type":"final","sessionId":"session-abc","reason":null,"text":"No terminal reason."}),
+            json!({"type":"final","sessionId":"session-abc","text":"Reason missing."}),
+        ] {
+            let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+            let events = p.line(&final_event.to_string());
+            assert!(p.saw_result, "the stream ended, so the run doesn't wait for the process: {events:?}");
+            assert_eq!(p.failure.map(|f| f.kind), Some(FailureKind::Unknown), "{final_event}: {events:?}");
+            assert!(events.iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })), "{final_event}: {events:?}");
+            assert!(matches!(events.last(), Some(AgentEvent::Error { .. })), "{final_event}: {events:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_event_is_shown_once_per_kind() {
+        let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+        let mut events = p.line(&json!({"type":"heartbeat","n":1}).to_string());
+        events.extend(p.line(&json!({"type":"heartbeat","n":2}).to_string()));
+        events.extend(p.line(&json!({"type":"snapshot","n":3}).to_string()));
+        assert_eq!(events.iter().filter(|e| matches!(e, AgentEvent::Status { .. })).count(), 2, "{events:?}");
+        assert!(p.session_id.is_none() && !p.saw_result, "{events:?}");
+
+        let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+        let events = p.line(&json!({"type":"tool_call","tool":"read","input":{}}).to_string());
+        assert!(matches!(events.as_slice(), [AgentEvent::Status { .. }]), "a tool call without its id is shown, not dropped: {events:?}");
+        let events = p.line(&json!({"type":"tool_result","status":"completed","result":"ok"}).to_string());
+        assert!(matches!(events.as_slice(), [AgentEvent::Status { .. }]), "{events:?}");
+    }
+
+    #[test]
+    fn an_error_is_typed_for_the_retry_loop() {
+        for (message, kind) in [
+            ("401 unauthorized", FailureKind::Authentication),
+            ("rate limit reached", FailureKind::RateLimited),
+            ("the model is overloaded", FailureKind::Transient),
+            ("something else went wrong", FailureKind::Unknown),
+        ] {
+            let mut p = StreamParser::new(Arc::new(DeepSeekHarness));
+            p.line(&json!({"type":"error","message":message}).to_string());
+            assert_eq!(p.failure.map(|f| f.kind), Some(kind), "{message}");
+            assert!(!p.session_missing, "{message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clean_exit_without_final_event_fails_the_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("dsh");
+        let script = "#!/bin/sh\nif [ \"$1\" = headless ] && [ \"$2\" = --help ]; then printf '%s\\n' '--json --session-id'; exit 0; fi\ncat >/dev/null\nprintf '%s\\n' '{\"type\":\"text\",\"text\":\"partial\"}'\n";
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = BackendConfig {
+            name: "DeepSeek Harness".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "dsh".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        let options = BackendOptions { command: Some(program.display().to_string()), timeout_secs: Some(20), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        spec.preamble = Some("PRE ".into());
+        let mut c = CliConversation::new(spec);
+        c.send("go");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut events = Vec::new();
+        while std::time::Instant::now() < deadline && !events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })) {
+            events.extend(c.poll());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::Error { message, .. } if message.contains("without finishing the turn"))), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::TurnDone { .. })), "{events:?}");
     }
 
     /// A path or a flag with a quote in it must not break the overlay's YAML.
@@ -568,7 +891,7 @@ mod tests {
     fn a_question_gets_no_model_overlay_even_when_one_is_chosen() {
         let options = BackendOptions { cli_model: Some("deepseek-official/deepseek-v4-pro".into()), ..Default::default() };
         let (argv, _) = args(&options, true);
-        assert_eq!(argv, ["--profile", "headless"], "a question is unchanged by a chosen model: {argv:?}");
+        assert_eq!(argv, ["--profile", "headless", "--json"], "a question is unchanged by a chosen model: {argv:?}");
     }
 
     /// A provider entry is found however the list is indented, and only the providers are copied.

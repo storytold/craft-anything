@@ -29,7 +29,7 @@ use craft_anything_evidence::{ErrorCode, ToolError};
 use craft_anything_platform::process::Process;
 use craft_anything_platform::sync::Mutex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -969,6 +969,8 @@ pub struct StreamParser {
     /// The stream line that ended the turn ([`Self::saw_result`]), as printed: an empty turn's log
     /// keeps it, and not the rest of the stream, which may echo the person's message (#2431).
     pub result_line: Option<String>,
+    pub stream_text: String,
+    pub seen_kinds: HashSet<String>,
 }
 
 fn short_tool(name: &str) -> String {
@@ -1020,6 +1022,8 @@ impl StreamParser {
             did_work: false,
             said_error: false,
             result_line: None,
+            stream_text: String::new(),
+            seen_kinds: HashSet::new(),
         }
     }
 
@@ -4371,13 +4375,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         let exe = std::env::current_exe().unwrap().display().to_string().replace('%', "%%");
         let script = format!(
             "@echo off\r\nsetlocal DisableDelayedExpansion\r\n\
-             if \"%~1\"==\"--help\" (echo --profile& exit /b 0)\r\n\
-             if not \"%~5\"==\"\" exit /b 2\r\n\
+             if \"%~1\"==\"headless\" if \"%~2\"==\"--help\" (echo --json --session-id& exit /b 0)\r\n\
              echo %*> \"%~dp0argv\"\r\n\
              set \"{STDIN_ECHO_ENV}=%~dp0stdin\"\r\n\
              \"{exe}\" --exact --test-threads=1 cli_agents::tests::stdin_echo_child >nul\r\n\
              if errorlevel 1 exit /b 1\r\n\
-             echo DSH_STDIN_FIXTURE_OK\r\n"
+             echo {{\"type\":\"final\",\"sessionId\":\"dsh-fixture\",\"reason\":{{\"kind\":\"completed\"}},\"text\":\"DSH_STDIN_FIXTURE_OK\"}}\r\n"
         );
         std::fs::write(&program, script).unwrap();
         let cases = [
@@ -4408,6 +4411,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
             assert_eq!(std::fs::read(dir.path().join("stdin")).unwrap(), format!("{preamble}{prompt}").as_bytes());
             let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
             assert!(argv.starts_with("--profile headless --patch "), "{argv}");
+            assert!(argv.contains(" --json"), "{argv}");
             assert!(!argv.trim_end().ends_with(" -"), "old Harness versions would run a literal dash: {argv}");
             assert!(!argv.contains(&prompt), "task text must not appear in argv");
         }
