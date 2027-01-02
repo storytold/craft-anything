@@ -1704,6 +1704,182 @@ impl TargetKind for SlidesKind {
     }
 }
 
+/// Keep the game's extraction eligibility, but use an inert check instead of launching a game.
+struct ExtractorFixtureKind;
+
+impl TargetKind for ExtractorFixtureKind {
+    fn id(&self) -> &'static str {
+        kinds::GameKind::ID
+    }
+    fn words(&self) -> KindWords {
+        SlidesKind.words()
+    }
+    fn detect(&self, _cx: &DetectCx) -> Option<u32> {
+        Some(1000)
+    }
+    fn default_stack(&self, _cx: &DetectCx) -> &'static str {
+        "Anything"
+    }
+    fn goal(&self) -> &'static str {
+        "a fixture game"
+    }
+    fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
+        SlidesKind.checks(ws)
+    }
+}
+
+/// #3357: reusing a same-mode study must not require an Extractor model, but a new Deep study
+/// that needs extraction must report its missing model before doing any study or sending a request.
+#[test]
+fn an_unused_extractor_model_cannot_block_a_reused_study() {
+    for (capture, history, message, needs_extractor) in [
+        (Some(true), Some(true), None, false),
+        (None, Some(true), None, true),
+        (Some(false), Some(true), None, true),
+        (Some(true), Some(false), Some("Continue the fixture"), true),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+        let hub = AiHub::with_stores(engine, d.path().join("settings.toml"), crate::KeyStore::file_only_without_env(d.path().join("keys.toml")));
+        hub.engine.session().settings.deep_mode = true;
+        let (builder_url, builder_requests) = crate::tests::mock(vec![]);
+        let (extractor_url, extractor_requests) = crate::tests::mock(vec![]);
+        for (name, model, url) in [("Builder fixture", "fixture-model", builder_url), ("Extractor fixture", "", extractor_url)] {
+            hub.add_backend(
+                crate::BackendConfig {
+                    name: name.into(),
+                    kind: BackendKind::OpenaiCompatible,
+                    model: model.into(),
+                    base_url: Some(url),
+                    ssh_host: None,
+                    enabled: true,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        hub.set_role(Role::Extractor, Some("Extractor fixture")).unwrap();
+        let target = TargetRef::Local { path: d.path().join("absent-fixture-game.exe") };
+        let mut ws = Workspace::create(d.path(), "Fixture", "Rebuild a fixture game", target).unwrap();
+        ws.manifest.stack = "Anything".into();
+        ws.manifest.capture_deep = capture;
+        ws.manifest.awaiting_check = true;
+        ws.save().unwrap();
+        if capture.is_some() {
+            std::fs::create_dir_all(ws.capture_dir()).unwrap();
+            std::fs::write(ws.capture_dir().join("README.md"), "KEPT STUDY").unwrap();
+        }
+        if let Some(deep) = history {
+            crate::context::save(&ws.transcript_path(), &[crate::model::Msg::user_text("KEPT BUILDER HISTORY")], deep).unwrap();
+        }
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("slides.md"), "A checked fixture").unwrap();
+        let extract_transcript = ws.root.join(EXTRACT_TRANSCRIPT);
+        std::fs::write(&extract_transcript, "KEPT EXTRACT TRANSCRIPT").unwrap();
+        let mut opts = RunOptions { backend: Some("Builder fixture".into()), message: message.map(str::to_string), ..Default::default() };
+        opts.kinds.register(Arc::new(ExtractorFixtureKind));
+        let run = RebuildRun::start(&hub, Workspace::open(&ws.root).unwrap(), opts).expect("startup must defer an Extractor until needed");
+        let mut studied = false;
+        let (ok, text, paused) = loop {
+            match run.rx.recv_timeout(Duration::from_secs(10)).expect("fixture run finished") {
+                RunEvent::Finished { ok, message, paused } => break (ok, message, paused),
+                RunEvent::Step { step: Step::Study, .. } => studied = true,
+                _ => {}
+            }
+        };
+        assert!(!paused && !studied, "reuse or missing-model refusal must not begin Study");
+        assert_eq!(ok, !needs_extractor, "capture={capture:?}, history={history:?}, message={message:?}: {text}");
+        if needs_extractor {
+            assert!(text.contains("Extractor fixture") && text.contains("no model selected") && text.contains("Settings → AI"), "{text}");
+        }
+        assert!(builder_requests.lock().unwrap().is_empty(), "no builder requests in the check-only or refused fixture");
+        assert!(extractor_requests.lock().unwrap().is_empty(), "the extractor was never called");
+        assert_eq!(std::fs::read_to_string(&extract_transcript).unwrap(), "KEPT EXTRACT TRANSCRIPT");
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.capture_deep, capture);
+        if capture.is_some() {
+            assert_eq!(std::fs::read_to_string(ws.capture_dir().join("README.md")).unwrap(), "KEPT STUDY");
+        }
+    }
+}
+/// A fresh study uses the selected API extractor only for a Deep local game, with a fresh
+/// extraction transcript. The other cases need only the builder, even when an extractor is saved.
+#[test]
+fn only_a_deep_local_game_study_starts_the_extractor() {
+    for (deep, local, game, selected, uses_extractor) in [
+        (true, true, true, true, true),
+        (true, true, true, false, false),
+        (true, true, false, true, false),
+        (true, false, true, true, false),
+        (false, true, true, true, false),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+        let hub = AiHub::with_stores(engine, d.path().join("settings.toml"), crate::KeyStore::file_only_without_env(d.path().join("keys.toml")));
+        {
+            let mut session = hub.engine.session();
+            session.settings.deep_mode = deep;
+            session.settings.runtime_study = false;
+        }
+        let reply = |text| (200, "text/event-stream", crate::tests::chat_sse(&[json!({"choices":[{"delta":{"content":text},"finish_reason":"stop"}]})]));
+        let (builder_url, builder_requests) = crate::tests::mock(vec![reply("Built fixture.")]);
+        let (extractor_url, extractor_requests) = crate::tests::mock(vec![reply("Extracted fixture.")]);
+        let extractor_model = if uses_extractor { "extractor-model" } else { "" };
+        for (name, model, url) in [("Builder fixture", "builder-model", builder_url), ("Extractor fixture", extractor_model, extractor_url)] {
+            hub.add_backend(
+                crate::BackendConfig {
+                    name: name.into(),
+                    kind: BackendKind::OpenaiCompatible,
+                    model: model.into(),
+                    base_url: Some(url),
+                    ssh_host: None,
+                    enabled: true,
+                },
+                None,
+            )
+            .unwrap();
+        }
+        if selected {
+            hub.set_role(Role::Extractor, Some("Extractor fixture")).unwrap();
+        }
+        let target = if local { TargetRef::Local { path: d.path().join("absent-fixture-game.exe") } } else { TargetRef::None };
+        let request = if game { "Rebuild a fixture game" } else { "Make slides" };
+        let mut ws = Workspace::create(d.path(), "Fixture", request, target).unwrap();
+        ws.manifest.stack = "Anything".into();
+        // This fixture models only the extraction/start decision, not the decompiler reminder.
+        ws.manifest.decompiled = true;
+        ws.save().unwrap();
+        std::fs::create_dir_all(ws.app_dir()).unwrap();
+        std::fs::write(ws.app_dir().join("slides.md"), "A checked fixture").unwrap();
+        let extract_transcript = ws.root.join(EXTRACT_TRANSCRIPT);
+        crate::context::save(&extract_transcript, &[crate::model::Msg::user_text("OLD EXTRACTION")], true).unwrap();
+        let old = std::fs::read(&extract_transcript).unwrap();
+        let mut opts = RunOptions { backend: Some("Builder fixture".into()), ..Default::default() };
+        if game {
+            opts.kinds.register(Arc::new(ExtractorFixtureKind));
+        } else {
+            opts.kinds.register(Arc::new(SlidesKind));
+        }
+        let run = RebuildRun::start(&hub, Workspace::open(&ws.root).unwrap(), opts).unwrap();
+        let (ok, text) = loop {
+            if let RunEvent::Finished { ok, message, .. } = run.rx.recv_timeout(Duration::from_secs(10)).expect("fixture run finished") {
+                break (ok, message);
+            }
+        };
+        assert!(ok, "deep={deep}, local={local}, game={game}, selected={selected}: {text}");
+        assert_eq!(builder_requests.lock().unwrap().len(), 1, "the builder gets its own turn");
+        let extracted = extractor_requests.lock().unwrap();
+        assert_eq!(extracted.len(), usize::from(uses_extractor));
+        let saved = std::fs::read(&extract_transcript).unwrap();
+        if uses_extractor {
+            assert!(!extracted[0].body.to_string().contains("OLD EXTRACTION"), "the old conversation is not resumed");
+            assert_eq!(extracted[0].body["model"], "extractor-model");
+            assert!(String::from_utf8_lossy(&saved).contains("Extracted fixture."));
+        } else {
+            assert_eq!(saved, old, "an unused extractor leaves its transcript alone");
+        }
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.capture_deep, Some(deep));
+    }
+}
 #[test]
 fn a_registered_kind_is_chosen_from_its_words_and_brings_its_checks() {
     let mut kinds = KindRegistry::built_in();

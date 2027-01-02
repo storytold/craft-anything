@@ -1405,6 +1405,45 @@ fn models_are_listed_and_tried_without_saving_anything() {
     assert_eq!(seen.lock().unwrap()[1].body["model"], "qwen3:8b", "the chat model is the one asked");
 }
 
+/// #3357: a discovered local server may be saved without a model while its catalogue is empty.
+/// Starting work must name the missing selection before any request; an explicit choice still works.
+#[test]
+fn a_saved_local_server_without_a_model_must_choose_one_before_start() {
+    let (h, _d) = hub_without_env();
+    let model = "fixture-chat:latest";
+    let reply = chat_sse(&[json!({"model":model,"choices":[{"delta":{"content":"ready"},"finish_reason":"stop"}]})]);
+    let (url, seen) = mock(vec![(200, "text/event-stream", reply)]);
+    let name = "Local server";
+    for blank in ["", " \t"] {
+        let config = BackendConfig {
+            name: name.into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: blank.into(),
+            base_url: Some(format!("{url}/v1")),
+            ssh_host: None,
+            enabled: true,
+        };
+        h.add_backend(config, None).unwrap();
+        let saved = h.entry(name).unwrap();
+        let builder = h.start_builder(&saved, LoopConfig::default()).err().expect("no builder without a model");
+        let chat = h.start(Some(name), false).err().expect("no chat without a model");
+        let check = h.test_backend(name).unwrap_err();
+        for error in [builder, chat, check] {
+            assert_eq!(error.code, ErrorCode::BadSettings);
+            assert!(error.message.contains(name) && error.message.contains("model"), "{error:?}");
+            assert!(error.remediation.as_deref().is_some_and(|fix| fix.contains("Settings → AI")), "{error:?}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "no chat was sent with a blank model");
+    }
+    assert!(h.set_model(name, model).unwrap());
+    let report = h.test_backend(name).unwrap();
+    assert_eq!(report.model, model);
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/chat/completions");
+    assert_eq!(requests[0].body["model"], model);
+}
+
 /// #1434 for the form's Test: an own server with no model named is tried with the chat model it
 /// has loaded, as adding it would pick, never the first entry of a download catalogue. The
 /// stand-in answers only questions that end in `/models`, so it says what is loaded the way LM
@@ -1531,7 +1570,14 @@ fn only_an_openai_compatible_server_nearby_is_local() {
         assert_eq!(slot.local, local, "{name} at {base}");
     }
     h.add_backend(
-        BackendConfig { name: "Default".into(), kind: BackendKind::OpenaiCompatible, model: String::new(), base_url: None, ssh_host: None, enabled: true },
+        BackendConfig {
+            name: "Default".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "fixture-chat".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
         None,
     )
     .unwrap();
@@ -1541,8 +1587,10 @@ fn only_an_openai_compatible_server_nearby_is_local() {
 }
 
 fn add(h: &AiHub, name: &str, kind: BackendKind, base: &str, key: Option<&str>) {
+    // Local test backends need a selected model; the fixtures do not depend on its identity.
+    let model = if kind == BackendKind::OpenaiCompatible { "fixture-chat" } else { "" };
     h.add_backend(
-        BackendConfig { name: name.into(), kind, model: String::new(), base_url: Some(base.into()), ssh_host: None, enabled: true },
+        BackendConfig { name: name.into(), kind, model: model.into(), base_url: Some(base.into()), ssh_host: None, enabled: true },
         key.map(str::to_string),
     )
     .unwrap();

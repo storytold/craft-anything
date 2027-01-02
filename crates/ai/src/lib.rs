@@ -1756,6 +1756,13 @@ impl AiHub {
     /// which gets no stored key (see [`AiHub::key_for`]).
     fn build_model_with_key(&self, e: &BackendEntry, explicit: Option<String>, stored: bool) -> Result<ModelSlot, ToolError> {
         let c = &e.config;
+        let local = runs_here(c);
+        // A detected local server may have been saved before its model list was ready (#3357).
+        // Keep it discoverable, but never send an empty model or pick a different one silently.
+        if local && c.model.trim().is_empty() {
+            return Err(ToolError::new(ErrorCode::BadSettings, format!("{} has no model selected.", c.name))
+                .with_remediation("Choose a model in Settings → AI, or run `craft-anything-cli ai model` with the AI name and model name."));
+        }
         let base = c.base_url.as_deref().filter(|b| !b.trim().is_empty());
         let mut tunnel = None;
         // Over ssh: forward a local port to the server as seen from the remote host.
@@ -1770,7 +1777,6 @@ impl AiHub {
             _ => None,
         };
         let base = tunneled_base.as_deref().or(base);
-        let local = runs_here(c);
         let limit = stream_limit(&e.options);
         let sends_effort = effort_in_use(c, Some(&e.options)).is_some();
         let with_limit = |mut o: openai::OpenAi| {
@@ -1897,14 +1903,24 @@ impl AiHub {
         spend_gate: Option<Arc<rebuild::ledger::SpendGate>>,
     ) -> Result<ApiConversation, ToolError> {
         use craft_anything_engine::Toolset;
+        // A fresh extraction starts without an old transcript, but a model setup failure must
+        // not delete it. Build the model first, then clear it before creating the conversation.
+        let slot = self.build_model(entry)?;
+        if let Some(path) = &transcript {
+            crate::fsio::present(std::fs::remove_file(path), "Removing the extract transcript file");
+        }
         let cfg = LoopConfig { beginner, transcript, deep: true, spend_gate, ..LoopConfig::default() };
-        self.start_loop(entry, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg)
+        self.start_loop_with_slot(slot, &[Toolset::Core, Toolset::Build, Toolset::Formats], cfg)
     }
 
     /// Start one loop with these toolsets and `cfg`, which keeps its transcript and resumes it only
     /// in its mode; the prices and failure logs are the hub's.
     fn start_loop(&self, entry: &BackendEntry, toolsets: &[craft_anything_engine::Toolset], cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
-        let mut slot = self.build_model(entry)?;
+        let slot = self.build_model(entry)?;
+        self.start_loop_with_slot(slot, toolsets, cfg)
+    }
+
+    fn start_loop_with_slot(&self, mut slot: ModelSlot, toolsets: &[craft_anything_engine::Toolset], cfg: LoopConfig) -> Result<ApiConversation, ToolError> {
         slot.max_turns = slot.max_turns.max(agent::BUILDER_MAX_TURNS);
         let host = Arc::new(EngineHost(self.engine.clone()));
         let cfg = LoopConfig { prices: self.config().prices.clone(), logs: self.failure_logs(), ..cfg };

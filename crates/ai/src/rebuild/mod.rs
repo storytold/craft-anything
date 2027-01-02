@@ -289,6 +289,14 @@ fn starts_with_study(opts: &RunOptions, kept: KeptHistory, usable_capture: bool)
     !usable_capture || (!kept.in_mode && (opts.message.is_none() || kept.elsewhere))
 }
 
+/// The chosen extractor and the builder's original API spending gate. Construct its model only
+/// if the worker actually starts a study that uses extraction.
+struct ExtractorSetup {
+    hub: AiHub,
+    entry: crate::BackendEntry,
+    gate: Option<Arc<ledger::SpendGate>>,
+}
+
 /// A running (or finished) rebuild.
 pub struct RebuildRun {
     rx: Receiver<RunEvent>,
@@ -415,18 +423,10 @@ impl RebuildRun {
                 Some(hub.start_builder(&entry, conversation)?)
             }
         };
-        // A chosen extractor (an API backend, e.g. Kimi K3) takes a game's files out after a fresh
-        // study; the run only uses it in Deep mode on a game (see Worker::extract).
-        let fresh = opts.message.is_none() || !capture_in_mode(&ws, run_deep);
-        let extractor = match extractor_entry {
-            Some(e) if fresh && e.config.kind != BackendKind::AgentCli && !clean_room => {
-                crate::fsio::present(std::fs::remove_file(ws.root.join(EXTRACT_TRANSCRIPT)), "Removing the extract transcript file");
-                // Held against the same limit, by the builder's gate or one of its own.
-                let held = gate.clone().or_else(|| spending::key_billed(&e.config).then(|| ledger::SpendGate::new(&ws.root)));
-                Some((e.config.name.clone(), hub.start_extractor(&e, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)), held.clone())?, held))
-            }
-            _ => None,
-        };
+        // Retain the chosen API extractor and the original builder's gate, but do not initialize
+        // it here: the worker decides whether it needs a study after it has opened the project.
+        let extractor_entry = extractor_entry.filter(|e| e.config.kind != BackendKind::AgentCli && !clean_room);
+        let extractor_gate = gate.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = CancelToken::default();
         let running = Arc::new(AtomicBool::new(true));
@@ -471,6 +471,7 @@ impl RebuildRun {
         };
         let r2 = running.clone();
         let key_store = hub.keys.clone();
+        let extractor = extractor_entry.map(|entry| ExtractorSetup { hub: run_hub, entry, gate: extractor_gate });
         std::thread::Builder::new()
             .name("rebuild".into())
             .spawn(move || {
@@ -1127,7 +1128,7 @@ impl Worker {
         ws: &mut Workspace,
         entry: crate::BackendEntry,
         api: Option<crate::agent::ApiConversation>,
-        extractor: Option<(String, crate::agent::ApiConversation, Option<Arc<ledger::SpendGate>>)>,
+        extractor: Option<ExtractorSetup>,
         kept_without_api: KeptHistory,
         opts: &RunOptions,
     ) -> Result<String, ToolError> {
@@ -1259,6 +1260,19 @@ impl Worker {
         // requests may have cost without saying stays held until the run ends.
         let mut _extractor_gate = None;
         if first {
+            // Use the same study decision and eligibility as extract itself. Validate the chosen
+            // model before studying; a continuation or a non-game never starts the extractor.
+            let extractor = match extractor {
+                Some(ExtractorSetup { hub, entry, gate })
+                    if run_deep && kind.id() == kinds::GameKind::ID && matches!(&ws.manifest.target, TargetRef::Local { .. }) =>
+                {
+                    // Held against the original builder's gate or one of its own, as before.
+                    let held = gate.or_else(|| spending::key_billed(&entry.config).then(|| ledger::SpendGate::new(&ws.root)));
+                    let ex = hub.start_extractor(&entry, opts.beginner, Some(ws.root.join(EXTRACT_TRANSCRIPT)), held.clone())?;
+                    Some((entry.config.name, ex, held))
+                }
+                _ => None,
+            };
             self.study(ws, kind, run_deep)?;
             if let Some((name, ex, held)) = extractor {
                 _extractor_gate.clone_from(&held);
