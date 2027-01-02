@@ -59,12 +59,13 @@ pub struct InboxDir(pub PathBuf);
 pub fn ask_consent(engine: &crate::Engine, name: &str, why: &str, cancelled: &dyn Fn() -> bool, posted: &mut dyn FnMut()) -> Result<Option<bool>, ToolError> {
     let Some(dir) = engine.session().ext.get::<InboxDir>() else { return Ok(None) };
     let inbox = Inbox::new(dir.0.clone());
-    let kind = format!("tool:{name}");
+    let tool = engine.registry().canonical(name).unwrap_or(name);
+    let kind = format!("tool:{tool}");
     let mut project = dir.0.parent().and_then(|root| crate::workspace::Workspace::open(root).ok());
     if project.as_ref().is_some_and(|p| p.manifest.allowed_actions.contains(&kind)) {
         return Ok(Some(true));
     }
-    let title = engine.registry().get(name).map(|s| s.title).unwrap_or(name);
+    let title = engine.registry().get(tool).map(|s| s.title).unwrap_or(tool);
     let id = inbox.post(RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone()))?;
     posted();
     let answer = inbox.try_wait(&id, Duration::from_secs(30 * 60), cancelled)?;
@@ -921,5 +922,64 @@ mod tests {
         inbox.answer(&id, &Answer { text: Some("the blue one".into()), ..Default::default() }).unwrap();
         let answer = dir.path().join(format!("{id}.answer.json"));
         assert_eq!(std::fs::metadata(&answer).unwrap().permissions().mode() & 0o777, 0o600, "the answer is readable only by its owner");
+    }
+
+    #[test]
+    fn ask_consent_canonicalizes_cli_and_mcp_tool_names() {
+        use crate::workspace::{TargetRef, Workspace};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+        let engine = crate::Engine::new(crate::testing::session());
+        engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+        let inbox = Inbox::new(ws.inbox_dir());
+        let expected_open_title = format!("Allow: {}", engine.registry().get("web_site_open").unwrap().title);
+        let expected_capture_title = format!("Allow: {}", engine.registry().get("web_site_capture").unwrap().title);
+
+        let answer_once = |root: PathBuf| {
+            std::thread::spawn(move || {
+                let inbox = Inbox::new(root);
+                for _ in 0..400 {
+                    if let Some(r) = inbox.pending().first() {
+                        let card = (r.title.clone(), r.action.clone());
+                        inbox.answer(&r.id, &Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                        return card;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                panic!("approval card never arrived");
+            })
+        };
+
+        // Saving via an `mcp__<server>__<id>` spelling resolves title, card action and saved key
+        // to the canonical tool id.
+        let card = answer_once(ws.inbox_dir());
+        assert_eq!(ask_consent(&engine, "mcp__craft-anything__web_site_open", "why", &|| false, &mut || {}).unwrap(), Some(true));
+        let (title, action) = card.join().unwrap();
+        assert_eq!(title, expected_open_title);
+        assert_eq!(action.as_deref(), Some("tool:web_site_open"));
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions, vec!["tool:web_site_open"]);
+
+        // Subsequent calls under any accepted spelling reuse the saved canonical approval without
+        // posting a card (`cancelled = true` would immediately return `Some(false)` if asked).
+        for spelling in ["web_site_open", "web-site-open", "mcp__craft-anything__web_site_open", "mcp__craft-anything__web-site-open"] {
+            assert_eq!(ask_consent(&engine, spelling, "why", &|| true, &mut || {}).unwrap(), Some(true), "should reuse remembered approval for {spelling}");
+        }
+        assert!(inbox.pending().is_empty());
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions, vec!["tool:web_site_open"]);
+
+        // Unrelated or unknown tools are still not allowed without approval.
+        assert_eq!(ask_consent(&engine, "web-site-capture", "why", &|| true, &mut || {}).unwrap(), Some(false));
+        assert_eq!(ask_consent(&engine, "mcp__other__nope", "why", &|| true, &mut || {}).unwrap(), Some(false));
+
+        // Saving via a CLI kebab-case spelling also stores the canonical id and matches other spellings.
+        let card = answer_once(ws.inbox_dir());
+        assert_eq!(ask_consent(&engine, "web-site-capture", "why", &|| false, &mut || {}).unwrap(), Some(true));
+        let (title, action) = card.join().unwrap();
+        assert_eq!(title, expected_capture_title);
+        assert_eq!(action.as_deref(), Some("tool:web_site_capture"));
+        assert_eq!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions, vec!["tool:web_site_open", "tool:web_site_capture"]);
+        assert_eq!(ask_consent(&engine, "web_site_capture", "why", &|| true, &mut || {}).unwrap(), Some(true));
+        assert_eq!(ask_consent(&engine, "mcp__craft-anything__web_site_capture", "why", &|| true, &mut || {}).unwrap(), Some(true));
     }
 }
