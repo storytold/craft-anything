@@ -268,3 +268,5 @@ Built by: {choice}
 Questions about this need an AI set up.
 Choose a builder
 Choosing a builder stopped before a builder was chosen.
+Set up the Rust toolchain
+rustup is on this computer. Run `rustup default stable` in a terminal.
