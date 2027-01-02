@@ -2306,17 +2306,29 @@ impl Worker {
                     AgentEvent::TextDelta { text } => reply.push_str(text),
                     // Our own loop asks before tools that need consent. The Build tools are the
                     // builder's job (they apply the approval policy themselves); anything else,
-                    // such as a plugin's tool, asks the person on a card, as a coding-agent build
-                    // does through our MCP server (#1938).
+                    // such as a plugin's tool, follows the project's "Other tools" approval:
+                    // Ask puts a card in front of the person, as a coding-agent build does through
+                    // our MCP server (#1938).
                     AgentEvent::ConsentNeeded { call_id, tool, explanation, .. } => {
+                        use craft_anything_engine::workspace::{ActionKind, Approval};
+                        let other = ActionKind::OtherTools;
+                        let auto_mode = self.engine.session().settings.auto_mode;
                         if self.engine.registry().get(tool).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build) {
                             agent.answer_consent(call_id, true);
                         } else {
-                            match craft_anything_engine::inbox::ask_consent(&self.engine, tool, explanation, &|| self.stop.is_cancelled()) {
-                                Ok(Some(true)) => agent.answer_consent(call_id, true),
-                                Ok(Some(false)) => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_CONSENT_DECLINED}")),
-                                // Nobody was asked: say so, or the model invents a reason.
-                                _ => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}.")),
+                            match ws.manifest.approval(other, auto_mode) {
+                                Approval::Allow => agent.answer_consent(call_id, true),
+                                Approval::Refuse => {
+                                    let why = craft_anything_engine::tools::interaction_tools::refusal(other, ws.manifest.approvals.contains_key(&other));
+                                    agent.refuse_consent(call_id, &format!("{tool}: {why}"));
+                                }
+                                Approval::Ask => match craft_anything_engine::inbox::ask_consent(&self.engine, tool, explanation, &|| self.stop.is_cancelled())
+                                {
+                                    Ok(Some(true)) => agent.answer_consent(call_id, true),
+                                    Ok(Some(false)) => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_CONSENT_DECLINED}")),
+                                    // Nobody was asked: say so, or the model invents a reason.
+                                    _ => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}.")),
+                                },
                             }
                         }
                     }

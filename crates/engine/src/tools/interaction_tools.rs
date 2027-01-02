@@ -1761,7 +1761,7 @@ fn remembers_actions(kind: ActionKind) -> bool {
 
 /// What the builder is told when an action of `kind` is refused: by the project's own choice
 /// (`chosen`), or by Auto mode's default.
-fn refusal(kind: ActionKind, chosen: bool) -> String {
+pub fn refusal(kind: ActionKind, chosen: bool) -> String {
     let (what, name) = (kind.what(), kind.name());
     if chosen {
         format!(
