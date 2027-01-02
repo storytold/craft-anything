@@ -231,12 +231,17 @@ impl OpenAi {
     }
 
     pub fn compatible(label: &str, base: &str, key: Option<String>, model: &str) -> Self {
+        // TrustedRouter takes the same app name OpenRouter gets; no other service behind this kind is sent it.
+        let extra_headers = match crate::providers::of_base(base) {
+            Some(p) if p.catalog_id == "trustedrouter" => vec![("HTTP-Referer", APP_REFERER.to_string()), ("X-Title", APP_TITLE.to_string())],
+            _ => Vec::new(),
+        };
         OpenAi {
             label: label.to_string(),
             base_url: base.trim_end_matches('/').to_string(),
             api_key: key.filter(|k| !k.is_empty()),
             model: model.to_string(),
-            extra_headers: Vec::new(),
+            extra_headers,
             react: false,
             auto_react: true,
             openrouter: false,
@@ -446,6 +451,10 @@ impl OpenAi {
                 .filter(|a| !a.is_null())
                 .is_some_and(|a| if let Some(api) = a.as_str() { api != "chat" } else { a.get("chat-completions").is_none() })
             {
+                continue;
+            }
+            // TrustedRouter's list also holds embedding, image and other models, each marked as not for chat.
+            if m.pointer("/trustedrouter/supports_chat").and_then(Value::as_bool) == Some(false) {
                 continue;
             }
             let Some(id) = m.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.chars().any(char::is_control)) else { continue };
@@ -1827,6 +1836,8 @@ mod tests {
         assert!(o.headers().iter().any(|(k, v)| *k == "authorization" && v == "Bearer k"));
         let local = OpenAi::compatible("Ollama", "http://127.0.0.1:11434/v1/", None, "llama3");
         assert!(local.headers().is_empty());
+        let trusted = OpenAi::compatible("TrustedRouter", "https://api.trustedrouter.com/v1", None, "");
+        assert_eq!(trusted.headers(), [("HTTP-Referer", APP_REFERER.to_string()), ("X-Title", APP_TITLE.to_string())]);
         assert_eq!(local.url("models"), "http://127.0.0.1:11434/v1/models");
         let assistant = Msg { role: Speaker::Assistant, blocks: vec![Block::ToolUse { id: "c1".into(), name: "t".into(), input: json!({"a":1}) }] };
         let results = Msg {
