@@ -15,7 +15,7 @@ use craft_anything_ai::rebuild::{self, AppKind, KindRegistry, KindWords, Note, R
 use craft_anything_engine::inbox::{Answer, Inbox, Request, RequestKind};
 use craft_anything_engine::outputs::CargoEnv;
 use craft_anything_engine::tools::project_tools::{BUILD_BUDGET_TOOL, COMMAND_LIMIT_TOOL, USAGE_RESET_TOOL};
-use craft_anything_engine::workspace::{CheckResult, Status, TargetRef, Workspace, suggest_name};
+use craft_anything_engine::workspace::{CheckResult, NOTHING_CHANGED, Status, TargetRef, Workspace, suggest_name};
 use egui::{Color32, RichText, Ui, Vec2};
 use std::path::{Path, PathBuf};
 
@@ -2192,8 +2192,13 @@ fn feed(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, waiting: &[Note]) {
                 ui.painter().rect_filled(rect, t.radius, t.accent_soft);
                 icons::paint(ui, rect, w.icon, theme::icon::XL, t.accent_ink);
                 ui.vertical(|ui| {
-                    ui.label(theme::heading(tr(w.ready), theme::CARD));
-                    ui.label(RichText::new(tr("Try it out, then ask below for any changes.")).color(t.text_dim));
+                    let (title, hint) = if ws.manifest.note.starts_with(NOTHING_CHANGED) {
+                        (tr("Nothing changed this time"), tr("The build is as it was. Try it out, or ask again below."))
+                    } else {
+                        (tr(w.ready), tr("Try it out, then ask below for any changes."))
+                    };
+                    ui.label(theme::heading(title, theme::CARD));
+                    ui.label(RichText::new(hint).color(t.text_dim));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| outcome_button(app, ui, ws, theme::ControlSize::Large, false));
             });

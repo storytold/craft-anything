@@ -24,7 +24,7 @@ use craft_anything_engine::inbox::{Answer, Inbox, InboxDir, Request};
 use craft_anything_engine::project::{Project, Purpose};
 use craft_anything_engine::questions::AskedQuestion;
 use craft_anything_engine::workspace::progress::{AppFingerprintCache, BuildProgress};
-use craft_anything_engine::workspace::{CheckResult, LimitWindow, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
+use craft_anything_engine::workspace::{CheckResult, LimitWindow, NOTHING_CHANGED, PlanUsage, ProjectUsage, Status, TargetRef, Workspace};
 use craft_anything_engine::{CallOptions, Caller, CancelToken, Engine, ToolOutput};
 use craft_anything_engines::game;
 use craft_anything_evidence::{ErrorCode, ToolError};
@@ -1381,13 +1381,21 @@ impl Worker {
         // A person's own project may have tests that fail already, whatever they ask for. They are
         // run once before the builder changes anything, so the checks hold it only to what it
         // breaks (R2.7, #3118).
+        let begins_request = !only_check && baseline::begins_request(ws, new_request, kept);
         if ws.manifest.own_project() {
-            self.start_own_tests_baseline(ws, !only_check && baseline::begins_request(ws, new_request, kept))?;
+            self.start_own_tests_baseline(ws, begins_request)?;
         }
+        // The progress record keeps the app as it was when the person's latest message went to the
+        // builder, to tell at the end whether anything was changed for it (#3478). A run with no
+        // new message keeps a start that no run has reported on yet.
+        let mut request_to_send = new_request || (begins_request && progress.request.is_none());
         loop {
             if !std::mem::take(&mut only_check) {
                 progress = BuildProgress::load(&ws.root)?;
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
+                    if std::mem::take(&mut request_to_send) {
+                        progress.request = Some(fingerprint.clone());
+                    }
                     progress.before_turn(fingerprint);
                     if progress.stalled() {
                         return Err(no_build_progress(ws));
@@ -1481,7 +1489,12 @@ impl Worker {
                 // A consumed note starts another attempt, but its record I/O must not
                 // interrupt a live builder or enter the provider retry path.
                 progress = self.progress_after_notes(ws)?;
+                // The turn may have changed the app: until the scan says, a run that stops here must
+                // not leave a record that reads as unchanged (#3478).
+                let request = progress.request.take();
+                progress.save(&ws.root)?;
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
+                    progress.request = request;
                     progress.after_turn(fingerprint);
                     progress.save(&ws.root)?;
                 }
@@ -1492,6 +1505,7 @@ impl Worker {
                     progress.save(&ws.root)?;
                     ws.manifest.not_working_checks = 0;
                     prompt = p;
+                    request_to_send = true;
                     continue;
                 }
                 if !reminded && needs_decompile_reminder(deep, &ws.manifest) {
@@ -1530,6 +1544,7 @@ impl Worker {
                 progress.save(&ws.root)?;
                 ws.manifest.not_working_checks = 0;
                 prompt = p;
+                request_to_send = true;
                 continue;
             }
             let kind_checks = kind.checks(ws);
@@ -1575,7 +1590,9 @@ impl Worker {
         let last = ws.manifest.checks.last().cloned();
         // The last round's checks, all of them: the last one alone (say a mechanics sheet) isn't the verdict.
         let last_round: Vec<CheckResult> = last.map(|l| ws.manifest.checks.iter().filter(|c| c.round == l.round).cloned().collect()).unwrap_or_default();
-        let mut summary = if last_round.is_empty() { "Ready.".to_string() } else { format!("Ready: {}.", self_check::summary(&last_round, opts.good_enough)) };
+        let opening = if progress.changed_nothing() { NOTHING_CHANGED } else { "Ready" };
+        let mut summary =
+            if last_round.is_empty() { format!("{opening}.") } else { format!("{opening}: {}.", self_check::summary(&last_round, opts.good_enough)) };
         // What the builder couldn't find out is said, not hidden.
         match self_check::open_questions(ws).len() {
             0 => {}
@@ -1583,6 +1600,9 @@ impl Worker {
             n => summary.push_str(&format!(" {n} questions about the original are still open.")),
         }
         ws.set_status(Status::Ready, summary.clone())?;
+        // Reported only once it is saved: a run that couldn't save it leaves it to the next.
+        progress.request = None;
+        progress.save(&ws.root)?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
         if matches!(ws.manifest.target, TargetRef::Website { .. }) {
             let list = match kinds::carry_over::pages(ws) {
@@ -1602,6 +1622,11 @@ impl Worker {
         let mut progress = BuildProgress::load(&ws.root)?;
         if self.reset_progress_after_notes {
             progress.reset();
+            // A run with no message that reads a note mid-turn: the turn's starting files are the
+            // request's. A start already kept stays, as the builder may have edited for it since.
+            if progress.request.is_none() {
+                progress.request = progress.fingerprint.clone();
+            }
             progress.save(&ws.root)?;
             self.reset_progress_after_notes = false;
         }

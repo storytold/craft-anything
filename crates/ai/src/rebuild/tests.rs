@@ -2246,7 +2246,7 @@ mod picking_up_a_build {
 
     /// A kind whose check can't run while `app/check-fails` still counts down, and a stand-in coding
     /// agent that notes each prompt it gets in `prompts.txt` beside the project.
-    struct FlakyKind;
+    pub(super) struct FlakyKind;
     struct FlakyCheck;
 
     impl Check for FlakyCheck {
@@ -2285,6 +2285,12 @@ mod picking_up_a_build {
             "a thing"
         }
         fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
+            // After a round is saved, `newer-craft.json` takes craft.json's place: no later save works.
+            let newer = ws.root.join("newer-craft.json");
+            if newer.is_file() && !ws.manifest.checks.is_empty() {
+                std::fs::rename(ws.root.join("craft.json"), ws.root.join("saved-craft.json")).unwrap();
+                std::fs::rename(newer, ws.root.join("craft.json")).unwrap();
+            }
             if ws.mechanics_path().is_file() {
                 vec![Box::new(MechanicsCheck)]
             } else if ws.root.join("two-checks").is_file() {
@@ -2754,6 +2760,132 @@ mod picking_up_a_build {
         assert!(try_it(&b, &ws).0);
         assert_eq!(prompts_given(&b), 2);
         assert_eq!(BuildProgress::load(&ws.root).unwrap().unchanged_turns, 2);
+    }
+
+    /// #3478: a builder that answers a request without touching the app leaves the old build
+    /// passing its checks. The run says nothing changed, and the build stays usable.
+    #[test]
+    fn a_request_that_changed_no_app_files_is_not_reported_as_ready() {
+        let b = bench();
+        let ws = worked_on(&b);
+        std::fs::write(ws.app_dir().join("index.html"), "the old build").unwrap();
+        let ask = |m: &str| RunOptions { message: Some(m.into()), ..RunOptions::default() };
+        let ending = |feed: &[feed::FeedItem]| {
+            let last = feed.iter().rev().find_map(|i| if let feed::FeedItem::Step { step: Step::Done, text } = i { Some(text.clone()) } else { None });
+            let saved = Workspace::open(&ws.root).unwrap().manifest;
+            assert_eq!(saved.status, Status::Ready, "the build that was there still works");
+            assert_eq!(last.as_deref(), Some(saved.note.as_str()), "the feed and the project say the same");
+            saved.note
+        };
+
+        let (ok, feed) = try_with(&b, &ws, ask("Make the buttons blue"));
+        assert!(ok, "{feed:?}");
+        assert!(ending(&feed).starts_with(NOTHING_CHANGED), "{feed:?}");
+
+        // Try again carries no request, so it has none to report on.
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "{feed:?}");
+        assert!(ending(&feed).starts_with("Ready:"), "{feed:?}");
+
+        // The change made in the first turn counts, though the turn that fixed the check made none.
+        let agent = b.prompts.parent().unwrap().join("agent.sh");
+        let replies_only = std::fs::read_to_string(&agent).unwrap();
+        let page = ws.app_dir().join("index.html");
+        std::fs::write(&agent, format!("{replies_only}echo blue > '{}'\n", page.display())).unwrap();
+        std::fs::write(ws.root.join("reject-build"), "once").unwrap();
+        let mut fresh_checks = Workspace::open(&ws.root).unwrap();
+        fresh_checks.manifest.checks.clear();
+        fresh_checks.save().unwrap();
+        let before = prompts_given(&b);
+        let (ok, feed) = try_with(&b, &ws, ask("Make the buttons blue"));
+        assert!(ok, "{feed:?}");
+        assert_eq!(prompts_given(&b) - before, 2, "the second turn wrote the same bytes again");
+        assert!(ending(&feed).starts_with("Ready:"), "{feed:?}");
+    }
+
+    /// #3478: a request whose check couldn't run is still reported on by the check-only run that
+    /// picks it up.
+    #[test]
+    fn a_check_only_resume_reports_whether_the_request_changed_the_app() {
+        for edits in [false, true] {
+            let b = bench();
+            let ws = worked_on(&b);
+            let page = ws.app_dir().join("index.html");
+            std::fs::write(&page, "the old build").unwrap();
+            // Fails both tries at the check.
+            std::fs::write(ws.app_dir().join("check-fails"), "2").unwrap();
+            if edits {
+                let agent = b.prompts.parent().unwrap().join("agent.sh");
+                let replies_only = std::fs::read_to_string(&agent).unwrap();
+                std::fs::write(&agent, format!("{replies_only}echo blue > '{}'\n", page.display())).unwrap();
+            }
+
+            let (ok, feed) = try_with(&b, &ws, RunOptions { message: Some("Make the buttons blue".into()), ..RunOptions::default() });
+            assert!(!ok, "{feed:?}");
+            let (ok, feed) = try_it(&b, &ws);
+            assert!(ok, "{feed:?}");
+            assert_eq!(prompts_given(&b), 1, "only the check ran again");
+            let note = Workspace::open(&ws.root).unwrap().manifest.note;
+            assert!(note.starts_with(if edits { "Ready:" } else { NOTHING_CHANGED }), "edits {edits}: {note}");
+        }
+    }
+
+    /// #3478: a pause before the finished turn's files are scanned leaves nothing to compare, so the
+    /// check-only run that follows doesn't say the builder's edit wasn't made.
+    #[test]
+    fn a_pause_before_the_scan_does_not_hide_the_builders_edit() {
+        /// Pauses the run where its session is kept: after the turn, before the scan.
+        struct PausesAfterTheTurn(Arc<std::sync::OnceLock<CancelToken>>);
+        impl crate::cli_agents::AgentAdapter for PausesAfterTheTurn {
+            fn ids(&self) -> &'static [&'static str] {
+                &["stand-in"]
+            }
+            fn args(&self, cx: &crate::cli_agents::ArgsCx) -> Vec<String> {
+                vec![cx.prompt.to_string()]
+            }
+            fn streams_json(&self) -> bool {
+                false
+            }
+            fn session_file(&self, _id: &str) -> Option<PathBuf> {
+                self.0.wait().cancel();
+                None
+            }
+        }
+        let b = bench();
+        let ws = worked_on(&b);
+        let agent = b.prompts.parent().unwrap().join("agent.sh");
+        let replies_only = std::fs::read_to_string(&agent).unwrap();
+        std::fs::write(&agent, format!("{replies_only}echo blue > '{}'\n", ws.app_dir().join("index.html").display())).unwrap();
+        let stop = Arc::new(std::sync::OnceLock::new());
+        let mut opts = RunOptions { message: Some("Make the buttons blue".into()), backend: Some("Stand-in".into()), ..RunOptions::default() };
+        opts.adapters.register(Arc::new(PausesAfterTheTurn(stop.clone())));
+        opts.kinds.register(Arc::new(FlakyKind));
+        let run = RebuildRun::start(&b.hub, Workspace::open(&ws.root).unwrap(), opts).unwrap();
+        stop.set(run.stop.clone()).unwrap();
+        let paused = run.rx.iter().find_map(|e| if let RunEvent::Finished { paused, .. } = e { Some(paused) } else { None });
+        assert_eq!(paused, Some(true));
+        assert!(Workspace::open(&ws.root).unwrap().manifest.awaiting_check, "the turn itself finished");
+
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "{feed:?}");
+        assert_eq!(prompts_given(&b), 1, "only the check ran");
+        let note = Workspace::open(&ws.root).unwrap().manifest.note;
+        assert!(note.starts_with("Ready:"), "{note}");
+    }
+
+    /// #3478: a result that couldn't be saved wasn't reported, so the next run still reports it.
+    #[test]
+    fn a_result_that_could_not_be_saved_is_reported_by_the_next_run() {
+        let b = bench();
+        let ws = worked_on(&b);
+        std::fs::write(ws.root.join("newer-craft.json"), r#"{"version":9999}"#).unwrap();
+        let (ok, _) = try_checking(&b, &ws, RunOptions { message: Some("Make the buttons blue".into()), ..RunOptions::default() });
+        assert!(!ok, "the status couldn't be saved");
+        std::fs::rename(ws.root.join("saved-craft.json"), ws.root.join("craft.json")).unwrap();
+        let (ok, feed) = try_it(&b, &ws);
+        assert!(ok, "{feed:?}");
+        let note = Workspace::open(&ws.root).unwrap().manifest.note;
+        assert!(note.starts_with(NOTHING_CHANGED), "{note}");
     }
 
     #[test]

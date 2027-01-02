@@ -268,3 +268,5 @@ Built by: {choice}
 Questions about this need an AI set up.
 Choose a builder
 Choosing a builder stopped before a builder was chosen.
+Nothing changed this time
+The build is as it was. Try it out, or ask again below.

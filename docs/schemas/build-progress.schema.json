@@ -23,6 +23,14 @@
       ],
       "default": null
     },
+    "request": {
+      "description": "The app when the person's latest message went to the builder, kept until a run reports on\nit, so a run that picks it up after a stop still can.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "default": null
+    },
     "unchanged_turns": {
       "type": "integer",
       "format": "uint32",
