@@ -21,7 +21,7 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      os: '["ubuntu-24.04","windows-2022"]'
+      os: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && '["artcraft-k8s-main","windows-2022"]' || '["ubuntu-24.04","windows-2022"]' }}
       # Keep Ubuntu on every PR; select Windows for platform/build changes or full-ci.
       select-os: '["windows-2022"]'
       select-crates: craft-anything-platform
