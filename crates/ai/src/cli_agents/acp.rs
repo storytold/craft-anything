@@ -1341,6 +1341,20 @@ impl AcpConversation {
     }
 }
 
+/// A pre-ready Copilot exit can be a Windows batch launcher rejecting the tool list, not a
+/// missing installation or sign-in. Keep the explicit allowlist unchanged: it is a safety boundary.
+fn exit_remediation(agent: &str, ready: bool, windows: bool, stderr: &str, args: &[String], check: &str, command: &str) -> String {
+    if windows
+        && agent == "copilot"
+        && !ready
+        && stderr.lines().any(|line| line.trim() == "The command line is too long.")
+        && args.iter().any(|arg| arg.starts_with("--available-tools=") && arg.encode_utf16().count() > 8191)
+    {
+        return "The tool list exceeds the Windows batch command-line limit. If Copilot is launched through a .cmd or .bat wrapper, choose the standalone Copilot CLI executable in Settings → AI and try again. Keep the tool restrictions unchanged.".into();
+    }
+    format!("Check that {} is installed and signed in. To test it, run:\n{check}\n\nWhat ran:\n{command}", display_for(agent))
+}
+
 impl Conversation for AcpConversation {
     fn last_failure(&self) -> Option<TurnFailure> {
         self.failure.or_else(|| self.lock().as_ref().and_then(|s| s.core.failure))
@@ -1404,10 +1418,7 @@ impl Conversation for AcpConversation {
             });
             events.push(AgentEvent::Error {
                 message: format!("{} stopped unexpectedly.{}", display_for(&self.agent), if tail.is_empty() { String::new() } else { format!("\n{tail}") }),
-                remediation: Some(format!(
-                    "Check that {} is installed and signed in. To test it, run:\n{check}\n\nWhat ran:\n{command}",
-                    display_for(&self.agent)
-                )),
+                remediation: Some(exit_remediation(&self.agent, ready, cfg!(windows), &tail, &self.args, &check, &command)),
                 log,
             });
             events.push(AgentEvent::TurnDone {
@@ -1451,6 +1462,31 @@ mod tests {
     fn copilot_uses_stdio_acp() {
         assert_eq!(acp_args("copilot"), Some(["--acp", "--stdio"].as_slice()));
         assert!(acp_args("unknown-agent").is_none());
+    }
+
+    #[test]
+    fn oversized_copilot_batch_startup_has_distinct_remediation() {
+        let large = vec![format!("--available-tools={}", "craft-anything-tool,".repeat(500))];
+        let short = vec!["--available-tools=craft-anything-test".into()];
+        let stderr = "warning\r\nThe command line is too long.\r\n";
+        let check = "agent --version";
+        let command = "agent [startup flags]";
+        let fix = exit_remediation("copilot", false, true, stderr, &large, check, command);
+        assert!(fix.contains("standalone Copilot CLI executable") && fix.contains("Settings → AI"));
+        assert!(!fix.contains("signed in") && !fix.contains(large[0].as_str()));
+        // The same text after the session is ready, a different agent/OS, a short allowlist,
+        // or a different error must keep the normal diagnostic.
+        for (agent, ready, windows, text, args) in [
+            ("copilot", true, true, stderr, &large),
+            ("gemini-cli", false, true, stderr, &large),
+            ("copilot", false, false, stderr, &large),
+            ("copilot", false, true, stderr, &short),
+            ("copilot", false, true, "Authentication required", &large),
+            ("copilot", false, true, "Log: The command line is too long.", &large),
+        ] {
+            let expected = format!("Check that {} is installed and signed in. To test it, run:\n{check}\n\nWhat ran:\n{command}", display_for(agent));
+            assert_eq!(exit_remediation(agent, ready, windows, text, args, check, command), expected);
+        }
     }
 
     #[test]
