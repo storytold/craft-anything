@@ -1489,7 +1489,12 @@ impl Worker {
                 // A consumed note starts another attempt, but its record I/O must not
                 // interrupt a live builder or enter the provider retry path.
                 progress = self.progress_after_notes(ws)?;
+                // The turn may have changed the app: until the scan says, a run that stops here must
+                // not leave a record that reads as unchanged (#3478).
+                let request = progress.request.take();
+                progress.save(&ws.root)?;
                 if let Some(fingerprint) = self.progress_fingerprint(ws, &mut progress, &mut progress_available, &mut fingerprints)? {
+                    progress.request = request;
                     progress.after_turn(fingerprint);
                     progress.save(&ws.root)?;
                 }
@@ -1594,9 +1599,10 @@ impl Worker {
             1 => summary.push_str(" 1 question about the original is still open."),
             n => summary.push_str(&format!(" {n} questions about the original are still open.")),
         }
+        ws.set_status(Status::Ready, summary.clone())?;
+        // Reported only once it is saved: a run that couldn't save it leaves it to the next.
         progress.request = None;
         progress.save(&ws.root)?;
-        ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
         if matches!(ws.manifest.target, TargetRef::Website { .. }) {
             let list = match kinds::carry_over::pages(ws) {
