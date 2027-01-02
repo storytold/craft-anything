@@ -271,6 +271,9 @@ pub struct Binary {
     /// Function entry points the container lists (Mach-O function starts, PE unwind table).
     #[serde(with = "hex_addr::vec")]
     pub function_starts: Vec<u64>,
+    /// Mach-O: how the pointers in this image's data are packed, when they are.
+    #[serde(skip)]
+    pub chained_fixups: Option<crate::macho::ChainedFixups>,
     /// Where the container lists a further part of a function it has listed (PE unwind table).
     #[serde(with = "hex_addr::vec")]
     pub function_parts: Vec<u64>,
@@ -332,6 +335,7 @@ impl Binary {
             import_slots: Vec::new(),
             function_starts_complete: false,
             function_starts: Vec::new(),
+            chained_fixups: None,
             function_parts: Vec::new(),
             mitigations: Mitigations::default(),
             info: BTreeMap::new(),

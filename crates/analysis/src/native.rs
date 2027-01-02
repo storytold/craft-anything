@@ -990,6 +990,11 @@ fn glob_like(name: &str, pattern: &str) -> bool {
     pattern.is_empty() || name.to_lowercase().contains(&pattern.to_lowercase())
 }
 
+/// What the Objective-C metadata lacks, for every report made from it.
+fn objc_gaps(meta: &craft_anything_formats::macho::ObjcMetadata) -> impl Iterator<Item = Limitation> {
+    meta.warnings.iter().take(20).map(|w| Limitation::new("objc_parse", w.clone()))
+}
+
 pub fn objc_classes(img: &Image, pattern: &str) -> Report {
     let meta = craft_anything_formats::macho::objc_metadata(&img.data, &img.bin);
     let mut labels: Vec<String> = meta
@@ -1015,7 +1020,16 @@ pub fn objc_classes(img: &Image, pattern: &str) -> Report {
     if img.bin.format != Format::MachO {
         r = r.limit("not_macho", "Objective-C metadata only exists in Mach-O images");
     }
-    r.limitations.extend(meta.warnings.iter().take(20).map(|w| Limitation::new("objc_parse", w.clone())));
+    r.limitations.extend(objc_gaps(&meta));
+    if meta.unnamed_superclasses > 0 {
+        r.limitations.push(Limitation::new(
+            "objc_parse",
+            format!(
+                "{} class(es) have a superclass in another library; this older file keeps its name in a table that isn't read yet",
+                meta.unnamed_superclasses
+            ),
+        ));
+    }
     r.limitations.push(Limitation::new("static_metadata_only", "classes registered at run time (objc_allocateClassPair) are not listed"));
     r
 }
@@ -1044,6 +1058,7 @@ pub fn objc_protocols(img: &Image) -> Report {
     if img.bin.format != Format::MachO {
         r = r.limit("not_macho", "Objective-C metadata only exists in Mach-O images");
     }
+    r.limitations.extend(objc_gaps(&meta));
     r.limitations.extend(declared.warnings.into_iter().map(|w| Limitation::new("swift_types", w)));
     r
 }
@@ -1123,6 +1138,7 @@ pub fn dispatch_metadata(img: &Image, prog: &Program, max_records: usize, names:
     if truncated {
         r = r.limit("truncated", format!("stopped at max_records={max_records}"));
     }
+    r.limitations.extend(objc_gaps(&meta));
     r.limitations.push(Limitation::new("symbol_level", "dispatch is read from static metadata and symbols; dynamic method resolution is not modelled"));
     r
 }
@@ -1204,6 +1220,7 @@ pub fn ui_action(img: &Image, prog: &Program, action: &str, max_depth: usize, ma
         "handlers are matched by selector, name or string; target-action wiring in nib/storyboard files and run-time registration are not followed",
     ));
     r.limitations.push(Limitation::new("direct_calls_only", "objc_msgSend and other dynamic dispatch is not resolved to its receiver"));
+    r.limitations.extend(objc_gaps(&meta));
     if truncated {
         r.limitations.push(Limitation::new("truncated", "hit max_nodes or max_edges"));
     }
@@ -1521,6 +1538,29 @@ mod tests {
         assert_eq!(s.result["symbols_examined"], 4);
         let t = triage(&img.bin, &img.data, "app");
         assert!(t.result["recommended_toolsets"].as_array().unwrap().iter().any(|x| x == "apple"));
+    }
+
+    /// The reports share one reader, so each says what it couldn't read.
+    #[test]
+    fn every_objective_c_report_says_what_was_not_read() {
+        let none = |_: u64| None;
+        // `macho64()` with one more, empty load command.
+        let said = |command: u32, size: u32| {
+            let mut data = tk::macho64();
+            let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+            let (count, bytes) = (word(16), word(20));
+            let at = 32 + bytes as usize;
+            for (to, value) in [(16, count + 1), (20, bytes + size), (at, command), (at + 4, size)] {
+                data[to..to + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let (img, p) = setup(data);
+            let dispatch = dispatch_metadata(&img, &p, 100, &none);
+            let action = ui_action(&img, &p, "tapButton:", 4, 50, 100, &none);
+            [objc_classes(&img, ""), objc_protocols(&img), dispatch, action].map(|r| r.limitations.iter().filter(|l| l.code == "objc_parse").count())
+        };
+        // Packed pointers without a description, and an older image without the name of a superclass.
+        assert_eq!(said(0x8000_0034, 16), [1, 1, 1, 1]);
+        assert_eq!(said(0x8000_0022, 48), [1, 0, 0, 0]);
     }
 
     /// A type listed by its record and by its symbols is one type, and stripping loses none.
