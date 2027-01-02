@@ -1348,7 +1348,7 @@ default = "Claude Code"
         let path = dir.path().join("config.toml");
         Settings::default().save_to(&path).unwrap();
         let before = std::fs::read(&path).unwrap();
-        let other = craft_anything_platform::fs::lock_exclusive(&save_lock_path(&path), Duration::ZERO, None).unwrap();
+        let other = craft_anything_platform::fs::lock_exclusive(&save_lock_path(&path), SAVE_LOCK_WAIT, None).unwrap();
         let mut s = Settings::load_from(&path);
         s.language = "de".into();
         let started = std::time::Instant::now();

@@ -76,6 +76,14 @@ pub struct HeldLock {
     _file: std::fs::File,
 }
 
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // Explicit unlock releases the OS lock immediately even if another thread forked and
+        // temporarily holds a duplicate descriptor to the same open file description before exec.
+        let _ = self._file.unlock();
+    }
+}
+
 /// How long a waiter for [`lock_exclusive`] sleeps between tries.
 const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(5);
 
@@ -1111,6 +1119,7 @@ mod tests {
         let cancel = crate::cancel::CancelToken::default();
         cancel.cancel();
         assert_eq!(lock_exclusive(&path, std::time::Duration::from_secs(60), Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
+        other.unlock().unwrap();
         drop(other);
         let held = lock_exclusive(&path, std::time::Duration::ZERO, None).unwrap();
         assert!(lock_exclusive(&path, std::time::Duration::ZERO, None).is_err(), "a second handle in one process is refused too");
@@ -1320,5 +1329,17 @@ mod tests {
         let err = read_capped_with_hint(&mut failing, Path::new("broken.bin"), 0, 64).unwrap_err();
         assert_eq!(err.code, ErrorCode::FileError);
         assert!(err.message.contains("broken.bin"), "expected file name in error: {}", err.message);
+    }
+
+    #[test]
+    fn held_lock_unlocks_on_drop_even_with_cloned_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("test.lock");
+        let first = lock_exclusive(&lock_path, std::time::Duration::ZERO, None).unwrap();
+        let cloned = first._file.try_clone().unwrap();
+        drop(first);
+        let second = lock_exclusive(&lock_path, std::time::Duration::ZERO, None);
+        assert!(second.is_ok(), "lock should be released on drop even when a cloned handle exists: {second:?}");
+        drop(cloned);
     }
 }
