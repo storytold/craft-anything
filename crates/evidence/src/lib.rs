@@ -681,6 +681,19 @@ mod tests {
     }
 
     #[test]
+    fn pixel_difference_fraction_survives_project_reload() {
+        // One changed pixel out of eleven used to read back as a neighbouring float (#3369).
+        let record = EvidenceBuilder::new("web_pixels_compare", Subject::default(), Environment::builtin(true))
+            .result(serde_json::json!({"difference_fraction": 1.0 / 11.0}))
+            .build()
+            .unwrap();
+        let saved = serde_json::to_vec_pretty(&record).unwrap();
+        let reopened: Evidence = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.result, record.result);
+        assert!(reopened.verify());
+    }
+
+    #[test]
     fn target_content_flag_round_trips_and_leaves_id_unchanged() {
         // The id of the stock sample, computed before this field existed.
         let baseline = sample();

@@ -12,7 +12,8 @@ workspace = true
 
 [dependencies]
 serde = { workspace = true }
-serde_json = { workspace = true }
+# Saved evidence must recover the exact floats used to compute its ID.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
