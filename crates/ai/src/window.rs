@@ -121,7 +121,7 @@ impl Fetch for HttpFetch<'_> {
 }
 
 fn number(v: &Value, path: &[&str]) -> Option<u64> {
-    path.iter().try_fold(v, |v, key| v.get(key))?.as_u64()
+    path.iter().try_fold(v, |v, key| v.get(key))?.as_u64().filter(|n| (MIN_WINDOW..=MAX_WINDOW).contains(n))
 }
 
 /// `context_length` in an OpenAI-style model list (OpenRouter, Together), `context_window` (Groq),
@@ -296,6 +296,88 @@ mod tests {
             let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", field: n}]}))]);
             assert_eq!(read("https://svc/v1", "m", &f, false).map(|w| w.tokens), Some(n), "{field}");
         }
+    }
+
+    #[test]
+    fn model_list_skips_unbelievable_preferred_fields() {
+        for n in [0_u64, MIN_WINDOW - 1, MAX_WINDOW + 1] {
+            let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", "context_length": n, "context_window": 8192}]}))]);
+            assert_eq!(read("https://svc/v1", "m", &f, false), Some(Window { tokens: 8192, source: "model list" }), "{n}");
+        }
+        let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", "context_length": 0, "context_window": 0, "max_model_len": 32768}]}))]);
+        assert_eq!(read("https://svc/v1", "m", &f, false), Some(Window { tokens: 32_768, source: "model list" }));
+        let f = Canned::new(&[(
+            "https://svc/v1/models",
+            json!({"data": [{"id": "m", "context_length": 0, "context_window": 0, "max_model_len": 0, "meta": {"n_ctx": 65536}}]}),
+        )]);
+        assert_eq!(read("https://svc/v1", "m", &f, false), Some(Window { tokens: 65_536, source: "model list" }));
+    }
+
+    #[test]
+    fn model_list_keeps_a_believable_preferred_field() {
+        let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", "context_length": 8192, "context_window": 32768}]}))]);
+        assert_eq!(read("https://svc/v1", "m", &f, false), Some(Window { tokens: 8192, source: "model list" }));
+    }
+
+    #[test]
+    fn model_list_rejects_all_unbelievable_fields() {
+        let f = Canned::new(&[(
+            "https://svc/v1/models",
+            json!({"data": [{"id": "m", "context_length": 0, "context_window": 100, "max_model_len": u64::MAX, "meta": {"n_ctx": 0, "n_ctx_train": 65536}}]}),
+        )]);
+        assert_eq!(read("https://svc/v1", "m", &f, false), None);
+    }
+
+    #[test]
+    fn llama_cpp_skips_unbelievable_nested_window() {
+        let f = Canned::new(&[("http://h/props?model=m&autoload=false", json!({"default_generation_settings": {"n_ctx": 0}, "n_ctx": 32768}))]);
+        assert_eq!(read("http://h/v1", "m", &f, true), Some(Window { tokens: 32_768, source: "llama.cpp" }));
+    }
+
+    #[test]
+    fn llama_cpp_keeps_a_believable_nested_window() {
+        let f = Canned::new(&[("http://h/props?model=m&autoload=false", json!({"default_generation_settings": {"n_ctx": 8192}, "n_ctx": 32768}))]);
+        assert_eq!(read("http://h/v1", "m", &f, true), Some(Window { tokens: 8192, source: "llama.cpp" }));
+    }
+
+    #[test]
+    fn llama_swap_alias_falls_back_to_upstream_model_list_after_unbelievable_props() {
+        let f = Canned::new(&[
+            (
+                "http://h/v1/models",
+                json!({"data": [
+                    {"id": "m-high", "meta": {"llamaswap": {"type": "alias", "modelID": "m"}}, "status": {"value": "loaded"}},
+                    {"id": "m", "meta": {"llamaswap": {"type": "model"}}, "status": {"value": "loaded"}},
+                ]}),
+            ),
+            ("http://h/upstream/m/props", json!({"default_generation_settings": {"n_ctx": 0}, "n_ctx": 100})),
+            ("http://h/upstream/m/v1/models", json!({"data": [{"id": "inner", "meta": {"n_ctx": 262144}}]})),
+        ]);
+        assert_eq!(read("http://h/v1", "m-high", &f, true), Some(Window { tokens: 262_144, source: "llama-swap" }));
+    }
+
+    #[test]
+    fn model_list_preserves_inclusive_believable_boundaries() {
+        for n in [MIN_WINDOW, MAX_WINDOW] {
+            let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", "context_length": n, "context_window": 8192}]}))]);
+            assert_eq!(read("https://svc/v1", "m", &f, false), Some(Window { tokens: n, source: "model list" }), "{n}");
+        }
+    }
+
+    #[test]
+    fn model_list_keeps_the_first_believable_fallback_alias() {
+        for n in [MAX_WINDOW + 1, u64::from(u32::MAX)] {
+            let f = Canned::new(&[(
+                "https://svc/v1/models",
+                json!({"data": [{"id": "m", "context_length": n, "context_window": 8192, "max_model_len": 32768, "meta": {"n_ctx": 65536}}]}),
+            )]);
+            assert_eq!(read("https://svc/v1", "m", &f, false), Some(Window { tokens: 8192, source: "model list" }), "{n}");
+        }
+        let f = Canned::new(&[(
+            "https://svc/v1/models",
+            json!({"data": [{"id": "m", "context_length": 0, "context_window": 100, "max_model_len": 32768, "meta": {"n_ctx": 65536}}]}),
+        )]);
+        assert_eq!(read("https://svc/v1", "m", &f, false), Some(Window { tokens: 32_768, source: "model list" }));
     }
 
     #[test]
