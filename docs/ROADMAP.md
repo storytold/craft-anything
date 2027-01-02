@@ -1583,6 +1583,15 @@ Owner: open · Status: in progress
 - [ ] Kimi Code CLI: run a live deep build with a signed-in `kimi` and check that our server's
       tools reach the session, which edits and commands send `session/request_permission`, the
       model list `session/new` returns, and a saved session continuing with `session/load`.
+- [x] Perplexity CLI as a coding agent (#3501): Detect finds `perplexity`; one message per run
+      through `perplexity computer exec --json --on-interaction deny`, the message on stdin, a new
+      session on this computer (`--device here`), later ones `--resume` its `thread_id`. It takes
+      only remote MCP servers and its reads aren't limited to its folder, so it builds without our
+      tools and only in a deep build. Tests follow its published event examples.
+      - branch `feature/r2.2-perplexity-cli`
+- [ ] Perplexity CLI: run a live deep build with a signed-in `perplexity` (Pro or higher) and check
+      its `computer exec --help` flags, the event stream against the parser, a resumed second
+      message, and what a declined approval does to the turn.
 - [x] Review hardening: cap target handoff at 128 while preserving the active target; propagate
       context-discovery cancellation, normalize CLI-only efforts for Claude requests, and name
       the configured agent in shared picker warnings, with focused regressions and translations

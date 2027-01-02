@@ -1348,7 +1348,9 @@ default = "Claude Code"
         let path = dir.path().join("config.toml");
         Settings::default().save_to(&path).unwrap();
         let before = std::fs::read(&path).unwrap();
-        let other = craft_anything_platform::fs::lock_exclusive(&save_lock_path(&path), Duration::ZERO, None).unwrap();
+        // Bounded wait: the save above just released this lock, and a child another test forks shares
+        // its file until it execs (#3498).
+        let other = craft_anything_platform::fs::lock_exclusive(&save_lock_path(&path), Duration::from_secs(10), None).unwrap();
         let mut s = Settings::load_from(&path);
         s.language = "de".into();
         let started = std::time::Instant::now();

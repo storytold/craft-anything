@@ -138,6 +138,8 @@ const DECLARED: &[Declared] = &[
     // Nothing can ask in `-p`, so its changing tools are switched off outside a build instead.
     Declared { id: "maki", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     Declared { id: "aider", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    // Only remote MCP servers, so not ours; `--on-interaction deny` declines what it would ask.
+    Declared { id: "perplexity", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     Declared { id: "copilot", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     Declared { id: "grok", path: Path::Acp, tool_server: Given::Yes, approvals: Given::Yes, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Its print path gets neither; ACP (`acp = true` on the backend) hands over the server and

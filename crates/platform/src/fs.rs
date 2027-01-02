@@ -1083,7 +1083,8 @@ mod tests {
         let second = open_lock_file(&path, false).unwrap();
         assert!(matches!(second.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(first);
-        second.try_lock().unwrap();
+        // Bounded wait: a child another test forks shares this lock's file until it execs (#3498).
+        lock_exclusive(&path, std::time::Duration::from_secs(10), None).unwrap();
         assert!(path.is_file(), "dropping a lock leaves its identity in place");
         assert!(open_lock_file(&dir.path().join("absent/lock"), true).is_err());
         assert!(!dir.path().join("absent").exists());
@@ -1112,10 +1113,11 @@ mod tests {
         cancel.cancel();
         assert_eq!(lock_exclusive(&path, std::time::Duration::from_secs(60), Some(&cancel)).unwrap_err().code, ErrorCode::Cancelled);
         drop(other);
-        let held = lock_exclusive(&path, std::time::Duration::ZERO, None).unwrap();
+        // Bounded waits after a drop: a child another test forks shares the lock's file until it execs (#3498).
+        let held = lock_exclusive(&path, std::time::Duration::from_secs(10), None).unwrap();
         assert!(lock_exclusive(&path, std::time::Duration::ZERO, None).is_err(), "a second handle in one process is refused too");
         drop(held);
-        lock_exclusive(&path, std::time::Duration::ZERO, None).unwrap();
+        lock_exclusive(&path, std::time::Duration::from_secs(10), None).unwrap();
     }
 
     #[test]

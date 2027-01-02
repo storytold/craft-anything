@@ -292,7 +292,7 @@ fn error_text(error: &Value) -> String {
 /// Wrap the remote `opencode session delete` command in POSIX `sh -c` so a remote command exiting
 /// with 255 is remapped to 1 instead of colliding with `ssh`'s own exit 255 for transport
 /// failures, while preserving exit 0 and other non-zero exit codes.
-fn remote_discard_command(program: &str, args: &[String]) -> String {
+pub(super) fn remote_discard_command(program: &str, args: &[String]) -> String {
     let script = r#""$@"; s=$?; if [ "$s" -eq 255 ]; then exit 1; else exit "$s"; fi"#;
     let mut parts = Vec::with_capacity(args.len() + 5);
     parts.push("sh".to_string());
