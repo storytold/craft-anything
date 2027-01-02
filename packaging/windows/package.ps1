@@ -10,8 +10,10 @@
   craft-anything-cli.exe is built and shipped once apps/craft-anything-cli exists in the workspace.
 
   The binaries link the C runtime statically (+crt-static), so neither the MSI nor the portable
-  zip needs the Visual C++ redistributable. Signing is delegated to sign.ps1 (skipped with a
-  warning when no signing secrets are set).
+  zip needs the Visual C++ redistributable. Signing is delegated to the shared script that
+  release.yml and windows-arm64.yml name in CRAFT_SIGN_SCRIPT (craft-common-actions
+  setup-windows-signing); without it, or without signing secrets, the files are left unsigned
+  with a warning.
 
   Needs: Rust (MSVC toolchain + the target), the Windows SDK (rc.exe, signtool.exe),
   and WiX v5: dotnet tool install --global wix --version 5.0.2
@@ -106,7 +108,11 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 $Exes = $Bins | ForEach-Object { "$_.exe" }
 foreach ($exe in $Exes) { Copy-Item (Join-Path $Bin $exe) $Stage }
 
-& (Join-Path $PSScriptRoot 'sign.ps1') @($Exes | ForEach-Object { Join-Path $Stage $_ })
+function Invoke-Sign {
+  if ($env:CRAFT_SIGN_SCRIPT) { & $env:CRAFT_SIGN_SCRIPT @args }
+  else { Write-Warning "CRAFT_SIGN_SCRIPT is not set; left unsigned: $($args -join ', ')" }
+}
+Invoke-Sign @($Exes | ForEach-Object { Join-Path $Stage $_ })
 
 # ---- MSI ---------------------------------------------------------------------------------------
 # The setup wizard's art, drawn here from the app icon so the MSI shows Craft Anything rather than
@@ -161,7 +167,7 @@ Invoke-Native 'MSI shortcut icon validation (ICE50)' {
 }
 # wix writes its debug symbols (.wixpdb) next to the MSI; keep them out of the release assets.
 Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($Msi, '.wixpdb'))
-& (Join-Path $PSScriptRoot 'sign.ps1') $Msi
+Invoke-Sign $Msi
 
 # ---- portable zip ------------------------------------------------------------------------------
 $Portable = Join-Path $TargetDir "windows-package\craft-anything-$Version-windows-$Arch-portable"
