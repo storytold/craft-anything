@@ -196,6 +196,7 @@ impl BackendKind {
                 "opencode",
                 "antigravity",
                 "hermes",
+                "goose",
                 "maki",
                 "aider",
                 "dsh",

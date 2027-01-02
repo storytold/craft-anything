@@ -2061,6 +2061,44 @@ printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$prompt
         assert_eq!(asked[0]["params"]["mcpServers"], json!([]));
     }
 
+    #[test]
+    fn goose_opt_in_acp_refuses_clean_room_before_starting_the_agent() {
+        use super::super::{Builder, CliSpec, access_for, acp_for};
+
+        let config = crate::BackendConfig {
+            name: "Goose".into(),
+            kind: crate::BackendKind::AgentCli,
+            model: "goose".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        };
+        let options = crate::BackendOptions { acp: Some(true), ..Default::default() };
+        let mut spec = CliSpec::new(config, options, false, None);
+        for builder in [None, Some(Builder { investigation: None, inbox: std::env::temp_dir() })] {
+            spec.builder = builder;
+            spec.deep = false;
+            let mut clean = acp_for(&spec).expect("Goose opted into ACP");
+            assert!(clean.access_error.is_some());
+            assert!(clean.spawn().unwrap_err().message.contains("Clean room"));
+            assert!(clean.lock().is_none());
+
+            spec.deep = true;
+            let deep = acp_for(&spec).expect("Deep mode still uses ACP");
+            assert!(deep.access_error.is_none() && deep.validation_error.is_none());
+        }
+
+        // Goose doesn't advertise read-only questions, so acp_for skips them before validation.
+        spec.question = true;
+        let adapter = spec.adapters.for_agent(&spec.config.model);
+        for deep in [false, true] {
+            spec.deep = deep;
+            assert!(acp_for(&spec).is_none());
+            let access = access_for(spec.builder.is_some(), spec.deep, spec.question);
+            assert_eq!(adapter.validate_access(access).is_ok(), deep);
+        }
+    }
+
     /// `grok agent [flags] stdio`: the model flag and `--no-leader` sit between `agent` and `stdio`.
     #[test]
     fn a_grok_backend_runs_agent_then_its_flags_then_stdio() {

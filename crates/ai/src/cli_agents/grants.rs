@@ -135,6 +135,7 @@ const DECLARED: &[Declared] = &[
     // Run with `--dangerously-skip-permissions`, and nothing hands it our server.
     Declared { id: "antigravity", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     Declared { id: "hermes", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
+    Declared { id: "goose", path: Path::Argv, tool_server: Given::Yes, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     // Nothing can ask in `-p`, so its changing tools are switched off outside a build instead.
     Declared { id: "maki", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },
     Declared { id: "aider", path: Path::Argv, tool_server: Given::No, approvals: Given::No, mid_turn_notes: Given::No, shell: ShellLimit::NotByUs },

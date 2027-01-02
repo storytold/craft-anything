@@ -10,6 +10,7 @@ mod antigravity;
 mod copilot;
 mod devin;
 mod dsh;
+mod goose;
 mod grok;
 mod hermes;
 mod kimi_code;
@@ -21,6 +22,7 @@ pub use antigravity::Antigravity;
 pub use copilot::Copilot;
 pub use devin::Devin;
 pub use dsh::DeepSeekHarness;
+pub use goose::Goose;
 pub use grok::Grok;
 pub use hermes::Hermes;
 pub use kimi_code::KimiCode;
@@ -387,6 +389,7 @@ impl AgentAdapters {
                 Arc::new(OpenCode),
                 Arc::new(Antigravity),
                 Arc::new(Hermes),
+                Arc::new(Goose),
                 Arc::new(Maki),
                 Arc::new(Aider),
                 Arc::new(Copilot),
