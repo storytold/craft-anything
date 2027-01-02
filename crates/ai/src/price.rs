@@ -14,7 +14,7 @@ pub fn builtin(model: &str) -> Option<Price> {
     Some(match m {
         "claude-opus-5-6" => p(4.0, 20.0, 0.20),
         "claude-opus-5-5" => p(4.0, 20.0, 0.20),
-        "claude-sonnet-5-5" => p(2.0, 10.0, 0.20),
+        "claude-sonnet-5-5" => p(2.0, 10.0, 0.10),
         "claude-haiku-5-5" => p(0.10, 0.50, 0.01),
         "claude-fable-5-1" => p(10.0, 50.0, 0.25),
         "claude-opus-5" => p(5.0, 25.0, 0.50),
@@ -69,6 +69,14 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sonnet_55_cost_uses_the_first_party_cache_read_rate() {
+        let usage = Usage { input_tokens: 250_000, output_tokens: 100_000, cache_read_tokens: 500_000, ..Default::default() };
+        let cost = cost("anthropic/claude-sonnet-5-5", &usage, &BTreeMap::new(), false).unwrap();
+        // USD at Anthropic's list prices: $0.50 input, $1.00 output and $0.05 cache read.
+        assert!((cost - 1.55).abs() < 1e-9, "expected $1.55, got ${cost}");
+    }
 
     #[test]
     fn price_math() {
