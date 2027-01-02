@@ -1056,6 +1056,9 @@ impl Worker {
         };
         let stop = self.stop.clone();
         Arc::new(move |tool: &str, input: &Value| {
+            if crate::cli_agents::acp::defers_to_tool(tool) {
+                return true;
+            }
             let r = craft_anything_engine::tools::interaction_tools::approve_with(
                 Some(Inbox::new(inbox.clone())),
                 auto_mode,
