@@ -128,3 +128,12 @@ as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `re
 the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
 set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
 so publish before then, or push to `release` again to rebuild the draft.
+
+A signed stable `.flatpak` bundle installed by hand (`flatpak install --user <file>`) gives its
+origin the OCI repository as update source with verification on, but `flatpak build-bundle` can't
+give the origin the signature lookaside, so the first `flatpak update` fails with `no valid
+signatures` (the installed app keeps working) until the lookaside is set once. It needs Flatpak
+1.18 or newer (Ubuntu 24.04's 1.14 doesn't accept the option; upgrade Flatpak first):
+`flatpak remote-modify --user --signature-lookaside=https://getartcraft.com/oci-signatures "$(flatpak info --user --show-origin ai.storyteller.craft-anything)"`.
+The Launcher does this itself for the bundles it installs (storytold/craft-launcher#1147); a
+prerelease bundle sets no update source, so it needs nothing.
