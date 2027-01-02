@@ -18,12 +18,12 @@ pub const UNCHANGED_TURN_LIMIT: u32 = 2;
 // Keep state inside an already reserved Craft directory. A project created by an older
 // version may have its own app data named build-progress.json at the root.
 pub const BUILD_PROGRESS_FILE: &str = "inbox/build-progress.json";
-pub const BUILD_PROGRESS_VERSION: u32 = 2;
+pub const BUILD_PROGRESS_VERSION: u32 = 3;
 const MAX_RECORD_BYTES: u64 = 16 * 1024;
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 64;
 
-const STEPS: &[crate::versioned::Step<Value>] = &[v0_to_v1, v1_to_v2];
+const STEPS: &[crate::versioned::Step<Value>] = &[v0_to_v1, v1_to_v2, v2_to_v3];
 const _: () = assert!(STEPS.len() == BUILD_PROGRESS_VERSION as usize);
 
 fn v0_to_v1(doc: &mut Value) -> Result<(), String> {
@@ -32,6 +32,11 @@ fn v0_to_v1(doc: &mut Value) -> Result<(), String> {
 
 /// Version 2 adds `checked`; a version 1 record has no kept check.
 fn v1_to_v2(doc: &mut Value) -> Result<(), String> {
+    v0_to_v1(doc)
+}
+
+/// Version 3 adds `request`; an older record has none.
+fn v2_to_v3(doc: &mut Value) -> Result<(), String> {
     v0_to_v1(doc)
 }
 
@@ -49,6 +54,10 @@ pub struct BuildProgress {
     /// stays the same, the round's results stand instead of building and starting the app again.
     #[serde(default)]
     pub checked: Option<CheckedBuild>,
+    /// The app when the person's latest message went to the builder, kept until a run reports on
+    /// it, so a run that picks it up after a stop still can.
+    #[serde(default)]
+    pub request: Option<String>,
 }
 
 /// A check round kept with the state it judged.
@@ -63,7 +72,7 @@ pub struct CheckedBuild {
 
 impl Default for BuildProgress {
     fn default() -> Self {
-        Self { version: BUILD_PROGRESS_VERSION, fingerprint: None, unchanged_turns: 0, checked: None }
+        Self { version: BUILD_PROGRESS_VERSION, fingerprint: None, unchanged_turns: 0, checked: None, request: None }
     }
 }
 
@@ -119,7 +128,13 @@ impl BuildProgress {
     /// baseline, not a comparison with files from before the unobserved turns.
     pub fn invalidate(&mut self) {
         self.fingerprint = None;
+        self.request = None;
         self.reset();
+    }
+
+    /// Whether the app is still as it was when the person's latest message went to the builder.
+    pub fn changed_nothing(&self) -> bool {
+        self.request.is_some() && self.request == self.fingerprint
     }
 
     /// An edit made between turns or while the project was closed is progress too.
@@ -655,7 +670,10 @@ mod tests {
         assert!(old.stalled());
         assert_eq!(old.checked, None);
         old.save(d.path()).unwrap();
-        assert!(std::fs::read_to_string(&path).unwrap().contains("\"version\": 2"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"version\": 3"));
+        // A version 2 record has no request start.
+        std::fs::write(&path, r#"{"version":2,"fingerprint":"previous","unchanged_turns":1,"checked":null}"#).unwrap();
+        assert_eq!(BuildProgress::load(d.path()).unwrap().request, None);
         // A version 1 record has no kept check; a kept one round-trips.
         std::fs::write(&path, r#"{"version":1,"fingerprint":"previous","unchanged_turns":1}"#).unwrap();
         assert_eq!(BuildProgress::load(d.path()).unwrap().checked, None);

@@ -216,7 +216,7 @@ fn consumed_note_resets_survive_failed_and_cancelled_turns() {
 
     for cancelled in [false, true] {
         for text in ["Keep the header blue", "   "] {
-            for record in ["", "{ broken progress", r#"{"version":3,"fingerprint":null,"unchanged_turns":1}"#] {
+            for record in ["", "{ broken progress", r#"{"version":4,"fingerprint":null,"unchanged_turns":1}"#] {
                 let dir = tempfile::tempdir().unwrap();
                 let mut ws = Workspace::create(dir.path(), "Interrupted note", "Build an app", TargetRef::None).unwrap();
                 std::fs::create_dir_all(ws.capture_dir()).unwrap();
@@ -529,4 +529,79 @@ fn a_note_taken_by_a_lost_conversation_goes_to_the_new_one() {
             }
         }
     }
+}
+
+/// #3478: a note added while the builder works is the latest message. A turn for it that changes no
+/// app files says so, though the turn before it changed them.
+#[cfg(unix)]
+#[test]
+fn a_note_that_changed_no_app_files_is_not_reported_as_ready() {
+    use crate::agent::tests::{Scripted, turn};
+    use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+    use crate::model::{Block, ChatModel, Delta, Stop, StopReason, TurnRequest, TurnResult};
+
+    struct EditsThenOnlyReplies {
+        script: Scripted,
+        notes: Arc<Mutex<Vec<Note>>>,
+        page: PathBuf,
+        first: bool,
+    }
+
+    impl ChatModel for EditsThenOnlyReplies {
+        fn turn(&mut self, request: &TurnRequest<'_>, delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError> {
+            if std::mem::take(&mut self.first) {
+                std::fs::write(&self.page, "blue buttons").unwrap();
+                let text = "Use larger text";
+                self.notes.lock().unwrap().push(Note {
+                    id: 74,
+                    text: text.into(),
+                    shown: text.into(),
+                    pictures: Vec::new(),
+                    questions: Vec::new(),
+                    added: std::time::SystemTime::now(),
+                });
+            }
+            self.script.turn(request, delta, stop)
+        }
+
+        fn model(&self) -> String {
+            self.script.model()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(dir.path(), "Latest note", "Build an app", TargetRef::None).unwrap();
+    std::fs::create_dir_all(ws.capture_dir()).unwrap();
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "the old build").unwrap();
+    ws.manifest.stack = "Anything".into();
+    ws.save().unwrap();
+    let mut worker = check_worker(&ws, false);
+    let seen = Arc::default();
+    let reply = || turn(vec![Block::Text { text: "Done".into() }], StopReason::EndTurn);
+    let model = EditsThenOnlyReplies {
+        script: Scripted { turns: [reply(), reply()].into(), seen: Arc::clone(&seen) },
+        notes: worker.notes.clone(),
+        page: ws.app_dir().join("index.html"),
+        first: true,
+    };
+    let slot =
+        ModelSlot { name: "Scripted".into(), model: Box::new(model), local: true, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+    let api = ApiConversation::start(Arc::new(EngineHost(worker.engine.clone())), vec![slot], LoopConfig::default()).unwrap();
+    let entry = crate::BackendEntry {
+        config: crate::BackendConfig {
+            name: "Scripted".into(),
+            kind: BackendKind::OpenaiCompatible,
+            model: "scripted".into(),
+            base_url: None,
+            ssh_host: None,
+            enabled: true,
+        },
+        options: Default::default(),
+    };
+    let mut opts = RunOptions { message: Some("Make the buttons blue".into()), ..RunOptions::default() };
+    opts.kinds.register(Arc::new(super::picking_up_a_build::FlakyKind));
+    let summary = worker.run(&mut ws, entry, Some(api), None, super::super::KeptHistory::default(), &opts).unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2, "the note had a turn of its own");
+    assert!(summary.starts_with(NOTHING_CHANGED), "{summary}");
 }

@@ -7,7 +7,7 @@ use clap::Args;
 use craft_anything_ai::rebuild::{self, RebuildRun, RunEvent, RunOptions};
 use craft_anything_ai::{AgentEvent, AiHub, BackendKind};
 use craft_anything_engine::inbox::{Answer, Request, RequestKind};
-use craft_anything_engine::workspace::Workspace;
+use craft_anything_engine::workspace::{NOTHING_CHANGED, Workspace};
 use craft_anything_evidence::ToolError;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -203,7 +203,8 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
             match e {
                 RunEvent::Step { step, text } => {
                     end_line(io, &mut line_open);
-                    outln!(io, "[{}] {text}", step.label());
+                    let label = if text.starts_with(NOTHING_CHANGED) { "Unchanged" } else { step.label() };
+                    outln!(io, "[{label}] {text}");
                 }
                 RunEvent::Agent(e) => show_agent(io, &e, &mut line_open),
                 RunEvent::Note { shown, .. } => {
@@ -231,9 +232,9 @@ fn run(io: &mut Io<'_>, cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                     outln!(
                         io,
                         "{}",
-                        if o {
+                        if o && !message.starts_with(NOTHING_CHANGED) {
                             format!("Done. {message}")
-                        } else if paused {
+                        } else if o || paused {
                             message
                         } else {
                             format!("Stopped: {message}")

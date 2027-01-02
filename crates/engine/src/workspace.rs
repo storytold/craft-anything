@@ -1902,6 +1902,12 @@ impl Workspace {
 /// What the feed says once the person asked for a new builder conversation.
 pub const FRESH_CONVERSATION_NOTE: &str = "The builder's next turn starts a new conversation. It gets the brief and what the project kept of the earlier one, then carries on from what's in the project.";
 
+/// Said instead of "Ready" when a request left the app's files as they were (#3478); the closing
+/// line of a run starts with it. The message may have been a question, so it doesn't call the run a
+/// failure.
+pub const NOTHING_CHANGED: &str =
+    "No app files changed for your last message. If you asked for a change, it wasn't made; the builder's reply may say why. The build is as it was";
+
 /// The coding agent's session, copied into the project ([`Workspace::agent_session_path`]).
 pub const AGENT_SESSION_FILE: &str = "agent-session.jsonl";
 
