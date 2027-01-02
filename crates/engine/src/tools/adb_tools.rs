@@ -1394,6 +1394,14 @@ mod tests {
     use crate::tools::native_common::test_support::call_err;
     use crate::{CallOptions, Caller, Engine, Session, Settings};
 
+    /// An engine with `settings`, apart from this computer's config.toml: another test may be writing
+    /// that one, and an engine reads a changed file before a call.
+    fn engine_with(dir: &std::path::Path, settings: Settings) -> Engine {
+        let mut session = Session::isolated(dir);
+        session.settings = settings;
+        Engine::new(session)
+    }
+
     /// An engine whose adb can never be located: an empty managed store and no override. In Deep
     /// mode, since Clean room refuses most adb tools before adb is looked for.
     fn engine_without_adb() -> (Engine, tempfile::TempDir) {
@@ -1401,7 +1409,7 @@ mod tests {
         let mut settings = Settings { deep_mode: true, ..Default::default() };
         settings.engines.store_dir = Some(dir.path().to_path_buf());
         settings.engines.tools = Default::default();
-        (Engine::new(Session::new(settings)), dir)
+        (engine_with(dir.path(), settings), dir)
     }
 
     fn adb_locatable(e: &Engine) -> bool {
@@ -1465,7 +1473,7 @@ mod tests {
         settings.engines.store_dir = Some(dir.path().join("store"));
         settings.engines.only_configured = true;
         settings.engines.tools.adb = Some(dir.path().to_path_buf());
-        let e = Engine::new(Session::new(settings));
+        let e = engine_with(dir.path(), settings);
         let shown = dir.path().display().to_string();
         let v = e.call("engines_adb_check", json!({}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         let summary = v["summary"].as_str().unwrap_or_default().to_string() + &v.to_string();
