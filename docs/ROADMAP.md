@@ -3027,6 +3027,12 @@ Gaps found while using the app for real projects.
       looked at it (#2434). Esc with nothing focused still goes home, and still closes the palette,
       a dialog or Settings first
       Claimed: ilijachrchev, branch bugfix/2434-esc-in-prompt
+- [ ] `[limits] max_target_bytes` in config.toml raises or lowers the 2 GiB cap on files
+      opened as targets, and the 2 GiB default stays on every OS (#2456). A setting above
+      16 GiB is clamped to 16 GiB, so no setting leaves a read unbounded where available
+      memory cannot be read; the largest integer still means the default.
+      `Target::check_unchanged` reads the file again under the limit the target was opened
+      with — claimed: supersfera-online, branch feature/target-size-from-config — in PR #2259
 - [x] "Open in the workbench" on a project opens the project's own target (a local app or file) and
       loads the workbench list in Deep mode; it used to only switch screens, so the workbench showed nothing (#1107)
       A busy session retries its snapshot on a timer, including when no previous target was open.

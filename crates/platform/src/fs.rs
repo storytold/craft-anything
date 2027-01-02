@@ -1182,6 +1182,19 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zero_length_report_still_stops_at_the_cap() {
+        let path = Path::new("/proc/self/status");
+        let (mut file, metadata) = open_regular_file(path).unwrap();
+        assert_eq!(metadata.len(), 0);
+        let err = read_open_file_capped(&mut file, path, &metadata, 32).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        let (mut file, metadata) = open_regular_file(path).unwrap();
+        let bytes = read_open_file_capped(&mut file, path, &metadata, 1024 * 1024).unwrap();
+        assert!(bytes.len() > 32);
+    }
+
     #[cfg(unix)]
     #[test]
     fn follow_links_finds_the_file_behind_a_chain_of_links() {

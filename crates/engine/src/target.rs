@@ -6,9 +6,112 @@ use sha2::{Digest as _, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Biggest file we load into memory. Bigger inputs get a clear error rather than an OOM.
+/// Default cap, and the cap when `[limits] max_target_bytes` is omitted or zero.
+/// A setting may raise or lower it. The result is the upper bound on every OS:
+/// it does not depend on available memory, and it is never unlimited.
 pub const MAX_TARGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Hard ceiling for the cap, on every OS. A setting above it is clamped to it,
+/// so no setting makes a read unbounded, including where available memory cannot be read.
+pub const MAX_TARGET_BYTES_CEILING: u64 = 16 * 1024 * 1024 * 1024;
+
+/// The limit a read enforces. `u64::MAX` is not a limit, so it is the default cap;
+/// any other value above `MAX_TARGET_BYTES_CEILING` is clamped to the ceiling.
+fn bounded_limit(limit: u64) -> u64 {
+    if limit == u64::MAX { MAX_TARGET_BYTES } else { limit.min(MAX_TARGET_BYTES_CEILING) }
+}
+
+/// The cap for one session, in bytes. `None` and `Some(0)` are [`MAX_TARGET_BYTES`].
+/// `Some(u64::MAX)` is the same: a setting cannot turn the cap off.
+/// A value above `MAX_TARGET_BYTES_CEILING` is clamped to the ceiling.
+/// The value belongs to the settings a session was given.
+pub fn effective_max_target_bytes(configured: Option<u64>) -> u64 {
+    match configured {
+        Some(n) if n > 0 => bounded_limit(n),
+        _ => MAX_TARGET_BYTES,
+    }
+}
+
+/// Bytes a reader may take. A reported length of zero is not an empty file and not
+/// permission to ignore `limit`: a virtual file that keeps producing data still stops.
+/// `u64::MAX` is not a limit, so it is the default cap; a limit above the ceiling is clamped.
+pub(crate) fn read_cap(reported: u64, limit: u64) -> u64 {
+    let limit = bounded_limit(limit);
+    if reported == 0 { limit } else { reported.min(limit) }
+}
+
+/// Whether a file of `len` bytes may be opened as a target: under `limit`, on every OS,
+/// and within `available` memory when that figure is known. A reported length of zero
+/// has not been measured, so only the read cap bounds it. Unknown memory does not drop the cap.
+pub fn admit(path: &Path, len: u64, limit: u64, available: Option<u64>) -> Result<(), ToolError> {
+    let limit = bounded_limit(limit);
+    if len > limit {
+        return Err(ToolError::new(ErrorCode::OverLimit, format!("{} is {len} bytes; the limit is {limit}", path.display()))
+            .with_remediation("Raise `max_target_bytes` under [limits] in config.toml."));
+    }
+    if len == 0 {
+        return Ok(());
+    }
+    memory_fits(path, len, available)
+}
+
+/// Memory kept free beyond what loading needs.
+const MEMORY_MARGIN: u64 = 512 * 1024 * 1024;
+
+/// Loading a file of `len` bytes holds it twice for a moment (the read buffer, then the shared
+/// copy every tool reads). Refuse, with a clear error, when this computer reports that it
+/// doesn't have that much memory available. This is extra: the size cap applies on every OS,
+/// including where available memory cannot be read.
+pub fn check_memory_for(path: &Path, len: u64) -> Result<(), ToolError> {
+    let available = std::fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(mem_available);
+    memory_fits(path, len, available)
+}
+
+fn memory_fits(path: &Path, len: u64, available: Option<u64>) -> Result<(), ToolError> {
+    let Some(available) = available else { return Ok(()) };
+    let needed = len.saturating_mul(2).saturating_add(MEMORY_MARGIN);
+    if needed <= available {
+        return Ok(());
+    }
+    let gib = |b: u64| b as f64 / (1024.0 * 1024.0 * 1024.0);
+    Err(ToolError::new(
+        ErrorCode::OverLimit,
+        format!(
+            "{} is {:.1} GiB; opening it needs about {:.1} GiB of free memory and {:.1} GiB is available",
+            path.display(),
+            gib(len),
+            gib(needed),
+            gib(available)
+        ),
+    )
+    .with_remediation(
+        "Free memory, or take out the part you need first (for a disk image: qemu-img convert -O raw, then extract one partition or its files), and open that.",
+    ))
+}
+
+/// Read a regular file that [`admit`] allows for `limit` and the memory available now.
+/// A path that is not a regular file is left to the reader, which reports that.
+pub fn read_admitted(path: &Path, limit: u64) -> Result<Vec<u8>, ToolError> {
+    let available = std::fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(mem_available);
+    read_admitted_with(path, limit, available)
+}
+
+pub(crate) fn read_admitted_with(path: &Path, limit: u64, available: Option<u64>) -> Result<Vec<u8>, ToolError> {
+    let (mut file, metadata) = craft_anything_platform::fs::open_regular_file(path)?;
+    let reported = metadata.len();
+    admit(path, reported, limit, available)?;
+    // A reported size of zero can still be a readable virtual file. The cap stays finite either way,
+    // and a known size is read only up to the length just admitted on this descriptor.
+    let cap = read_cap(reported, limit);
+    craft_anything_platform::fs::read_open_file_capped(&mut file, path, &metadata, cap)
+}
+
+/// `MemAvailable` from `/proc/meminfo`, in bytes.
+fn mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    kib.checked_mul(1024)
+}
 /// Fixed chunk size used when streaming a file through SHA-256 to avoid buffering the whole file.
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -30,12 +133,13 @@ impl TargetContext {
         Self { path: target.path.clone(), sha256: target.sha256.clone(), kind: target.kind, raw: target.raw.clone() }
     }
 
-    pub fn open(&self, clean_room: bool) -> Result<Target, ToolError> {
+    pub fn open(&self, clean_room: bool, limit: u64) -> Result<Target, ToolError> {
         if !self.path.is_absolute() || self.sha256.len() != 64 || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(ToolError::invalid("A shared target needs an absolute path and a SHA-256 hash."));
         }
         let mut target = if clean_room {
             Target {
+                limit: bounded_limit(limit),
                 id: format!("t_{}", self.sha256.get(..12).unwrap_or_default()),
                 path: self.path.clone(),
                 name: self.path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -45,7 +149,7 @@ impl TargetContext {
                 raw: self.raw.clone(),
             }
         } else {
-            let target = Target::load(&self.path)?;
+            let target = Target::load_limited(&self.path, limit)?;
             if target.sha256 != self.sha256 {
                 return Err(ToolError::invalid("The shared target changed after it was opened.")
                     .with_remediation("Reopen the target in Craft Anything, then start a new conversation."));
@@ -242,6 +346,8 @@ pub struct Target {
     pub bytes: Arc<[u8]>,
     /// For raw binaries: declared architecture and entry point.
     pub raw: Option<RawSpec>,
+    /// The size limit this target was opened with, as enforced (`bounded_limit`).
+    limit: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -253,13 +359,19 @@ pub struct RawSpec {
 }
 
 impl Target {
-    /// Load a file or directory.
+    /// Load a file or directory with the default cap ([`MAX_TARGET_BYTES`]).
     pub fn load(path: &Path) -> Result<Target, ToolError> {
+        Self::load_limited(path, effective_max_target_bytes(None))
+    }
+
+    /// Load a file or directory, refusing one bigger than `limit` or too large for free memory.
+    pub fn load_limited(path: &Path, limit: u64) -> Result<Target, ToolError> {
         let meta = std::fs::metadata(path).map_err(|e| ToolError::io(path.display(), e))?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         if meta.is_dir() {
             let digest = sha256_hex(path.to_string_lossy().as_bytes());
             return Ok(Target {
+                limit: bounded_limit(limit),
                 id: format!("t_{}", digest.get(..12).unwrap_or(&digest)),
                 path: path.to_path_buf(),
                 name,
@@ -269,23 +381,36 @@ impl Target {
                 raw: None,
             });
         }
-        let bytes = craft_anything_platform::fs::read_file_capped(path, MAX_TARGET_BYTES)?;
-        Ok(Target::from_bytes(path.to_path_buf(), name, bytes))
+        let bytes = read_admitted(path, limit)?;
+        let mut target = Target::from_bytes(path.to_path_buf(), name, bytes);
+        target.limit = bounded_limit(limit);
+        Ok(target)
     }
 
     pub fn from_bytes(path: PathBuf, name: String, bytes: Vec<u8>) -> Target {
         let sha256 = sha256_hex(&bytes);
         let kind = sniff(&bytes, &name);
-        Target { id: format!("t_{}", sha256.get(..12).unwrap_or(&sha256)), path, name, sha256, kind, bytes: Arc::from(bytes), raw: None }
+        Target {
+            id: format!("t_{}", sha256.get(..12).unwrap_or(&sha256)),
+            path,
+            name,
+            sha256,
+            kind,
+            bytes: Arc::from(bytes),
+            raw: None,
+            limit: MAX_TARGET_BYTES,
+        }
     }
 
     pub fn subject(&self) -> Subject {
         Subject { kind: self.kind.id(), sha256: Some(self.sha256.clone()), name: Some(self.name.clone()) }
     }
 
-    /// Fail if the file on disk no longer matches what we loaded.
+    /// Fail if the file on disk no longer matches what we loaded. The file is read again
+    /// under the same limit it was opened with, so a target opened under a raised limit
+    /// is compared rather than refused at the default cap.
     pub fn check_unchanged(&self) -> Result<(), ToolError> {
-        self.check_unchanged_with_cap(MAX_TARGET_BYTES)
+        self.check_unchanged_with_cap(self.limit)
     }
 
     /// Fail if the file on disk no longer matches what we loaded, refusing files larger than `cap`.
@@ -517,5 +642,170 @@ mod tests {
         let err = hash_reader_capped(&mut broken, path, u64::MAX).unwrap_err();
         assert_eq!(err.code, ErrorCode::FileError);
         assert!(err.message.contains("stream.bin"), "unexpected message: {}", err.message);
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn the_default_cap_holds_on_every_system_and_a_setting_can_move_it() {
+        assert_eq!(effective_max_target_bytes(None), MAX_TARGET_BYTES);
+        assert_eq!(effective_max_target_bytes(Some(0)), MAX_TARGET_BYTES);
+        assert_eq!(effective_max_target_bytes(Some(u64::MAX)), MAX_TARGET_BYTES);
+        assert!(effective_max_target_bytes(Some(8)) < MAX_TARGET_BYTES);
+        let raised = MAX_TARGET_BYTES + GIB;
+        assert!(effective_max_target_bytes(Some(raised)) > MAX_TARGET_BYTES);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.img");
+        let over = MAX_TARGET_BYTES + 1;
+        std::fs::File::create(&path).unwrap().set_len(over).unwrap();
+        let unset = admit(&path, over, effective_max_target_bytes(None), None).unwrap_err();
+        assert_eq!(unset.code, ErrorCode::OverLimit);
+        assert!(unset.remediation.as_deref().unwrap_or_default().contains("max_target_bytes"), "{unset:?}");
+        // Plenty of memory, and unknown memory, both still stop at the default cap.
+        assert_eq!(admit(&path, over, u64::MAX, Some(64 * GIB)).unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(admit(&path, over, u64::MAX, None).unwrap_err().code, ErrorCode::OverLimit);
+        admit(&path, over, raised, None).expect("a raised setting is the bound when memory cannot be read");
+        admit(&path, over, raised, Some(64 * GIB)).expect("a raised setting admits the file when memory allows");
+    }
+
+    #[test]
+    fn a_setting_at_the_ceiling_is_kept_and_one_above_it_is_clamped_on_every_system() {
+        let ceiling = MAX_TARGET_BYTES_CEILING;
+        assert!(effective_max_target_bytes(Some(ceiling)) == ceiling);
+        assert!(effective_max_target_bytes(Some(ceiling + 1)) <= ceiling);
+        assert!(effective_max_target_bytes(Some(ceiling - 1)) < ceiling);
+        // Just under the largest integer: the largest setting there is, and still bounded.
+        assert!(effective_max_target_bytes(Some(u64::MAX - 1)) <= ceiling);
+        // The largest integer itself still means the default, as before.
+        assert_eq!(effective_max_target_bytes(Some(u64::MAX)), MAX_TARGET_BYTES);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("disk.img");
+        // Logical size only: admission decides before anything is read.
+        std::fs::File::create(&path).unwrap().set_len(ceiling + 1).unwrap();
+        for limit in [effective_max_target_bytes(Some(ceiling)), ceiling] {
+            admit(&path, ceiling, limit, None).expect("a file at the ceiling is admitted at the ceiling");
+            let over = admit(&path, ceiling + 1, limit, None).unwrap_err();
+            assert_eq!(over.code, ErrorCode::OverLimit);
+        }
+        for setting in [ceiling + 1, u64::MAX - 1] {
+            let limit = effective_max_target_bytes(Some(setting));
+            // Unknown memory (as outside Linux) and plenty of memory both stop at the ceiling.
+            assert_eq!(admit(&path, ceiling + 1, limit, None).unwrap_err().code, ErrorCode::OverLimit);
+            assert_eq!(admit(&path, ceiling + 1, limit, Some(64 * ceiling)).unwrap_err().code, ErrorCode::OverLimit);
+        }
+        // A limit handed in directly is clamped the same way.
+        assert_eq!(admit(&path, ceiling + 1, ceiling + 1, None).unwrap_err().code, ErrorCode::OverLimit);
+        assert!(read_cap(0, ceiling + 1) <= ceiling);
+        assert!(read_cap(0, u64::MAX - 1) <= ceiling);
+        assert!(read_cap(ceiling + 1, u64::MAX - 1) <= ceiling);
+    }
+
+    #[test]
+    fn check_unchanged_uses_the_limit_the_target_was_opened_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+
+        // Raised above the default: the limit kept is the raised one.
+        let raised = Target::load_limited(&path, MAX_TARGET_BYTES + GIB).unwrap();
+        assert!(raised.limit > MAX_TARGET_BYTES);
+        raised.check_unchanged().expect("an unchanged target under a raised limit");
+
+        // Lowered below the default: a file that grew past the lowered limit is refused
+        // at that limit, where the fixed default would have read it and called it changed.
+        let tight = Target::load_limited(&path, 16).unwrap();
+        assert_eq!(tight.limit, 16);
+        tight.check_unchanged().expect("an unchanged target under a lowered limit");
+        std::fs::write(&path, b"0123456789abcdef0123").unwrap();
+        assert_eq!(tight.check_unchanged().unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(raised.check_unchanged().unwrap_err().code, ErrorCode::FileChanged);
+
+        // Above the ceiling, the kept limit is the ceiling.
+        std::fs::write(&path, b"0123456789").unwrap();
+        let huge = Target::load_limited(&path, u64::MAX - 1).unwrap();
+        assert!(huge.limit <= MAX_TARGET_BYTES_CEILING);
+        assert!(huge.limit > MAX_TARGET_BYTES);
+    }
+
+    #[test]
+    fn a_reported_length_of_zero_does_not_drop_the_cap() {
+        assert_eq!(read_cap(0, u64::MAX), MAX_TARGET_BYTES);
+        assert_eq!(read_cap(0, 0), 0, "an explicit empty budget stays empty");
+        assert_eq!(read_cap(0, 64), 64);
+        assert!(read_cap(100, 64) <= 64);
+        assert_eq!(read_cap(100, MAX_TARGET_BYTES), 100);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_virtual_file_that_reports_zero_bytes_stops_at_the_cap() {
+        let path = Path::new("/proc/self/status");
+        let meta = std::fs::metadata(path).expect("status");
+        assert_eq!(meta.len(), 0);
+        assert!(meta.is_file());
+        let err = read_admitted_with(path, 16, None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        let bytes = read_admitted_with(path, u64::MAX, None).unwrap();
+        assert!(bytes.len() > 16);
+        assert!((bytes.len() as u64) < MAX_TARGET_BYTES);
+    }
+
+    #[test]
+    fn a_file_this_computer_cannot_hold_is_refused_with_a_clear_error_not_a_crash() {
+        let e = admit(Path::new("/x/disk.qcow2"), 10 * GIB, 16 * GIB, Some(8 * GIB)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::OverLimit);
+        assert!(e.message.contains("free memory"), "{}", e.message);
+        assert!(e.remediation.as_deref().unwrap_or_default().contains("qemu-img"), "{e:?}");
+    }
+
+    #[test]
+    fn mem_available_is_read_from_proc_meminfo() {
+        let text = "MemTotal:       16000000 kB\nMemFree:  1 kB\nMemAvailable:   11534336 kB\n";
+        assert_eq!(mem_available(text), Some(11 * GIB));
+        assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn each_session_applies_its_own_limit() {
+        use crate::session::Session;
+        use crate::settings::{LimitSettings, Settings};
+        let capped = Settings { limits: LimitSettings { max_target_bytes: Some(8) }, ..Settings::default() };
+        let open = Session::new(Settings::default());
+        let tight = Session::new(capped);
+        assert_eq!(open.max_target_bytes(), MAX_TARGET_BYTES);
+        assert_eq!(tight.max_target_bytes(), 8);
+        // Building the default session does not loosen the capped one.
+        assert_eq!(tight.max_target_bytes(), 8);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.bin");
+        std::fs::write(&path, b"0123456789").unwrap();
+        assert_eq!(Target::load_limited(&path, 8).unwrap_err().code, ErrorCode::OverLimit);
+        assert_eq!(Target::load_limited(&path, 1024).unwrap().bytes.len(), 10);
+    }
+
+    #[test]
+    fn a_raised_limit_still_refuses_a_file_memory_cannot_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        // Logical size only: admission must fail before the file is read into memory.
+        std::fs::File::create(&path).unwrap().set_len(3 * GIB).unwrap();
+        let err = read_admitted_with(&path, 8 * GIB, Some(4 * GIB)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        assert!(err.message.contains("free memory"), "{}", err.message);
+        let by_cap = read_admitted_with(&path, MAX_TARGET_BYTES, Some(64 * GIB)).unwrap_err();
+        assert_eq!(by_cap.code, ErrorCode::OverLimit);
+        assert!(!by_cap.message.contains("free memory"), "{}", by_cap.message);
+        assert_eq!(read_admitted_with(&path, u64::MAX, None).unwrap_err().code, ErrorCode::OverLimit);
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, b"ok").unwrap();
+        assert_eq!(read_admitted_with(&small, MAX_TARGET_BYTES, Some(4 * GIB)).unwrap(), b"ok");
     }
 }
