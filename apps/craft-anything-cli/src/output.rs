@@ -28,7 +28,7 @@ pub fn render(v: &Value, f: Format, pretty: bool) -> String {
             _ => serde_json::to_string(v).unwrap_or_default(),
         },
         Format::Md => markdown(v),
-        Format::Text => text(v, 0),
+        Format::Text => text(v),
         Format::Csv => table(v, ','),
         Format::Tsv => table(v, '\t'),
     }
@@ -57,7 +57,7 @@ fn rows(v: &Value) -> Vec<Map<String, Value>> {
 
 fn table(v: &Value, sep: char) -> String {
     if let Some(e) = v.get("error") {
-        return text(&serde_json::json!({"error": e}), 0);
+        return text(&serde_json::json!({"error": e}));
     }
     let rows = rows(v);
     let mut columns: Vec<&String> = Vec::new();
@@ -119,26 +119,29 @@ fn markdown(v: &Value) -> String {
     format!("```json\n{}\n```\n", serde_json::to_string_pretty(v).unwrap_or_default())
 }
 
-fn text(v: &Value, depth: usize) -> String {
-    if depth == 0 {
-        if let Some(e) = v.get("error") {
-            let mut s = format!("error: {}", e["message"].as_str().unwrap_or_default());
-            if let Some(r) = e.get("remediation").and_then(Value::as_str) {
-                s.push_str(&format!("\nfix: {r}"));
-            }
-            return s;
+fn text(v: &Value) -> String {
+    if let Some(e) = v.get("error") {
+        let mut s = format!("error: {}", e["message"].as_str().unwrap_or_default());
+        if let Some(r) = e.get("remediation").and_then(Value::as_str) {
+            s.push_str(&format!("\nfix: {r}"));
         }
-        if is_evidence(v) {
-            let sum = v.get("summary").and_then(Value::as_str).unwrap_or_default();
-            return format!("{sum}\n[{}; {}]\n{}", v["id"].as_str().unwrap_or_default(), v["confidence"].as_str().unwrap_or_default(), text(&v["result"], 1));
-        }
+        return s;
     }
-    let pad = "  ".repeat(depth.saturating_sub(1));
+    if is_evidence(v) {
+        let sum = v.get("summary").and_then(Value::as_str).unwrap_or_default();
+        return format!("{sum}\n[{}; {}]\n{}", v["id"].as_str().unwrap_or_default(), v["confidence"].as_str().unwrap_or_default(), text_value(&v["result"], 0));
+    }
+    text_value(v, 0)
+}
+
+// Only the outer response can be an error or evidence envelope.
+fn text_value(v: &Value, depth: usize) -> String {
+    let pad = "  ".repeat(depth);
     match v {
         Value::Object(m) => m
             .iter()
             .map(|(k, val)| match val {
-                Value::Object(_) | Value::Array(_) => format!("{pad}{k}:\n{}", text(val, depth + 1)),
+                Value::Object(_) | Value::Array(_) => format!("{pad}{k}:\n{}", text_value(val, depth + 1)),
                 _ => format!("{pad}{k}: {}", scalar(val)),
             })
             .collect::<Vec<_>>()
@@ -146,7 +149,7 @@ fn text(v: &Value, depth: usize) -> String {
         Value::Array(a) => a
             .iter()
             .map(|val| match val {
-                Value::Object(_) | Value::Array(_) => format!("{pad}-\n{}", text(val, depth + 1)),
+                Value::Object(_) | Value::Array(_) => format!("{pad}-\n{}", text_value(val, depth + 1)),
                 _ => format!("{pad}- {}", scalar(val)),
             })
             .collect::<Vec<_>>()
@@ -182,6 +185,41 @@ mod tests {
 
     fn evidence(result: Value) -> Value {
         json!({"id": "ev_1", "operation": "op", "summary": "s", "confidence": "observed", "result": result})
+    }
+
+    #[test]
+    fn text_indents_nested_fields_but_not_root_siblings() {
+        let v = json!({"a": {"b": 1}, "c": 2});
+        assert_eq!(render(&v, Format::Text, false), "a:\n  b: 1\nc: 2");
+    }
+
+    #[test]
+    fn text_indents_objects_in_a_root_array() {
+        let v = json!([{"a": [1]}, 2]);
+        assert_eq!(render(&v, Format::Text, false), "-\n  a:\n    - 1\n- 2");
+    }
+
+    #[test]
+    fn evidence_keeps_its_header_and_the_plain_text_body() {
+        let v = json!({"a": {"b": 1}, "c": 2});
+        let body = render(&v, Format::Text, false);
+        assert_eq!(render(&evidence(v), Format::Text, false), format!("s\n[ev_1; observed]\n{body}"));
+    }
+
+    #[test]
+    fn text_treats_nested_errors_and_evidence_as_data() {
+        let v = json!({"error": {"message": "literal"}, "id": "ev_2", "operation": "read"});
+        let body = "error:\n  message: literal\nid: ev_2\noperation: read";
+        assert_eq!(render(&evidence(v.clone()), Format::Text, false), format!("s\n[ev_1; observed]\n{body}"));
+        assert_eq!(render(&json!({"data": v}), Format::Text, false), "data:\n  error:\n    message: literal\n  id: ev_2\n  operation: read");
+        let nested = json!({"id": "ev_2", "operation": "read"});
+        assert_eq!(render(&evidence(nested), Format::Text, false), "s\n[ev_1; observed]\nid: ev_2\noperation: read");
+    }
+
+    #[test]
+    fn text_keeps_the_top_level_error_and_remediation() {
+        let v = json!({"error": {"message": "bad", "remediation": "fix it"}});
+        assert_eq!(render(&v, Format::Text, false), "error: bad\nfix: fix it");
     }
 
     #[test]
