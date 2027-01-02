@@ -48,6 +48,39 @@ pub fn ensure_dir(root: &Path) -> Result<PathBuf, ToolError> {
 #[derive(Debug, Clone)]
 pub struct InboxDir(pub PathBuf);
 
+/// Ask the person (through the session's inbox) to allow one consent-gated call of tool `name`.
+/// `None` when the session has no inbox. Used by our MCP server and by a build on an API model,
+/// so both ask the same way (#1938).
+///
+/// "Always for this project" is remembered in the project (the inbox's folder is the project's,
+/// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
+/// about again (#563: it was asked every time, whatever was chosen).
+pub fn ask_consent(engine: &crate::Engine, name: &str, why: &str, cancelled: &dyn Fn() -> bool) -> Result<Option<bool>, ToolError> {
+    let Some(dir) = engine.session().ext.get::<InboxDir>() else { return Ok(None) };
+    let inbox = Inbox::new(dir.0.clone());
+    let kind = format!("tool:{name}");
+    let mut project = dir.0.parent().and_then(|root| crate::workspace::Workspace::open(root).ok());
+    if project.as_ref().is_some_and(|p| p.manifest.allowed_actions.contains(&kind)) {
+        return Ok(Some(true));
+    }
+    let title = engine.registry().get(name).map(|s| s.title).unwrap_or(name);
+    let id = inbox.post(RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone()))?;
+    let answer = inbox.try_wait(&id, Duration::from_secs(30 * 60), cancelled)?;
+    let allowed = answer.as_ref().and_then(|a| a.allow).unwrap_or(false);
+    if allowed
+        && answer.is_some_and(|a| a.always)
+        && let Some(p) = project.as_mut()
+        && let Err(error) = p.set_person(|m| {
+            if !m.allowed_actions.contains(&kind) {
+                m.allowed_actions.push(kind);
+            }
+        })
+    {
+        crate::feed::note_approval_not_saved(p, &error);
+    }
+    Ok(Some(allowed))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestKind {

@@ -5329,16 +5329,12 @@ impl Conversation for AsksConsent {
     }
 }
 
-/// #1938: a tool outside the Build tools that needs consent is refused without a card, and the
-/// builder is told that nobody was asked and where a plugin's consent is set, not "the user said no".
-#[test]
-fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
-    let d = tempfile::tempdir().unwrap();
-    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+/// A build's worker on `engine`, for the consent tests.
+fn consent_worker(ws: &Workspace, engine: Engine) -> Worker {
     let (tx, _rx) = std::sync::mpsc::channel();
-    let mut w = Worker {
+    Worker {
         wake: Default::default(),
-        engine: Arc::new(Engine::new(craft_anything_engine::testing::session())),
+        engine: Arc::new(engine),
         tx,
         stop: CancelToken::default(),
         preview: Arc::default(),
@@ -5346,7 +5342,7 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         inbox: Inbox::new(ws.inbox_dir()),
         editor: None,
         notes: Arc::default(),
-        feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
+        feed: Arc::new(Mutex::new(feed::FeedLog::open(ws))),
         keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
         kept_checks: Mutex::default(),
         long_step: Default::default(),
@@ -5357,13 +5353,49 @@ fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
         self_check: None,
         reset_progress_after_notes: false,
         taken_in_turn: Vec::new(),
-    };
+    }
+}
+
+/// #1938: with no way to ask the person, a tool outside the Build tools that needs consent is
+/// refused, and the builder is told that nobody was asked and where a plugin's consent is set.
+#[test]
+fn a_build_says_why_it_refused_a_tool_that_needs_consent() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    let mut w = consent_worker(&ws, Engine::new(craft_anything_engine::testing::session()));
     let mut builder = AsksConsent::default();
     w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
     assert_eq!(builder.allowed, ["1"], "the Build tools apply the approval policy themselves");
     let [(id, why)] = &builder.refused[..] else { panic!("{:?}", builder.refused) };
     assert_eq!(id, "2");
     assert!(why.contains("plugin_tool") && why.contains("Nobody was asked") && why.contains("`consent`"), "{why}");
+}
+
+/// #1938: a build on an API model asks the person on a card before a plugin's tool that needs
+/// consent, as a coding-agent build does, and runs it when they allow it.
+#[test]
+fn a_build_asks_the_person_before_a_plugins_tool_that_needs_consent() {
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    let mut w = consent_worker(&ws, engine);
+    let inbox = Inbox::new(ws.inbox_dir());
+    let person = std::thread::spawn(move || {
+        for _ in 0..3000 {
+            if let Some(r) = inbox.pending().into_iter().find(|r| r.kind == craft_anything_engine::inbox::RequestKind::Approval) {
+                inbox.answer(&r.id, &Answer { allow: Some(true), ..Default::default() }).unwrap();
+                return r.title;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the person was never asked");
+    });
+    let mut builder = AsksConsent::default();
+    w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    assert!(person.join().unwrap().contains("plugin_tool"), "the card names the tool");
+    assert_eq!(builder.allowed, ["1", "2"], "allowed on the card, so it runs");
+    assert!(builder.refused.is_empty(), "{:?}", builder.refused);
 }
 
 /// A later request's run, reading the project from disk, reminds only a builder that never

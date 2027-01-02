@@ -2305,13 +2305,19 @@ impl Worker {
                 match &e {
                     AgentEvent::TextDelta { text } => reply.push_str(text),
                     // Our own loop asks before tools that need consent. The Build tools are the
-                    // builder's job (they apply the approval policy themselves); nothing else runs.
-                    AgentEvent::ConsentNeeded { call_id, tool, .. } => {
+                    // builder's job (they apply the approval policy themselves); anything else,
+                    // such as a plugin's tool, asks the person on a card, as a coding-agent build
+                    // does through our MCP server (#1938).
+                    AgentEvent::ConsentNeeded { call_id, tool, explanation, .. } => {
                         if self.engine.registry().get(tool).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build) {
                             agent.answer_consent(call_id, true);
                         } else {
-                            // Nobody was asked: say so, or the model invents a reason (#1938).
-                            agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}."));
+                            match craft_anything_engine::inbox::ask_consent(&self.engine, tool, explanation, &|| self.stop.is_cancelled()) {
+                                Ok(Some(true)) => agent.answer_consent(call_id, true),
+                                Ok(Some(false)) => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_CONSENT_DECLINED}")),
+                                // Nobody was asked: say so, or the model invents a reason.
+                                _ => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}.")),
+                            }
                         }
                     }
                     // Decided on the tool's own id (its CLI and `mcp__…__` names included).
@@ -2554,9 +2560,12 @@ fn run_outcome(result: Result<Result<String, ToolError>, Box<dyn std::any::Any +
 }
 
 /// What a builder on an API model is told when it calls a tool that needs consent outside the
-/// Build tools: the build refuses those itself, without asking the person (#1938).
-pub const BUILD_REFUSES_CONSENT: &str = "Nobody was asked: a build doesn't run tools that need the person's consent, so this one didn't run. \
+/// Build tools and the person couldn't be asked (the run has no inbox, or asking failed).
+pub const BUILD_REFUSES_CONSENT: &str = "Nobody was asked: this run couldn't ask the person for consent, so this tool didn't run. \
 For a plugin's tool, the plugin's `consent` setting in the person's config.toml decides whether it needs consent";
+
+/// What a builder is told when the person was asked and said no.
+pub const BUILD_CONSENT_DECLINED: &str = "the person declined this action. Continue without it, or explain why it's needed and ask again.";
 
 /// Checks in a row that may find the build not working before the run stops and asks for a new
 /// request. Each "Try again" used to start another `max_rounds` of checks, with nothing counting
