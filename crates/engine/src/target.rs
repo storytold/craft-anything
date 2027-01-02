@@ -145,13 +145,11 @@ pub fn looks_like_text(bytes: &[u8]) -> bool {
         return false;
     }
     let cut_at_end = bytes.len() > SNIFF;
-    let mut chunks = head.utf8_chunks().peekable();
-    while let Some(chunk) = chunks.next() {
-        // The window may end inside a character; only that last sequence may be incomplete.
-        let last = chunks.peek().is_none();
-        if !chunk.invalid().is_empty() && !(last && cut_at_end && chunk.invalid().len() < 4) {
-            return false;
-        }
+    // A genuinely incomplete UTF-8 sequence is allowed only at a truncated window edge.
+    if let Err(error) = std::str::from_utf8(head)
+        && !(cut_at_end && error.error_len().is_none())
+    {
+        return false;
     }
     let control = head.iter().filter(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b)).count();
     control.saturating_mul(100) <= head.len()
@@ -357,6 +355,36 @@ fn hash_file_capped(path: &Path, cap: u64) -> Result<String, ToolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_sniff_distinguishes_invalid_bytes_from_a_split_character() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (&[0xff], &[b'x'], false),
+            (&[0x80], &[b'x'], false),
+            (&[0xc0], &[b'x'], false),
+            (&[0xf5], &[b'x'], false),
+            (&[0xe0, 0x80], &[0x80], false),
+            (&[0xed, 0xa0], &[0x80], false),
+            (&[0xf4, 0x90], &[0x80, 0x80], false),
+            (&[0xe2, b'x'], &[b'x'], false),
+            (&[0xc3], &[0xa9], true),
+            (&[0xe2], &[0x82, 0xac], true),
+            (&[0xe2, 0x82], &[0xac], true),
+            (&[0xf0], &[0x9f, 0x98, 0x80], true),
+            (&[0xf0, 0x9f], &[0x98, 0x80], true),
+            (&[0xf0, 0x9f, 0x98], &[0x80], true),
+            // The input itself ends in an unfinished sequence, rather than the sniff window.
+            (&[0xe2, 0x82], &[], false),
+            // An invalid byte past the sniff window is deliberately not inspected.
+            (&[b'a'], &[0xff], true),
+        ];
+        for (tail, beyond, expected) in cases {
+            let mut bytes = vec![b'a'; 8 * 1024 - tail.len()];
+            bytes.extend_from_slice(tail);
+            bytes.extend_from_slice(beyond);
+            assert_eq!(looks_like_text(&bytes), *expected, "tail={tail:02x?}, beyond={beyond:02x?}");
+        }
+    }
 
     #[test]
     fn sniffs_common_magics() {
