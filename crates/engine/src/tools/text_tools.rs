@@ -153,18 +153,33 @@ fn page<'a>(lines: impl Iterator<Item = &'a str>, start: usize, limit: usize) ->
         if out.lines >= limit {
             break;
         }
-        if out.lines > 0 && out.text.len().saturating_add(line.len()) > PAGE_BYTES {
+        // A line occupies its text plus the newline we append after it, so reserve one byte for
+        // that newline when working out the room left in the page.
+        let room = PAGE_BYTES.saturating_sub(out.text.len()).saturating_sub(1);
+        if out.lines > 0 && line.len() > room {
+            // This line would push the page past its limit once its newline is counted, so defer
+            // it (and the rest): the next offset already points at it, so nothing is lost.
             out.full = true;
             break;
         }
-        // A line longer than a page comes cut to one, so reading always moves on.
-        let part = line.get(..line.floor_char_boundary(PAGE_BYTES)).unwrap_or(line);
-        if part.len() < line.len() {
-            out.cut.push(i.saturating_add(1));
+        // Only the first line of a page may be longer than the page itself; cut it at a valid
+        // UTF-8 boundary to the room left, so reading always moves on.
+        if out.lines == 0 {
+            let part = line.get(..line.floor_char_boundary(room)).unwrap_or(line);
+            if part.len() < line.len() {
+                out.cut.push(i.saturating_add(1));
+            }
+            out.text.push_str(part);
+        } else {
+            out.text.push_str(line);
         }
-        out.text.push_str(part);
         out.text.push('\n');
         out.lines = out.lines.saturating_add(1);
+        // A first line that filled the whole page leaves no room for any more.
+        if out.text.len() >= PAGE_BYTES {
+            out.full = true;
+            break;
+        }
     }
     out
 }
@@ -361,6 +376,29 @@ mod tests {
         assert_eq!(v["result"]["lines"], 1);
         assert_eq!(v["result"]["text"].as_str().unwrap().len(), PAGE_BYTES);
         assert_eq!(v["coverage"]["next_offset"], 1);
+    }
+
+    #[test]
+    fn a_page_never_spills_its_limit_counting_newlines() {
+        let e = engine();
+        // A line of exactly PAGE_BYTES ASCII bytes: its appended newline is part of the page, so
+        // the line is cut and the page lands exactly on the limit (previously it spilled to
+        // PAGE_BYTES + 1).
+        let v = call(&e, "core_text_read", json!({"path": temp_file("exact.txt", b"x".repeat(PAGE_BYTES).as_slice())}));
+        assert_eq!(v["result"]["lines"], 1);
+        assert_eq!(v["result"]["cut_lines"], json!([1]));
+        assert_eq!(v["result"]["text"].as_str().unwrap().len(), PAGE_BYTES);
+        assert!(v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "page_size"));
+
+        // A subsequent line whose text exactly fills the remaining budget must be deferred, not
+        // retained: its appended newline would otherwise push the page one byte past the limit.
+        let lead = "a".repeat(PAGE_BYTES - 3);   // + newline = PAGE_BYTES - 2 used
+        let filler = "b".repeat(2);              // would bring the text exactly to PAGE_BYTES
+        let v = call(&e, "core_text_read", json!({"path": temp_file("fill.txt", format!("{lead}\n{filler}\n").as_bytes())}));
+        assert_eq!(v["result"]["lines"], 1);
+        assert_eq!(v["result"]["text"].as_str().unwrap().len(), PAGE_BYTES - 2);
+        assert_eq!(v["coverage"]["next_offset"], 1);
+        assert!(v["limitations"].as_array().unwrap().iter().any(|l| l["code"] == "page_size"));
     }
 
     #[test]
