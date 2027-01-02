@@ -107,6 +107,7 @@ fn setup_plan_apply_doctor_and_uninstall_work_with_inline_mcp_servers() {
         all_detected: false,
         command: clients::mcp_command(bin.display().to_string(), &home),
         include_skill: false,
+        session_server: Vec::new(),
     };
     let p = plan(&host, &req).unwrap();
     assert!(!p.blocked, "{p:?}");

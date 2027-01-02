@@ -655,6 +655,17 @@ pub fn ai(io: &mut Io<'_>, cli: &Cli, c: &AiCommand, f: Format) -> i32 {
     }
 }
 
+/// The decision for the Hermes profile that `setup --client hermes` edits (#2840), from
+/// `context`'s saved AI configuration.
+pub fn hermes_profile(context: &crate::Context) -> craft_anything_setup::HermesProfile {
+    let settings = match &context.config_dir {
+        Some(dir) => craft_anything_engine::Settings::load_from(&dir.join("config.toml")),
+        None => craft_anything_engine::Settings::load(),
+    };
+    let ais = <craft_anything_ai::AiConfig as craft_anything_engine::hermes_ais::HermesAiReader>::local_hermes_ais(&settings.ai);
+    craft_anything_setup::hermes_profile(&context.host(), &ais)
+}
+
 /// What a successful reachability probe showed, worded for what it actually checked (the same split
 /// as the probe in `craft_anything_ai`): a coding agent on this computer is only looked up, one behind
 /// SSH only has its host reached, and any other service really answered.

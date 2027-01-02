@@ -177,6 +177,7 @@ fn next_line_flow_blocks_and_child_indent_flow_tokens_are_refused() {
         all_detected: false,
         command: clients::mcp_command(cli.display().to_string(), dir.path()),
         include_skill: false,
+        session_server: Vec::new(),
     };
     let p = plan(&host, &req).unwrap();
     assert!(p.blocked, "{:?}", p.actions);
@@ -253,7 +254,7 @@ fn hermes_setup_works_with_spaced_braces_and_refuses_multiline_flow_entry() {
     std::fs::write(&cli, "").unwrap();
     let cmd = clients::mcp_command(cli.display().to_string(), dir.path());
 
-    let req = PlanRequest { clients: vec!["hermes".into()], all_detected: false, command: cmd, include_skill: false };
+    let req = PlanRequest { clients: vec!["hermes".into()], all_detected: false, command: cmd, include_skill: false, session_server: Vec::new() };
     let p = plan(&host, &req).unwrap();
     assert!(!p.blocked, "{:?}", p.actions);
     assert_eq!(apply(&p).status, "configured");
