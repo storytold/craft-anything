@@ -5,7 +5,10 @@
 
     wix build craft-anything.wxs -arch x64 -ext WixToolset.UI.wixext -ext WixToolset.Util.wixext
       -culture en-US -loc craft-anything.en-us.wxl -d Version=1.2.3 -d DisplayVersion=1.2.3-rc.1
-      -d BinDir=... -d IconPath=... -d BannerBmp=... -d DialogBmp=... -d HasCli=1 -o out.msi
+      -d BinDir=... -d IconPath=... -d BannerBmp=... -d DialogBmp=... -d HasCli=1
+      -d DocsDir=... -o out.msi
+
+  DocsDir holds NOTICE and the licence texts; package.ps1 collects them.
 
   Per-machine install with a setup wizard that names the version: Welcome, install folder
   (Program Files\Craft Anything by default, remembered for upgrades), Ready, a progress page, and a
@@ -58,6 +61,7 @@
 
     <Feature Id="Main" Title="Craft Anything" Level="1">
       <ComponentGroupRef Id="CraftAnythingFiles" />
+      <ComponentGroupRef Id="CraftAnythingDocs" />
     </Feature>
 
     <!-- The setup wizard: WixUI_InstallDir without its licence page (the code is MIT OR
@@ -87,6 +91,10 @@
   </Package>
 
   <Fragment>
+    <!-- README, the licences and the embedded fonts' licences, as in the portable zip (package.ps1). -->
+    <ComponentGroup Id="CraftAnythingDocs" Directory="INSTALLFOLDER">
+      <Files Include="$(var.DocsDir)\**" />
+    </ComponentGroup>
     <ComponentGroup Id="CraftAnythingFiles" Directory="INSTALLFOLDER">
       <Component Id="CraftAnythingApp" Guid="60FCAC4D-3674-43B5-824E-D73D95F95627">
         <File Id="CraftAnythingExe" Source="$(var.BinDir)\craft-anything.exe" KeyPath="yes">

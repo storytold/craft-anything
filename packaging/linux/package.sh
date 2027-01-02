@@ -251,7 +251,6 @@ fi
 if has appimage; then
   APPDIR="$WORK/Craft Anything.AppDir"
   cp -R "$STAGE" "$APPDIR"
-  mv "$APPDIR/usr/share/doc" "$WORK/doc-unused"
   if [[ "$IS_NIGHTLY" = 1 ]]; then
     APPIMAGE_ID="$APP_ID.nightly-v1"
     cat >"$APPDIR/AppRun" <<'APPRUN'

@@ -124,9 +124,9 @@ cp "$WORK/bin/craft-anything" "$APP/Contents/MacOS/craft-anything"
 # next to its own executable (`self_cli_path`). Without it every Claude Code build fails (#91).
 if [[ "$HAS_CLI" = 1 ]]; then cp "$WORK/bin/craft-anything-cli" "$APP/Contents/MacOS/craft-anything-cli"; fi
 cp "$ICNS" "$APP/Contents/Resources/craft-anything.icns"
-# Licences of the embedded fonts (assets/fonts, OFL-1.1).
+# The licences and README, as in the CLI zip, with those of the embedded fonts (assets/fonts, OFL-1.1).
 mkdir -p "$APP/Contents/Resources/Licenses"
-copy_font_licences "$APP/Contents/Resources/Licenses"
+copy_docs "$APP/Contents/Resources/Licenses"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHORT_VERSION@/$SHORT_VERSION/g" \
   -e "s/@BUILD_SHA@/${CRAFT_ANYTHING_BUILD_SHA:-unknown}/g" \
   "$HERE/Info.plist.in" >"$APP/Contents/Info.plist"
