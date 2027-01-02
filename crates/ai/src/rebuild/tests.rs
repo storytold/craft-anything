@@ -3934,6 +3934,168 @@ fn a_saved_asset_key_gets_an_api_builders_tool_past_the_key_check() {
     assert!(worker.assets, "the brief and the tools go by the same read");
 }
 
+/// A failed app-side attach keeps the app's previous session while the build continues on its
+/// own verified project.
+#[test]
+fn a_failed_desktop_attach_leaves_the_app_and_continues_the_build() {
+    use craft_anything_engine::project::{Project, Purpose};
+    use craft_anything_engine::target::Target;
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+    let existing = Project::create(&dir.path().join("existing.cany"), "Existing", Purpose::Education).unwrap();
+    app.session().open_project(existing.clone()).unwrap();
+    let target = Target::from_bytes(dir.path().join("tool.bin"), "tool.bin".into(), b"\x7fELF\x02\x01".to_vec());
+    let target_id = app.session().add_target(target);
+    let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+    let investigation = ws.investigation_dir();
+    worker.attach_with(&ws, move || std::fs::rename(investigation.join("project.toml"), investigation.join("project.toml.bak")).unwrap()).unwrap();
+    {
+        let session = app.session();
+        assert_eq!(session.project.as_ref().map(|project| project.root.clone()), Some(existing.root.clone()), "the app keeps its previous project");
+        assert!(session.target(&target_id).is_some(), "the app keeps its previous target");
+    }
+    let run = worker.engine.session();
+    assert_eq!(run.project_root(), Some(ws.investigation_dir()), "the build keeps its verified investigation");
+    assert!(run.ext.get::<InboxDir>().is_some(), "the build installs its inbox");
+}
+
+/// A refused or failed desktop view update still drops a saved tool removal from the app's open
+/// copy of the project, so neither desktop calls nor the run's follow keep the stale grant.
+#[test]
+fn a_yielded_or_failed_desktop_attach_withdraws_stale_tool_permission() {
+    use craft_anything_engine::project::{Project, Purpose};
+    use craft_anything_engine::target::Target;
+
+    for metadata_error in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+        let investigation = ws.investigation_dir();
+        let mut project = Project::create(&investigation, "B", Purpose::default()).unwrap();
+        project.meta.allowed_tools.push("project_play".into());
+        project.save_meta().unwrap();
+        let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+        app.session().open_project(project).unwrap();
+        let mut removed = Project::open(&investigation).unwrap();
+        removed.meta.allowed_tools.clear();
+        removed.save_meta().unwrap();
+        let mut worker = check_worker(&ws, false);
+        worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+        let hook_dir = investigation.clone();
+        let desktop = app.clone();
+        let target = Target::from_bytes(dir.path().join("tool.bin"), "tool.bin".into(), b"\x7fELF\x02\x01".to_vec());
+        worker
+            .attach_with(&ws, move || {
+                if metadata_error {
+                    std::fs::rename(hook_dir.join("project.toml"), hook_dir.join("project.toml.bak")).unwrap();
+                } else {
+                    desktop.session().add_target(target);
+                }
+            })
+            .unwrap();
+        let app_session = app.session();
+        assert_eq!(app_session.project_root(), Some(ws.investigation_dir()));
+        assert!(
+            app_session.project.as_ref().unwrap().meta.allowed_tools.is_empty(),
+            "the desktop's open copy drops the saved removal even when its view update is refused or fails"
+        );
+        drop(app_session);
+        let run_session = worker.engine.session();
+        assert!(run_session.project.as_ref().unwrap().meta.allowed_tools.is_empty(), "the run keeps the saved removal");
+        drop(run_session);
+        assert_eq!(
+            app.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+            ErrorCode::ConsentRequired,
+            "desktop calls no longer honor the removed grant"
+        );
+        assert_eq!(
+            worker.engine.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+            ErrorCode::ConsentRequired,
+            "following the desktop no longer re-grants the removed permission to the run"
+        );
+    }
+}
+
+/// When metadata becomes unreadable, the fallback keeps a desktop-side permission removal
+/// instead of restoring the run's older grant, and follow does not bring it back.
+#[test]
+fn a_failed_desktop_attach_keeps_a_desktop_permission_removal_over_the_older_run_copy() {
+    use craft_anything_engine::project::{Project, Purpose};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+    let investigation = ws.investigation_dir();
+    let mut project = Project::create(&investigation, "B", Purpose::default()).unwrap();
+    project.meta.allowed_tools.push("project_play".into());
+    project.save_meta().unwrap();
+    let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+    app.session().open_project(project).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+    let hook_dir = investigation.clone();
+    let desktop = app.clone();
+    worker
+        .attach_with(&ws, move || {
+            desktop.session().project_mut().unwrap().meta.allowed_tools.clear();
+            std::fs::rename(hook_dir.join("project.toml"), hook_dir.join("project.toml.bak")).unwrap();
+        })
+        .unwrap();
+    let app_session = app.session();
+    assert_eq!(app_session.project_root(), Some(ws.investigation_dir()));
+    assert!(
+        app_session.project.as_ref().unwrap().meta.allowed_tools.is_empty(),
+        "the fallback must not restore the run's older grant after the desktop removed it"
+    );
+    drop(app_session);
+    assert_eq!(
+        app.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+        ErrorCode::ConsentRequired,
+        "desktop calls no longer honor a stale grant restored by the fallback"
+    );
+    assert_eq!(
+        worker.engine.call("project_play", json!({}), CallOptions::new(Caller::Cli)).unwrap_err().code,
+        ErrorCode::ConsentRequired,
+        "follow synchronization does not restore the removed grant to the run"
+    );
+}
+
+/// A desktop action after the build's own project read yields the app session instead of
+/// overwriting the desktop's newer target.
+#[test]
+fn a_build_attach_yields_to_a_desktop_target_replacement_after_the_run_open() {
+    use craft_anything_engine::project::{Project, Purpose};
+    use craft_anything_engine::target::{RawSpec, Target, TargetKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::shared(craft_anything_engine::Session::isolated(&dir.path().join("cfg")), Vec::new());
+    let existing = Project::create(&dir.path().join("existing.cany"), "Existing", Purpose::Education).unwrap();
+    app.session().open_project(existing.clone()).unwrap();
+    let mut target = Target::from_bytes(dir.path().join("raw.bin"), "raw.bin".into(), vec![0x90, 0x90, 0xC3]);
+    target.kind = TargetKind::RawBinary;
+    target.raw = Some(RawSpec { architecture: "x86_64".into(), entry_point: 0x1000 });
+    let target_id = app.session().add_target(target);
+    let mut replacement = app.session().target(&target_id).unwrap().target.clone();
+    replacement.raw = Some(RawSpec { architecture: "arm64".into(), entry_point: 0x1000 });
+    let ws = Workspace::create(&dir.path().join("build"), "B", "Build an app", TargetRef::None).unwrap();
+    let mut worker = check_worker(&ws, false);
+    worker.engine = app.for_a_run(craft_anything_engine::testing::session);
+    let desktop = app.clone();
+    worker
+        .attach_with(&ws, move || {
+            desktop.session().add_target(replacement);
+        })
+        .unwrap();
+    let session = app.session();
+    assert_eq!(session.project_root(), Some(existing.root), "the app keeps its previous project");
+    assert_eq!(
+        session.target(&target_id).unwrap().target.raw.as_ref().map(|raw| raw.architecture.as_str()),
+        Some("arm64"),
+        "the app keeps its replacement target"
+    );
+}
+
 /// A build attaches its investigation to the app's engine, so it is a project switch like any
 /// other: the target the person had open closes before the build's tools can record into the
 /// build's project. The app shows the project screen; going back to the target asks them to open
@@ -5111,6 +5273,34 @@ fn a_check_the_builder_stopped_waiting_for_does_not_end_the_build() {
     assert!(ran, "it is checked again");
 }
 
+/// Repeated concurrent session changes can overtake more optimistic turn-end reads than the
+/// first retry bound; the refresh keeps retrying outside the lock until it publishes.
+#[test]
+fn a_contended_turn_end_refresh_retries_until_it_publishes() {
+    use craft_anything_engine::project::Project;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved while refresh was contended", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let contender = engine.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    let outcome = refresh_investigation_with(&engine, &ws, move || {
+        if hook_calls.fetch_add(1, Ordering::SeqCst) < 8 {
+            let _ = contender.session().project_mut();
+        }
+    });
+    assert_eq!(outcome, InvestigationRefresh::Published);
+    assert_eq!(calls.load(Ordering::SeqCst), 9, "the refresh retries past the first eight refusals");
+    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown), "the turn-end refresh publishes before returning");
+}
+
 /// #1734 review: a tool finished while another held the session, so the investigation view waited
 /// for a free moment; a stopped check then ended the turn early. The view still gets what the
 /// finished tool wrote.
@@ -5164,6 +5354,404 @@ fn a_turn_ended_by_a_stopped_check_still_refreshes_the_investigation() {
     holder.join().unwrap();
     assert_eq!(err.code, ErrorCode::Cancelled, "the run still stops");
     assert_eq!(w.engine.session().unknowns().count(), 1, "the view has what the finished tool wrote");
+}
+
+/// A tracked same-project change can invalidate the leaving refresh's prepared snapshot after
+/// its read. The leaving refresh prepares again outside the lock and publishes before its
+/// deadline instead of holding the session for another read.
+#[test]
+fn a_leaving_refresh_refused_by_a_concurrent_change_prepares_again_outside_the_lock() {
+    use craft_anything_engine::project::Project;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved as the turn left", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let contender = engine.clone();
+    let mut pending = None;
+    let invalidated = AtomicBool::new(false);
+    refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now() + Duration::from_secs(5), move || {
+        if !invalidated.swap(true, Ordering::SeqCst) {
+            let _ = contender.session().project_mut();
+        }
+    });
+    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A note-relay error that ends the turn still publishes the finished tool's saved finding
+/// before returning, even when a busy session postponed the optimistic refresh.
+#[test]
+fn a_note_relay_error_still_publishes_the_leaving_refresh() {
+    use craft_anything_engine::project::Project;
+    use craft_anything_evidence::{Severity, Unknown};
+    use std::sync::mpsc;
+
+    struct ReleasingFailure {
+        release: mpsc::Sender<()>,
+        released: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TargetKind for ReleasingFailure {
+        fn id(&self) -> &'static str {
+            "releasing-failure"
+        }
+        fn words(&self) -> KindWords {
+            KindWords { button: "Open", icon: "play", ready: "Ready", change_hint: "Ask for a change" }
+        }
+        fn detect(&self, _: &DetectCx) -> Option<u32> {
+            None
+        }
+        fn default_stack(&self, _: &DetectCx) -> &'static str {
+            "Rust"
+        }
+        fn goal(&self) -> &'static str {
+            "a build"
+        }
+        fn checks(&self, _: &Workspace) -> Vec<Box<dyn Check>> {
+            Vec::new()
+        }
+        fn record_requests(&self, _: &mut Workspace, requests: &[&str]) -> Result<(), ToolError> {
+            assert!(!requests.is_empty());
+            self.release.send(()).unwrap();
+            self.released.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            Err(ToolError::new(ErrorCode::FileError, "couldn't save the note language"))
+        }
+    }
+    struct FinishesOnce {
+        done: bool,
+    }
+    impl Conversation for FinishesOnce {
+        fn send(&mut self, _: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            if self.done {
+                return Vec::new();
+            }
+            self.done = true;
+            vec![AgentEvent::ToolFinished { call_id: "1".into(), tool: "build_file_write".into(), ok: true, summary: String::new(), evidence_id: None }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            !self.done
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Site", "Build it", TargetRef::None).unwrap();
+    let desktop = Engine::shared(craft_anything_engine::Session::isolated(&d.path().join("cfg")), Vec::new());
+    let mut w = check_worker(&ws, false);
+    w.engine = desktop.for_a_run(craft_anything_engine::testing::session);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = Unknown::new("Saved by the finished tool", "storage", Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (released_tx, released_rx) = mpsc::channel();
+    let engine = desktop.clone();
+    let holder = std::thread::spawn(move || {
+        let _held = engine.session();
+        locked_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(_held);
+        released_tx.send(()).unwrap();
+    });
+    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    w.self_check = Some((Arc::new(ReleasingFailure { release: release_tx, released: Mutex::new(released_rx) }), 90.0));
+    let inbox = notes::notes_dir(&ws.inbox_dir());
+    let text = "Translate the site into German";
+    w.notes.lock().unwrap().push(Note {
+        id: 71,
+        text: text.into(),
+        shown: text.into(),
+        pictures: Vec::new(),
+        questions: Vec::new(),
+        added: std::time::SystemTime::now(),
+    });
+    notes::hand_over(&inbox, 71, text, None).unwrap();
+    assert_eq!(notes::claim(&inbox), [text]);
+    let error = w.converse_turn(&mut ws, &mut FinishesOnce { done: false }, "Carry on", false, false).unwrap_err();
+    holder.join().unwrap();
+    assert_eq!(error.code, ErrorCode::FileError);
+    assert_eq!(
+        desktop.session().unknown(&unknown.id),
+        Some(&unknown),
+        "the leaving refresh published the finished tool's finding to the desktop before the note error ended the turn"
+    );
+}
+
+/// A leaving refresh past its deadline leaves the finished tool's finding on disk for the next
+/// refresh instead of reading the project under the session lock.
+#[test]
+fn a_leaving_refresh_past_its_deadline_leaves_findings_for_later() {
+    use craft_anything_engine::project::Project;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved after the leaving deadline", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let mut pending = None;
+    refresh_before_leaving_with(&engine, &ws, &mut pending, Instant::now(), || {});
+    assert!(w.engine.session().unknown(&unknown.id).is_none(), "a leaving refresh past its deadline leaves the finding on disk");
+    let mut pending = None;
+    assert_eq!(refresh_investigation(&engine, &ws, &mut pending, &CancelToken::default()), InvestigationRefresh::Published);
+    assert_eq!(w.engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A contended normal turn-end refresh stops at its deadline or when the build is cancelled,
+/// instead of holding up turn completion indefinitely.
+#[test]
+fn a_contended_turn_end_refresh_honors_its_deadline_and_cancellation() {
+    use craft_anything_engine::project::Project;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved while refresh was contended", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    let contender = engine.clone();
+    let started = Instant::now();
+    let mut pending = None;
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now() + Duration::from_millis(35), None, move || {
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        let _ = contender.session().project_mut();
+    });
+    assert_eq!(outcome, InvestigationRefresh::Deferred);
+    assert!(started.elapsed() < Duration::from_secs(1), "the turn-end refresh waited past its deadline");
+    assert!(w.engine.session().unknown(&unknown.id).is_none());
+
+    let stop = CancelToken::default();
+    let stop_hook = stop.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = calls.clone();
+    let contender = engine.clone();
+    let started = Instant::now();
+    let mut pending = None;
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now() + Duration::from_secs(30), Some(&stop), move || {
+        if hook_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            stop_hook.cancel();
+        }
+        let _ = contender.session().project_mut();
+    });
+    assert_eq!(outcome, InvestigationRefresh::Deferred);
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "the refresh stops after cancellation");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(w.engine.session().unknown(&unknown.id).is_none());
+}
+
+/// A snapshot prepared before the turn ended still applies after its deadline when the session
+/// is free, instead of being dropped because the clock passed.
+#[test]
+fn a_pending_turn_end_refresh_is_applied_after_its_deadline() {
+    use craft_anything_engine::project::Project;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved before turn end", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let seed = Box::new(engine.session().project_refresh_seed(&ws.investigation_dir()));
+    let prepared = PreparedProjectRefresh::read(project, &seed).unwrap();
+    let mut pending = Some(PendingRefresh { engine: engine.clone(), seed, prepared });
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now(), None, || {});
+    assert_eq!(outcome, InvestigationRefresh::Published);
+    assert!(pending.is_none());
+    assert_eq!(engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A busy session retains the turn-end snapshot and the deferred finisher publishes it once the
+/// session is free, without reading the project again.
+#[test]
+fn a_busy_turn_end_refresh_hands_off_its_pending_snapshot() {
+    use craft_anything_engine::project::Project;
+    use std::sync::mpsc;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved before turn end", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let seed = Box::new(engine.session().project_refresh_seed(&ws.investigation_dir()));
+    let prepared = PreparedProjectRefresh::read(project, &seed).unwrap();
+
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_engine = engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _session = holder_engine.session();
+        held_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let mut pending = Some(PendingRefresh { engine: engine.clone(), seed, prepared });
+    let outcome = refresh_investigation_until(&engine, &ws, &mut pending, Instant::now() + Duration::from_millis(35), None, || {});
+    assert_eq!(outcome, InvestigationRefresh::Deferred);
+    assert!(pending.is_some(), "the prepared snapshot stays pending while the session is busy");
+
+    let handle = defer_investigation_refresh_until(&engine, ws.investigation_dir(), pending.take(), Wake::default(), Instant::now() + Duration::from_secs(5))
+        .expect("the deferred refresh starts");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    handle.join().unwrap();
+    assert_eq!(engine.session().unknown(&unknown.id), Some(&unknown));
+}
+
+/// A deferred turn-end refresh that runs past its bound stops while the session stays busy and
+/// leaves the saved findings on disk.
+#[test]
+fn a_deferred_turn_end_refresh_stops_at_its_deadline_while_busy() {
+    use craft_anything_engine::project::Project;
+    use std::sync::mpsc;
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved while deferred", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_engine = engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _session = holder_engine.session();
+        held_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let started = Instant::now();
+    let handle = defer_investigation_refresh_until(&engine, ws.investigation_dir(), None, Wake::default(), Instant::now() + Duration::from_millis(35))
+        .expect("the deferred refresh starts");
+    handle.join().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1), "the deferred refresh waited past its deadline");
+    assert!(engine.try_session().is_none(), "the session is still held");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(engine.session().unknown(&unknown.id).is_none());
+}
+
+/// A deferred refresh never publishes to a project that replaced the one it was started for.
+#[test]
+fn a_deferred_turn_end_refresh_leaves_a_successor_project_alone() {
+    use craft_anything_engine::project::{Project, Purpose};
+
+    let d = tempfile::tempdir().unwrap();
+    let first = Project::create(&d.path().join("first.cany"), "First", Purpose::default()).unwrap();
+    let second = Project::create(&d.path().join("second.cany"), "Second", Purpose::default()).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::Session::isolated(d.path())));
+    engine.open_project(first.clone()).unwrap();
+    engine.open_project(second.clone()).unwrap();
+    let handle = defer_investigation_refresh_until(&engine, first.root.clone(), None, Wake::default(), Instant::now() + Duration::from_secs(5))
+        .expect("the deferred refresh starts");
+    handle.join().unwrap();
+    assert_eq!(engine.session().project_root(), Some(second.root));
+}
+
+/// A TurnDone with the session busy returns promptly and hands the refresh to the deferred
+/// finisher, which publishes once the holder releases the app session.
+#[test]
+fn a_turn_done_publishes_a_deferred_refresh_after_a_busy_session_clears() {
+    use craft_anything_engine::project::Project;
+    use std::sync::mpsc;
+
+    struct EndsTurn;
+    impl Conversation for EndsTurn {
+        fn send(&mut self, _: &str) {}
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            vec![AgentEvent::TurnDone {
+                backend: "test".into(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tokens_unknown: false,
+                cost_usd: None,
+                cost_is_estimate: false,
+            }]
+        }
+        fn answer_consent(&mut self, _: &str, _: bool) {}
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            false
+        }
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let mut w = check_worker(&ws, false);
+    w.attach(&ws).unwrap();
+    let project = Project::open(&ws.investigation_dir()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Saved by the last turn", "storage", craft_anything_evidence::Severity::Medium);
+    project.store_unknown(&unknown).unwrap();
+    let engine = w.engine.clone();
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_engine = engine.clone();
+    let holder = std::thread::spawn(move || {
+        let _session = holder_engine.session();
+        held_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let started = Instant::now();
+    w.converse_turn(&mut ws, &mut EndsTurn, "Carry on", false, false).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5), "TurnDone waited past its bounded refresh");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && engine.try_session().is_none_or(|session| session.unknown(&unknown.id).is_none()) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(engine.session().unknown(&unknown.id), Some(&unknown), "the deferred refresh updated the desktop");
+}
+
+/// A prepared refresh for one engine's session is not swapped into a different shown engine
+/// whose session happens to have the same root and refresh version.
+#[test]
+fn a_pending_refresh_is_not_applied_to_a_different_shown_engine() {
+    use craft_anything_engine::project::{Project, Purpose};
+
+    let d = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::None).unwrap();
+    let project = Project::create(&ws.investigation_dir(), "Arena", Purpose::default()).unwrap();
+    let engine_a = Arc::new(Engine::new(craft_anything_engine::Session::isolated(&d.path().join("a"))));
+    let engine_b = Arc::new(Engine::new(craft_anything_engine::Session::isolated(&d.path().join("b"))));
+    engine_a.open_project(project.clone()).unwrap();
+    engine_b.open_project(project.clone()).unwrap();
+    let unknown = craft_anything_evidence::Unknown::new("Only in the other engine's prepared snapshot", "storage", craft_anything_evidence::Severity::Medium);
+    let latest = Project::open(&ws.investigation_dir()).unwrap();
+    latest.store_unknown(&unknown).unwrap();
+    let seed = Box::new(engine_b.session().project_refresh_seed(&ws.investigation_dir()));
+    let prepared = PreparedProjectRefresh::read(project, &seed).unwrap();
+    std::fs::remove_dir_all(ws.investigation_dir().join("unknowns")).unwrap();
+    let mut pending = Some(PendingRefresh { engine: engine_b.clone(), seed, prepared });
+    refresh_before_leaving_with(&engine_a, &ws, &mut pending, Instant::now() + Duration::from_secs(5), || {});
+    assert!(pending.is_none());
+    assert!(engine_a.session().unknown(&unknown.id).is_none(), "engine A must use its own read, not engine B's prepared snapshot");
+    assert!(engine_b.session().unknown(&unknown.id).is_none(), "engine B's prepared snapshot was never applied either");
 }
 
 /// #1746 review: a stop isn't held up by a tool that keeps the session for longer, as a decompile
