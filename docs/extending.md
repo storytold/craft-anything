@@ -106,6 +106,45 @@ Code that defines tools at run time itself (a WASM host, a proxy for another pro
 `registry::RuntimeTool` with `Engine::shared_with`: owned names, a JSON schema, and a function that
 serves its tools, telling them apart by `ctx.tool`.
 
+## Companion programs: following builds from outside
+
+A program that runs beside Craft Anything (a phone notifier, a status light, a home dashboard) needs
+no plugin and no code here: `craft-anything-cli` answers in JSON, and the program never has to read
+or write a project's own files. Pass parameters with `--json '{…}'`; an answer is `{"result": …}` with
+exit code 0, or `{"error": {"message": …}}` with exit code 1.
+
+A usage error is not an answer. A malformed `--json`, an unknown tool or an unknown option writes
+`error: <message>` to stderr only, exits with code 2, and puts nothing on stdout. So read stdout as
+JSON only when the exit code is 0 or 1, and show the stderr line when it is 2.
+
+| To | Call |
+|---|---|
+| See every project and whether something is waiting | `project-list` |
+| Read what is new in one project | `project-show` with `project`, `offset` and `limit` (its `conversation` has `total` and `offset`) |
+| Read what the builder asks | `questions` in `project-show`: `id`, `kind` (`question` or `approval`), `title`, `detail`, `choices`, `allow_text`, `action` |
+| Answer a question | `project-inbox-answer` with `project`, `id`, and `choice` or `text` |
+| See or set whether the builder asks at all | `project-questions-set` with `project` (and `mode`: `ask` or `decide`) |
+
+- A page holds at most 200 items and says where it starts (`conversation.offset`) and how many items
+  exist (`conversation.total`). Take the next page at `offset + items.len()`, not at `total`, which
+  can be far ahead of the page, and keep asking until you reach `total`; without an `offset` you get
+  the last page.
+- An `offset` is a place in a list, not a cursor over events, and a page is not a snapshot: every
+  call reads the conversation again. A builder appends to the answer it is writing, rewrites its
+  checklist card in place wherever that card sits — a long conversation can push it well behind the
+  last page — and drops a folded plan, which moves later items to lower offsets. So read every page
+  you have not seen (if a lot arrived, the last page alone doesn't reach the oldest of them), and
+  when you come back reread and reconcile what you already showed as well as what is new, rather
+  than trusting the position you saved.
+- `questions` holds only what still waits, and it skips a request whose file can't be read at that
+  moment. A question missing from it is not proof that it was answered or withdrawn: reread before
+  acting on the disappearance, and say it is no longer listed rather than that it was answered.
+- An `approval` lets the builder do something the person is asked about. Only the person answers one
+  (`allow`: true or false), so a companion shows the whole request and passes on their own decision.
+  It never decides, and a call from a coding agent is refused.
+- A question or a command can hold a password or a key. Hide those before text leaves the computer.
+- To let a builder reach the companion as well, let it serve MCP and add it as a plugin (see above).
+
 ## Workspace map
 
 ```text
