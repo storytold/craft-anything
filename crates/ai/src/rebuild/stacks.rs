@@ -129,6 +129,11 @@ pub fn is_console(stack: &str) -> bool {
     words(stack).contains(" console ")
 }
 
+/// Whether a stack makes a library ("Rust (library)"): there is no program to start or picture.
+pub fn is_library(stack: &str) -> bool {
+    words(stack).contains(" library ")
+}
+
 pub fn get(name: &str) -> Option<&'static Stack> {
     catalogue().iter().find(|s| s.name == name)
 }
@@ -147,6 +152,29 @@ pub fn resolve(name: &str) -> Option<&'static Stack> {
     catalogue().iter().find(|s| s.name.eq_ignore_ascii_case(n) || s.engine.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(n)))
 }
 
+/// Verbs that ask for something new to be made.
+const MAKES: &[&str] = &["make", "build", "rebuild", "create", "write", "develop", "clone"];
+/// Verbs that ask for something there is to become something else.
+const TURNS: &[&str] = &["port", "convert", "turn", "rewrite", "translate", "move", "extract"];
+
+/// Whether `phrase` asks for `stack` in `words`. A library has to be the first thing asked for:
+/// in "make a notes app and write a Rust library for its parser" it is a part of the app.
+fn asks_for(stack: &Stack, phrase: &str, words: &str) -> bool {
+    let Some((before, _)) = words.split_once(phrase) else { return false };
+    if !is_library(&stack.name) {
+        return true;
+    }
+    let makes = |w: &str| MAKES.contains(&w);
+    let mut verbs = before.split(' ').filter(|w| makes(w) || TURNS.contains(w));
+    let first = verbs.next();
+    if phrase.split(' ').any(makes) {
+        return first.is_none();
+    }
+    // "To a Rust library" goes with a verb before it: "make this into a Rust library" asks for the
+    // library alone, "make a notes app and port its parser to a Rust library" for an app first.
+    !(first.is_some_and(makes) && verbs.next().is_some())
+}
+
 /// The first stack whose phrases appear in `words` (a request through [`words`]).
 pub fn asked_for(words: &str) -> Option<&'static Stack> {
     asked_for_among(words, |_| true)
@@ -155,8 +183,7 @@ pub fn asked_for(words: &str) -> Option<&'static Stack> {
 /// [`asked_for`], among the stacks `of` picks: a request can name another library too.
 pub fn asked_for_among(words: &str, of: impl Fn(&Stack) -> bool) -> Option<&'static Stack> {
     // A port names its source too ("from csharp to java"): its destination's phrase goes first.
-    let find =
-        |ports: bool| catalogue().iter().filter(|s| of(s)).find(|s| s.asked_by.iter().any(|p| (!ports || p.contains(" to ")) && words.contains(p.as_str())));
+    let find = |ports: bool| catalogue().iter().filter(|s| of(s)).find(|s| s.asked_by.iter().any(|p| (!ports || p.contains(" to ")) && asks_for(s, p, words)));
     find(true).or_else(|| find(false))
 }
 
@@ -172,13 +199,20 @@ pub fn used_in(app: &std::path::Path) -> Option<&'static Stack> {
 /// recorded under that library. Other game engines keep their stack (their editor is found for
 /// it), and a stack whose non-Node language's files are still in `app` keeps its name (a
 /// Cargo.toml left before a move, #1837). Everything else is read from package.json, as before.
-/// Rust dependencies are read only for the Rust game default: a named stack's Cargo.toml may be
-/// left from before a move to another language, so it never replaces that stack.
+/// Rust dependencies are read only for the Rust game default, and for a library that came to hold
+/// a program (that program's), which then is what gets checked: another named stack's Cargo.toml
+/// may be left from before a move to another language, so it never replaces that stack.
 pub fn recorded_after_build(recorded: &str, app: &std::path::Path) -> Option<&'static Stack> {
     use craft_anything_engines::game::Builder;
     let game = Builder::from_stack(recorded);
     if game == Some(Builder::Rust) {
         return rust_stack_in(app);
+    }
+    if is_library(recorded) {
+        let deps = craft_anything_engine::outputs::cargo_program_dependencies(app);
+        if craft_anything_engine::outputs::has_window_library(&deps) {
+            return rust_stack_using(&deps).or_else(|| get(BUILDERS_CHOICE));
+        }
     }
     if game.is_some() || holds_its_language(recorded, app) {
         return None;
@@ -194,7 +228,11 @@ pub fn is_rust(stack: &Stack) -> bool {
 /// The Rust stack whose library `app`'s Cargo.toml lists, the first in table order; None when it
 /// lists none the table knows.
 fn rust_stack_in(app: &std::path::Path) -> Option<&'static Stack> {
-    let deps = craft_anything_engine::outputs::cargo_dependencies(app);
+    rust_stack_using(&craft_anything_engine::outputs::cargo_dependencies(app))
+}
+
+/// The first Rust stack in table order whose library is among `deps`.
+fn rust_stack_using(deps: &[String]) -> Option<&'static Stack> {
     catalogue().iter().find(|s| is_rust(s) && s.uses.iter().any(|d| deps.contains(d)) && s.needs.iter().all(|d| deps.contains(d)))
 }
 
@@ -264,6 +302,10 @@ pub fn language_files(app: &std::path::Path) -> LanguageFiles {
 /// describes it. Returns the stack and the toolchain the turn wrote, to check the build with.
 pub fn moved_to(stack: &str, asked: &'static str, app: &std::path::Path, before: &LanguageFiles) -> Option<(&'static str, &'static str)> {
     use craft_anything_engines::game::Builder;
+    // A library asked for later is a part of the project, which still has its program to check.
+    if is_library(asked) {
+        return None;
+    }
     let asked = if Builder::from_stack(asked) == Some(Builder::Rust) { rust_stack_in(app)?.name.as_str() } else { asked };
     let now = language_files(app);
     let files = |all: &LanguageFiles, name: &str| all.iter().find(|(n, _)| *n == name).map_or(Some(Vec::new()), |(_, f)| f.clone());
@@ -521,6 +563,43 @@ mod tests {
         assert_eq!(recorded("Rust + macroquad"), None, "no Cargo.toml: nothing to change");
     }
 
+    /// A library that came to hold a windowed program is an app to picture; one that only uses a
+    /// window library (a set of egui widgets) has nothing to start.
+    #[test]
+    fn a_library_with_a_windowed_program_is_recorded_as_an_app() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path();
+        let recorded = || recorded_after_build("Rust (library)", app).map(|s| s.name.as_str());
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"notes\"\nversion = \"0.1.0\"\n[dependencies]\neframe = \"0.37\"\n").unwrap();
+        std::fs::write(app.join("src/lib.rs"), "").unwrap();
+        assert_eq!(recorded(), None, "widgets for other apps");
+        std::fs::write(app.join("src/main.rs"), "fn main() {}").unwrap();
+        assert_eq!(recorded(), Some("Rust + egui (eframe)"), "whether or not it is built yet");
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"notes\"\nversion = \"0.1.0\"\n").unwrap();
+        assert_eq!(recorded(), None, "a program with no window has nothing to picture");
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"notes\"\nversion = \"0.1.0\"\n[dependencies]\niced = \"0.13\"\n").unwrap();
+        assert_eq!(recorded(), Some(BUILDERS_CHOICE), "a window library with no stack is pictured too");
+        // In a workspace, the package that holds the program says what the program uses.
+        std::fs::remove_file(app.join("src/main.rs")).unwrap();
+        let member = app.join("crates/viewer");
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"notes\"\nversion = \"0.1.0\"\n[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\n[dependencies]\neframe = \"0.37\"\n").unwrap();
+        std::fs::write(member.join("src/lib.rs"), "").unwrap();
+        assert_eq!(recorded(), None, "a member with widgets and no program");
+        std::fs::write(member.join("src/main.rs"), "fn main() {}").unwrap();
+        assert_eq!(recorded(), Some("Rust + egui (eframe)"), "the member's program opens a window");
+        // The window may come from the project's own library, which the program only calls.
+        let root = "[package]\nname = \"notes\"\nversion = \"0.1.0\"\n[dependencies]\neframe = \"0.37\"\n[workspace]\nmembers = [\"crates/*\"]\n";
+        std::fs::write(app.join("Cargo.toml"), root).unwrap();
+        let viewer = "[package]\nname = \"viewer\"\nversion = \"0.1.0\"\n";
+        std::fs::write(member.join("Cargo.toml"), viewer).unwrap();
+        assert_eq!(recorded(), None, "a tool that doesn't use the widgets beside it");
+        std::fs::write(member.join("Cargo.toml"), format!("{viewer}[dependencies]\nnotes = {{ path = \"../..\" }}\n")).unwrap();
+        assert_eq!(recorded(), Some("Rust + egui (eframe)"), "the program opens the library's window");
+    }
+
     /// #1837: a Rust project rewritten in Python still holds its Cargo.toml until it's moved out.
     /// The build is checked in the language of the stack recorded, which a follow-up asking for
     /// another language moves once the new one's files are there.
@@ -539,6 +618,15 @@ mod tests {
         // Electron's own dependency is there, so only the language guard can keep the stack.
         std::fs::write(d.path().join("package.json"), r#"{"devDependencies": {"electron": "39"}}"#).unwrap();
         assert_eq!(moved_to("React + TypeScript (Vite)", "Electron", d.path(), &Vec::new()), None, "one language: the stack stays");
+    }
+
+    #[test]
+    fn a_library_added_later_leaves_the_app_its_stack() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"parser\"\n").unwrap();
+        let asked = asked_for(&words("Write a Rust library for the parser and use it")).unwrap();
+        assert!(is_library(&asked.name), "{}", asked.name);
+        assert_eq!(moved_to("Electron", &asked.name, d.path(), &Vec::new()), None);
     }
 
     /// Go, C# and Java have stacks too, so a build moved to one of them is recorded and checked

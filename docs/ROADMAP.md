@@ -2261,6 +2261,10 @@ Owner: open · Status: in progress
       game default), and the app kind takes "console program", "command line", "CLI" and "terminal
       app" requests as console ones
       — claimed: justinjohn0306, branch bugfix/r2.7-build-with-rust-console
+- [x] A request for a Rust library ("port this to a Rust library") was built as a macroquad game or an
+      app and never passed, since a library leaves no program to start and picture. It now gets a
+      "Rust (library)" stack, checked by its build alone; an app that only uses one stays an app
+      — claimed: mzyazuan12, branch bugfix/r2.7-rust-library
 
 ### R2.8 Clean room means clean room
 Owner: maintainers · Status: in progress

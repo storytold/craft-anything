@@ -201,6 +201,9 @@ fn assemble(kind: &dyn TargetKind, cx: &BriefCx, stage: Option<BuildStage>, extr
     };
     let sees = cx.sees_pictures;
     let capture = match &m.target {
+        TargetRef::Website { .. } if stacks::is_library(&m.stack) => {
+            "capture/ holds what we recorded from the live site: start with README.md. Use it to learn what the library has to do; there is no page to match.".into()
+        }
         TargetRef::Website { .. } if !cx.deep => website_from_outside(sees),
         TargetRef::Local { .. } if !cx.deep => program_from_outside(sees),
         TargetRef::Website { .. } => format!(

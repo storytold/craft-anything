@@ -16,7 +16,7 @@ pub mod self_test;
 pub mod website;
 mod website_language;
 
-pub use app::{AppKind, CONSOLE_BRIEF, RUNS_BRIEF};
+pub use app::{AppKind, NO_WINDOW_BRIEF, RUNS_BRIEF};
 pub use game::{CreditsCheck, GameKind};
 pub use mechanics::MechanicsCheck;
 pub use runs::RunsCheck;

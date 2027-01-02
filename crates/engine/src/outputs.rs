@@ -350,6 +350,9 @@ const MAX_SRC_BIN_ENTRIES: usize = 256;
 struct CargoPrograms {
     /// The declared or discovered program names, best first (see [`built_program`]).
     names: Vec<String>,
+    /// The crates the packages with a program depend on ([`cargo_dependencies`]), also through
+    /// the project's own libraries.
+    dependencies: Vec<String>,
     /// Every package is known to have no program: Cargo's automatic bin discovery is off and
     /// no `[[bin]]` is declared.
     no_program: bool,
@@ -370,8 +373,10 @@ fn cargo_programs(app: &Path) -> Vec<String> {
 fn cargo_programs_known(app: &Path) -> CargoPrograms {
     let read = |dir: &Path| -> Option<toml::Table> { std::fs::read_to_string(dir.join("Cargo.toml")).ok()?.parse().ok() };
     let Some(root) = read(app) else {
-        return CargoPrograms { names: Vec::new(), no_program: false, incomplete: false };
+        return CargoPrograms { names: Vec::new(), dependencies: Vec::new(), no_program: false, incomplete: false };
     };
+    let mut dependencies = Vec::new();
+    let mut own_libraries = std::collections::HashMap::new();
     let mut no_program = true;
     let mut incomplete = false;
     let mut packages = 0usize;
@@ -444,6 +449,11 @@ fn cargo_programs_known(app: &Path) -> CargoPrograms {
         if autobins || !bins.is_empty() {
             no_program = false;
         }
+        if !bins.is_empty() {
+            dependencies.extend(cargo_dependencies(dir));
+        } else if let Some(name) = pkg.get("name").and_then(|n| n.as_str()) {
+            own_libraries.insert(name.to_string(), cargo_dependencies(dir));
+        }
         if let Some(d) = pkg.get("default-run").and_then(|d| d.as_str()) {
             default_run.push(d.to_string());
         }
@@ -456,13 +466,20 @@ fn cargo_programs_known(app: &Path) -> CargoPrograms {
         }
         if i == 0 { root_bins.extend(bins) } else { other.extend(bins) }
     }
+    let mut next = 0;
+    while let Some(name) = dependencies.get(next) {
+        // Taken out, so libraries that depend on each other end the walk.
+        let through = own_libraries.remove(name).unwrap_or_default();
+        dependencies.extend(through);
+        next += 1;
+    }
     let mut out: Vec<String> = Vec::new();
     for name in default_run.into_iter().chain(windowed).chain(root_bins).chain(other) {
         if !out.contains(&name) {
             out.push(name);
         }
     }
-    CargoPrograms { names: out, no_program: no_program && packages > 0, incomplete }
+    CargoPrograms { names: out, dependencies, no_program: no_program && packages > 0, incomplete }
 }
 
 /// The bin names among `src/bin` entry paths, sorted, and whether every entry was read. A failed
@@ -591,6 +608,17 @@ pub fn cargo_dependencies(app: &Path) -> Vec<String> {
         }
     }
     deps
+}
+
+/// [`cargo_dependencies`] of the packages in `app` that have a program, workspace members
+/// included; a package that is only a library adds its own when one of those depends on it.
+pub fn cargo_program_dependencies(app: &Path) -> Vec<String> {
+    cargo_programs_known(app).dependencies
+}
+
+/// Whether one of these crates opens a window.
+pub fn has_window_library(dependencies: &[String]) -> bool {
+    dependencies.iter().any(|d| WINDOW_CRATES.contains(&d.as_str()))
 }
 
 /// The package names a Cargo dependency table lists, by `package` when it renames one.

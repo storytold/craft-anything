@@ -8,8 +8,8 @@ pub struct AppKind;
 /// What a console program's brief asks for, instead of a picture.
 pub const RUNS_BRIEF: &str = "The original is a console program, so it's compared by its runs: capture/runs/ holds, for each input it was run with, what it printed and how it exited. Make the rebuild a console program that prints the same text for each input (its own name may differ) and exits the same way. Craft Anything runs yours with the same inputs after each build and checks each one; rebuild_check shows you the result while you work.";
 
-/// What a console program with no original's runs is told, instead of a picture.
-pub const CONSOLE_BRIEF: &str = "This is a console program: it opens no window, so give it none and no option to save a picture of one. Craft Anything checks it by building it after each round; run it yourself with real input to test it.";
+/// What a console program with no original's runs, or a library, is told instead of a picture.
+pub const NO_WINDOW_BRIEF: &str = "This build opens no window, so give it none and no option to save a picture of one. Craft Anything checks it by building it after each round; run it yourself with real input to test it.";
 
 impl AppKind {
     pub const ID: &'static str = "app";
@@ -33,7 +33,12 @@ impl TargetKind for AppKind {
         }
     }
 
-    fn detect(&self, _cx: &DetectCx) -> Option<u32> {
+    fn detect(&self, cx: &DetectCx) -> Option<u32> {
+        // A library has nothing to play or to compare with a page, whatever it is made from ("port
+        // this game's save parser to a Rust library"), so this kind claims it before the others.
+        if stacks::is_library(cx.stack) {
+            return Some(300);
+        }
         // Whatever isn't recognised as something else is an app.
         Some(1)
     }
@@ -68,7 +73,7 @@ impl TargetKind for AppKind {
         } else if screenshot::pictured(cx.ws) {
             s.push(screenshot::contract(cx.sees_pictures));
         } else {
-            s.push(CONSOLE_BRIEF.to_string());
+            s.push(NO_WINDOW_BRIEF.to_string());
         }
         s
     }
@@ -83,7 +88,7 @@ impl TargetKind for AppKind {
     }
 }
 
-/// The picture check, for an app that opens a window: one on a console stack opens none.
+/// The picture check, for an app that opens a window: a console program or a library opens none.
 struct WindowedApp;
 
 impl Check for WindowedApp {

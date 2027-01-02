@@ -546,6 +546,19 @@ fn an_engine_default_still_follows_what_the_request_asks_for() {
     assert_eq!(stack("A command-line tool that renames photos", "rust"), "Rust (console)");
     assert_eq!(stack("A notes app", "rust"), "Rust + egui (eframe)");
     assert_eq!(stack("A snake game with Bevy", "rust"), "Bevy");
+    assert_eq!(stack("Port this app's settings to a Rust library crate, no UI", "rust"), "Rust (library)");
+    assert_eq!(stack("A notes app that stores notes with a Rust library", "rust"), "Rust + egui (eframe)", "an app that uses a library");
+    for request in [
+        "Make a windowed notes app with egui and write a Rust library for its parser",
+        "Build a desktop notes app. Create a Rust library for sync",
+        "Rebuild this app and port its parser to a Rust library",
+        "Port this app to Rust and write a Rust library for its parser",
+    ] {
+        assert_eq!(stack(request, "rust"), "Rust + egui (eframe)", "the library is a part of the app: {request}");
+    }
+    for request in ["I want you to write a Rust library that reads notes", "Make this into a Rust library", "Port the build script parser to a Rust library"] {
+        assert_eq!(stack(request, "rust"), "Rust (library)", "{request}");
+    }
     // Anything else keeps the engine's game default.
     assert_eq!(stack("Make something", "rust"), "Rust + macroquad");
     assert_eq!(stack("A snake game", "rust"), "Rust + macroquad");
@@ -5643,7 +5656,7 @@ fn a_console_stack_with_no_original_is_checked_by_its_build_not_pictured() {
     ws.manifest.stack = "Rust (console)".into();
     ws.save().unwrap();
     let b = brief(&ws, "app", false, false, None, false, None);
-    assert!(b.contains(kinds::CONSOLE_BRIEF) && !b.contains("--screenshot"), "{b}");
+    assert!(b.contains(kinds::NO_WINDOW_BRIEF) && !b.contains("--screenshot"), "{b}");
     for sees in [true, false] {
         assert!(!pictures_reminder(&ws, sees).contains("screenshot"), "{sees}");
     }
@@ -5652,9 +5665,47 @@ fn a_console_stack_with_no_original_is_checked_by_its_build_not_pictured() {
     ws.manifest.stack = "Rust + egui (eframe)".into();
     ws.save().unwrap();
     let b = brief(&ws, "app", false, true, None, false, None);
-    assert!(b.contains("Give the program a `--screenshot") && !b.contains(kinds::CONSOLE_BRIEF), "a windowed app is still pictured: {b}");
+    assert!(b.contains("Give the program a `--screenshot") && !b.contains(kinds::NO_WINDOW_BRIEF), "a windowed app is still pictured: {b}");
     assert!(pictures_reminder(&ws, true).contains("fresh screenshot"));
     assert_eq!(ids(&ws), ["build", "app-screenshot"]);
+}
+
+/// A library has no program to start, so neither a picture nor the original's runs can judge it.
+#[test]
+fn a_library_is_checked_by_its_build_alone() {
+    let request = "Port the parser of this app to a Rust library";
+    assert_eq!(choose(request, &TargetRef::None).1, "Rust (library)");
+    let of_a_game = "Port this game's save parser to a Rust library";
+    assert_eq!(choose(of_a_game, &TargetRef::None).1, "Rust (library)");
+    assert_eq!(kind_of(of_a_game, &TargetRef::None, "Rust (library)"), "app", "nothing to play or picture");
+    assert_eq!(kind_of(of_a_game, &TargetRef::None, "Rust + macroquad"), "game");
+    let of_a_website = "Port this website's date parser to a Rust library";
+    let site = TargetRef::Website { url: "https://example.com".into() };
+    assert_eq!(choose(of_a_website, &site).1, "Rust (library)");
+    for target in [TargetRef::None, site] {
+        assert_eq!(kind_of(of_a_website, &target, "Rust (library)"), "app", "no page to compare: {target:?}");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let mut from_site = Workspace::create(d.path(), "Dates", of_a_website, TargetRef::Website { url: "https://example.com".into() }).unwrap();
+    from_site.manifest.stack = "Rust (library)".into();
+    for deep in [false, true] {
+        let b = brief(&from_site, "app", deep, true, None, false, None);
+        assert!(b.contains("capture/") && !b.contains("Match it exactly"), "no page to match: {b}");
+    }
+    let mut ws = Workspace::create(d.path(), "Parser", request, TargetRef::None).unwrap();
+    ws.manifest.stack = "Rust (library)".into();
+    ws.save().unwrap();
+    // Something that builds and leaves nothing to start.
+    std::fs::create_dir_all(ws.app_dir()).unwrap();
+    std::fs::write(ws.app_dir().join("index.html"), "<h1>Parser</h1>").unwrap();
+    let runs = ws.capture_dir().join(kinds::runs::RUNS_DIR);
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(runs.join("help.json"), r#"{"name": "--help", "arguments": ["--help"], "lines": ["Usage"]}"#).unwrap();
+
+    let b = brief(&ws, "app", false, false, None, false, None);
+    assert!(b.contains(kinds::NO_WINDOW_BRIEF) && !b.contains("--screenshot"), "{b}");
+    let checks = check_worker(&ws, false).run_checks(&ws, &AppKind, 1).unwrap();
+    assert_eq!(checks.into_iter().map(|c| c.check).collect::<Vec<_>>(), ["build"]);
 }
 
 #[test]

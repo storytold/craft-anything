@@ -118,6 +118,15 @@ program_from = "Install Rust from https://rustup.rs"
 uses = []
 steps = "Use Rust for a console program: create a cargo project in app/ itself (app/Cargo.toml and app/src/main.rs, not a folder inside app/), read its arguments (std::env::args, or clap if it has many options), print to standard output and standard error the way the original does, exit with the original's exit codes, and draw no window. Run `cargo build` until it succeeds."
 
+# Only what is made is a library: "a notes app with a Rust library for sync" is an app.
+[[stack]]
+name = "Rust (library)"
+toolchains = ["Rust"]
+program = "cargo"
+program_from = "Install Rust from https://rustup.rs"
+asked_by = [" to a rust library ", " into a rust library ", " write a rust library ", " build a rust library ", " make a rust library ", " create a rust library "]
+steps = "Use Rust for a library with no program of its own: create a cargo project in app/ itself (app/Cargo.toml and app/src/lib.rs, not a folder inside app/), test it with `cargo test`, and run `cargo build` until it succeeds."
+
 [[stack]]
 name = "Rust + macroquad"
 toolchains = ["Rust"]

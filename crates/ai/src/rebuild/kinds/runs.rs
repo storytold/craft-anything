@@ -78,9 +78,12 @@ pub fn ran_like_console(runs: &[Value]) -> bool {
     runs.iter().any(|r| r.get("reason").and_then(Value::as_str) == Some("exited") || r.get("lines").and_then(Value::as_array).is_some_and(|l| !l.is_empty()))
 }
 
-/// The original's runs Study kept, by input name (none when it isn't a console program or
-/// runtime study was off).
+/// The original's runs Study kept, by input name (none when it isn't a console program, runtime
+/// study was off, or the build is a library, which has nothing to run).
 pub fn captured(ws: &Workspace) -> Vec<Value> {
+    if stacks::is_library(&ws.manifest.stack) {
+        return Vec::new();
+    }
     let dir = ws.capture_dir().join(RUNS_DIR);
     CASES.iter().filter_map(|(name, _)| std::fs::read(dir.join(format!("{}.json", slug(name)))).ok()).filter_map(|b| serde_json::from_slice(&b).ok()).collect()
 }
