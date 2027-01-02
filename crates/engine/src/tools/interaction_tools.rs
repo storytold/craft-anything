@@ -362,7 +362,7 @@ fn decide_command(cmd: &str, app: &Path) -> Decision {
     for part in parts {
         if let Some(dir) = part.strip_prefix("cd ") {
             match resolve(app, dir.trim().trim_matches('"')) {
-                Some(p) if inside(app, &p) => continue,
+                Some(p) if really_inside(app, &p) => continue,
                 _ => return ask(),
             }
         }
@@ -703,7 +703,9 @@ fn link_into(app: &Path, root: &Path, project: &Path) -> Option<PathBuf> {
             looks = looks.checked_sub(1)?;
             let Ok(kind) = entry.file_type() else { continue };
             let path = entry.path();
-            if kind.is_symlink() {
+            let is_link =
+                kind.is_symlink() || (cfg!(windows) && std::fs::symlink_metadata(&path).is_ok_and(|m| craft_anything_platform::confined::is_link(&m)));
+            if is_link {
                 if leads(&path) {
                     return Some(path);
                 }
@@ -2809,6 +2811,20 @@ fn foreign_windows_path(p: &Path) -> bool {
     }
 }
 
+/// Whether `tok` is a Windows path spelling whose target depends on drive state or a network
+/// share: UNC / device paths (`\\server\share`, `\\?\...`, `\\.\...`), root-relative (`\foo`),
+/// or drive-relative (`D:foo`, `C:`).
+fn is_windows_special_path(tok: &str) -> bool {
+    if tok.starts_with('\\') {
+        return true;
+    }
+    let mut bytes = tok.bytes();
+    matches!(
+        (bytes.next(), bytes.next(), bytes.next()),
+        (Some(d), Some(b':'), rest) if d.is_ascii_alphabetic() && !matches!(rest, Some(b'/' | b'\\'))
+    )
+}
+
 /// Whether `target` names a drive other than the shell's folder: cmd's `cd C:\x` changes C:'s
 /// current folder but doesn't switch to it, so relative paths after it land on the old drive.
 fn different_drive(cwd: Option<&Path>, target: &str) -> bool {
@@ -2965,7 +2981,7 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
             }
             let lower = dir.to_ascii_lowercase();
             let home = dir.starts_with('~') || lower.contains("$home") || lower.contains("%userprofile%") || lower.contains("$env:");
-            if home {
+            if home || is_windows_special_path(dir) {
                 return true;
             }
             // A plain relative name can be redirected by the shell's CDPATH; refuse to guess
@@ -3065,6 +3081,9 @@ fn deletes_outside(command: &str, ws: Option<&Workspace>, from: Option<&Path>, e
         }
         // Git Bash writes C:\x as /c/x.
         let tok = tok.strip_prefix("/c/").or_else(|| tok.strip_prefix("/C/")).map(|r| format!("c:/{r}")).unwrap_or_else(|| tok.to_string());
+        if !delete_word && is_windows_special_path(&tok) {
+            return true;
+        }
         let absolute = tok.starts_with('/') || tok.get(1..3).is_some_and(|d| d == ":/" || d == ":\\");
         if chain && command_position && !delete_word && !operator && !tok.starts_with('-') && !has_expansion(&tok) && !tok.contains(['>', '<']) {
             let candidate = if absolute { Some(PathBuf::from(&tok)) } else { cwd.as_ref().map(|base| base.join(&tok)) };
@@ -5088,6 +5107,56 @@ mod tests {
         assert!(windows_normalizes("..."));
         assert!(windows_normalizes(r"..\Users "));
         assert!(!windows_normalizes(".."));
+        assert!(is_windows_special_path(r"\\server\share\file"));
+        assert!(is_windows_special_path(r"\\?\C:\Windows\System32"));
+        assert!(is_windows_special_path(r"\Windows\Temp"));
+        assert!(is_windows_special_path("D:foo"));
+        assert!(is_windows_special_path("C:"));
+        assert!(!is_windows_special_path(r"C:\proj\dist"));
+        assert!(!is_windows_special_path("C:/proj/dist"));
+        assert!(!is_windows_special_path("app/dist"));
+    }
+
+    /// Windows UNC/device paths, root-relative `\foo` paths, and drive-relative `D:foo` paths
+    /// must be treated as outside in both `cd` and delete operands; junctions into the original
+    /// must be detected by `link_into` just like symlinks.
+    #[test]
+    fn windows_special_delete_paths_are_refused_as_outside() {
+        let (_d, w) = ws();
+        for cmd in [
+            r"del \\server\share\file.txt",
+            r"del \\?\C:\Windows\Temp\file.txt",
+            r"del \Windows\Temp\file.txt",
+            r"del D:secret.txt",
+            r"rmdir /s /q C:foo",
+            r"cd \Windows && del temp.txt",
+            r"cd D:foo && del temp.txt",
+            r"cd \\server\share && del temp.txt",
+            r"find \foo -delete",
+            r"find D:foo -delete",
+        ] {
+            assert!(command_deletes_outside(cmd, &w, &w.app_dir()), "{cmd}");
+        }
+        assert!(!command_deletes_outside("rm -rf dist/old.tmp", &w, &w.app_dir()));
+        if cfg!(windows) {
+            assert!(!command_deletes_outside(r"del app\dist\old.tmp", &w, &w.app_dir()));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn link_into_detects_windows_junction_to_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("orig");
+        std::fs::create_dir_all(&game).unwrap();
+        let w = Workspace::create(&dir.path().join("projects"), "g", "Recreate this game", TargetRef::Local { path: game.clone() }).unwrap();
+        let app = w.app_dir();
+        std::fs::create_dir_all(&app).unwrap();
+        assert_eq!(link_into(&app, &game, &w.root), None);
+        let junction = app.join("lnk");
+        let made = craft_anything_platform::process::Process::new("cmd").args(["/D", "/C", "mklink", "/J"]).args([&junction, &game]).run().unwrap();
+        assert!(junction.exists(), "{made:?}");
+        assert_eq!(link_into(&app, &game, &w.root), Some(junction));
     }
 
     /// A relative delete without `..` keeps main's behaviour when no command moved the folder,
