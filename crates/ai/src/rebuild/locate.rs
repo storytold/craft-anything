@@ -104,6 +104,10 @@ pub(super) fn main_program(dir: &Path) -> Option<PathBuf> {
 /// A plain-words list of a game folder's content (maps, pictures, models, sounds, settings),
 /// with a few example paths each, so the builder knows what shapes the look and where to look.
 pub(super) fn inventory(folder: &Path) -> String {
+    inventory_with_limit(folder, 50_000)
+}
+
+fn inventory_with_limit(folder: &Path, limit: usize) -> String {
     const KINDS: [(&str, &[&str]); 6] = [
         ("Maps and levels", &["cgz", "ogz", "bsp", "map", "tmx", "ldtk", "lvl", "wad", "umap", "level"]),
         ("Textures and pictures", &["png", "jpg", "jpeg", "tga", "dds", "bmp", "ktx", "webp", "gif"]),
@@ -116,10 +120,11 @@ pub(super) fn inventory(folder: &Path) -> String {
     let mut stack = vec![(folder.to_path_buf(), 0)];
     let mut seen = 0usize;
     // Bounded, so picking a huge folder can't stall the study.
-    while seen < 50_000
+    while seen < limit
         && let Some((d, depth)) = stack.pop()
     {
-        for e in crate::fsio::present(std::fs::read_dir(&d), "Listing a game folder").into_iter().flatten().flatten() {
+        let remaining = limit - seen;
+        for e in crate::fsio::present(std::fs::read_dir(&d), "Listing a game folder").into_iter().flatten().flatten().take(remaining) {
             seen += 1;
             let p = e.path();
             if p.is_dir() {
@@ -158,4 +163,40 @@ pub(super) fn inventory(folder: &Path) -> String {
         s.push_str("No maps, pictures, models or sounds were found here.\n");
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inventory_with_limit;
+    use std::fs::{File, create_dir};
+
+    #[test]
+    fn inventory_stops_partway_through_a_directory() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // Equal synthetic files keep the count and byte total independent of directory order.
+        for i in 0..5 {
+            File::create(dir.path().join(format!("{i}.png")))?.set_len(524_288)?;
+        }
+        let limited = inventory_with_limit(dir.path(), 3);
+        assert!(limited.contains("Textures and pictures: 3 files, 1.5 MB"), "{limited}");
+        let full = inventory_with_limit(dir.path(), 5);
+        assert!(full.contains("Textures and pictures: 5 files, 2.5 MB"), "{full}");
+        assert!(!inventory_with_limit(dir.path(), 0).contains("Textures and pictures"));
+        Ok(())
+    }
+
+    #[test]
+    fn inventory_shares_the_remaining_budget_with_subdirectories() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nested = dir.path().join("textures");
+        create_dir(&nested)?;
+        File::create(dir.path().join("root.png"))?;
+        for i in 0..4 {
+            File::create(nested.join(format!("{i}.png")))?;
+        }
+        // The directory and root.png leave room for two nested files.
+        let report = inventory_with_limit(dir.path(), 4);
+        assert!(report.contains("Textures and pictures: 3 files"), "{report}");
+        Ok(())
+    }
 }
