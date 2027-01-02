@@ -2313,7 +2313,8 @@ impl Worker {
                         use craft_anything_engine::workspace::{ActionKind, Approval};
                         let other = ActionKind::OtherTools;
                         let auto_mode = self.engine.session().settings.auto_mode;
-                        if self.engine.registry().get(tool).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build) {
+                        let canonical = self.engine.registry().canonical(tool).unwrap_or(tool);
+                        if self.engine.registry().get(canonical).is_some_and(|s| s.toolset == craft_anything_engine::Toolset::Build) {
                             agent.answer_consent(call_id, true);
                         } else {
                             // The choice as saved now: the person may have changed it during this
@@ -2322,7 +2323,7 @@ impl Worker {
                                 Err(_) => agent.refuse_consent(call_id, &format!("{tool}: {BUILD_REFUSES_CONSENT}.")),
                                 Ok(saved) => {
                                     let chosen = saved.approvals.contains_key(&other);
-                                    let remembered = saved.allowed_actions.contains(&format!("tool:{tool}"));
+                                    let remembered = saved.allowed_actions.contains(&format!("tool:{canonical}"));
                                     match saved.approval(other, auto_mode) {
                                         Approval::Allow => agent.answer_consent(call_id, true),
                                         // Auto mode's default doesn't undo a tool the person always allowed here.
@@ -2332,9 +2333,13 @@ impl Worker {
                                         }
                                         Approval::Refuse | Approval::Ask => {
                                             let (engine, stop) = (self.engine.clone(), self.stop.clone());
-                                            match craft_anything_engine::inbox::ask_consent(&engine, tool, explanation, &|| stop.is_cancelled(), &mut || {
-                                                self.relay_inbox()
-                                            }) {
+                                            match craft_anything_engine::inbox::ask_consent(
+                                                &engine,
+                                                canonical,
+                                                explanation,
+                                                &|| stop.is_cancelled(),
+                                                &mut || self.relay_inbox(),
+                                            ) {
                                                 Ok(Some(true)) => agent.answer_consent(call_id, true),
                                                 Ok(Some(false)) if stop.is_cancelled() => {
                                                     agent.refuse_consent(call_id, &format!("{tool}: the build was stopped before the person answered."))

@@ -141,7 +141,10 @@ impl Registry {
     /// either as an MCP client reports it (`mcp__<server>__<name>`). Code that decides
     /// on which tool ran compares this, never the raw name.
     pub fn canonical(&self, name: &str) -> Option<&'static str> {
-        let bare = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__").map(|(_, tool)| tool)).unwrap_or(name);
+        if let Some(spec) = self.get(name) {
+            return Some(spec.id);
+        }
+        let bare = name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__").map(|(_, tool)| tool))?;
         self.get(bare).map(|s| s.id)
     }
 
@@ -241,6 +244,30 @@ mod tests {
         assert_eq!(r.canonical("mcp__craft-anything__core_session_show"), Some("core_session_show"));
         assert_eq!(r.canonical("mcp__other__nope"), None);
         assert_eq!(r.canonical("Read"), None, "an agent's own tool isn't ours");
+    }
+
+    #[test]
+    fn canonical_prefers_registered_plugin_id_over_mcp_wrapper() {
+        fn noop(_: &mut crate::Ctx<'_>, _: Value) -> Result<crate::ToolOutput, craft_anything_evidence::ToolError> {
+            Ok(crate::ToolOutput::Value(json!({})))
+        }
+        let plugin = RuntimeTool {
+            id: "mcp__other__build_command_run".into(),
+            title: "Plugin build command".into(),
+            summary: "A plugin tool whose id starts with mcp__.".into(),
+            beginner: "A plugin tool.".into(),
+            toolset: custom_toolset("mcp__other_").unwrap(),
+            effects: Effects::LAUNCHES_PROCESS | Effects::EXECUTES_FOREIGN_CODE,
+            requires: Requires::Nothing,
+            schema: json!({"type": "object"}),
+            run: noop,
+        };
+        let r = Registry::with_all_tools().with_runtime(vec![plugin]);
+        assert_eq!(r.canonical("mcp__other__build_command_run"), Some("mcp__other__build_command_run"));
+        assert_eq!(r.canonical("mcp--other--build-command-run"), Some("mcp__other__build_command_run"));
+        assert_eq!(r.canonical("mcp__craft-anything__mcp__other__build_command_run"), Some("mcp__other__build_command_run"));
+        assert_eq!(r.canonical("mcp__craft-anything__build_command_run"), Some("build_command_run"));
+        assert_eq!(r.canonical("build_command_run"), Some("build_command_run"));
     }
 
     /// Every tool's id is `<area>_<object…>_<action>` (or `<area>_<action>` where the area is the

@@ -464,6 +464,44 @@ fn always_for_this_project_on_a_consent_card_is_remembered() {
     assert_eq!(server.ask_consent("browser_other", "why", &cancelled).unwrap(), Some(false));
 }
 
+/// #3500: a remembered tool approval saved or checked through MCP matches CLI and `mcp__` names.
+#[test]
+fn always_consent_matches_cli_and_mcp_tool_names() {
+    use craft_anything_engine::inbox::{Answer, Inbox, InboxDir};
+    use craft_anything_engine::workspace::{TargetRef, Workspace};
+    let dir = tempfile::tempdir().unwrap();
+    let ws = Workspace::create(dir.path(), "t", "r", TargetRef::None).unwrap();
+    let engine = Arc::new(Engine::new(craft_anything_engine::testing::session()));
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    let server = Server::new(engine, ServerOptions::default(), Box::new(Buf::default()));
+    let inbox = Inbox::new(ws.inbox_dir());
+
+    let root = ws.inbox_dir();
+    let answerer = std::thread::spawn(move || {
+        let inbox = Inbox::new(root);
+        for _ in 0..400 {
+            if let Some(r) = inbox.pending().first() {
+                let action = r.action.clone();
+                inbox.answer(&r.id, &Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                return action;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("approval card never arrived");
+    });
+    assert_eq!(server.ask_consent("web-site-open", "why", &CancelToken::default()).unwrap(), Some(true));
+    assert_eq!(answerer.join().unwrap().as_deref(), Some("tool:web_site_open"));
+    assert_eq!(Workspace::open(&ws.root).unwrap().manifest.allowed_actions, vec!["tool:web_site_open".to_string()]);
+
+    let cancelled = CancelToken::default();
+    cancelled.cancel();
+    for spelling in ["web_site_open", "web-site-open", "mcp__craft-anything__web_site_open", "mcp__craft-anything__web-site-open"] {
+        assert_eq!(server.ask_consent(spelling, "why", &cancelled).unwrap(), Some(true), "not asked again for {spelling}");
+    }
+    assert!(inbox.pending().is_empty());
+    assert_eq!(server.ask_consent("web-site-capture", "why", &cancelled).unwrap(), Some(false));
+}
+
 /// A failed "always" save leaves the one-time consent in place and reports the unsaved choice in
 /// the project's feed instead of dropping it silently.
 #[test]

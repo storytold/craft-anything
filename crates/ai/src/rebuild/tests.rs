@@ -5465,6 +5465,297 @@ fn a_build_asks_the_person_before_a_plugins_tool_that_needs_consent() {
     assert!(builder.refused.is_empty(), "{:?}", builder.refused);
 }
 
+/// #3500: the build loop resolves CLI and `mcp__` tool names to their canonical id when checking
+/// remembered `tool:<id>` approvals (including under Auto mode's default), checking Build tools,
+/// and posting/saving consent cards.
+#[test]
+fn remembered_tool_approval_matches_cli_and_mcp_names_in_build_loop() {
+    use craft_anything_engine::registry::{RuntimeTool, custom_toolset};
+    use craft_anything_engine::workspace::Approval;
+    use craft_anything_engine::{Ctx, Effects, Requires, ToolOutput};
+    use craft_anything_evidence::ToolError;
+
+    struct AsksNamed {
+        calls: Vec<(&'static str, &'static str)>,
+        events: Vec<AgentEvent>,
+        allowed: Vec<String>,
+        refused: Vec<(String, String)>,
+    }
+    impl AsksNamed {
+        fn new(calls: Vec<(&'static str, &'static str)>) -> Self {
+            Self { calls, events: Vec::new(), allowed: Vec::new(), refused: Vec::new() }
+        }
+    }
+    impl Conversation for AsksNamed {
+        fn send(&mut self, _text: &str) {
+            self.events = self
+                .calls
+                .iter()
+                .map(|(id, tool)| AgentEvent::ConsentNeeded { call_id: (*id).into(), tool: (*tool).into(), title: (*tool).into(), explanation: String::new() })
+                .chain(std::iter::once(AgentEvent::TurnDone {
+                    backend: "test".into(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    tokens_unknown: false,
+                    cost_usd: None,
+                    cost_is_estimate: false,
+                }))
+                .collect();
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            std::mem::take(&mut self.events)
+        }
+        fn answer_consent(&mut self, call_id: &str, allow: bool) {
+            assert!(allow, "a refusal says why: {call_id}");
+            self.allowed.push(call_id.into());
+        }
+        fn refuse_consent(&mut self, call_id: &str, why: &str) {
+            self.refused.push((call_id.into(), why.into()));
+        }
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            !self.events.is_empty()
+        }
+    }
+
+    fn noop(_: &mut Ctx<'_>, _: Value) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::Value(json!({})))
+    }
+    let runtime_engine = || {
+        let tool = RuntimeTool {
+            id: "plugin_tool".into(),
+            title: "Custom plugin tool".into(),
+            summary: "A test plugin tool.".into(),
+            beginner: "A test plugin tool.".into(),
+            toolset: custom_toolset("demo_plugin").unwrap(),
+            effects: Effects::LAUNCHES_PROCESS,
+            requires: Requires::Nothing,
+            schema: json!({"type": "object"}),
+            run: noop,
+        };
+        Engine::shared_with(craft_anything_engine::testing::session(), Vec::new(), vec![tool])
+    };
+    let worker_with = |ws: &Workspace, engine: Arc<Engine>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let w = Worker {
+            wake: Default::default(),
+            engine,
+            tx,
+            stop: CancelToken::default(),
+            preview: Arc::default(),
+            seen: HashSet::new(),
+            inbox: Inbox::new(ws.inbox_dir()),
+            editor: None,
+            notes: Arc::default(),
+            feed: Arc::new(Mutex::new(feed::FeedLog::open(ws))),
+            keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
+            kept_checks: Mutex::default(),
+            long_step: Default::default(),
+            spend: Default::default(),
+            gate: None,
+            assets: false,
+            usage: None,
+            self_check: None,
+            reset_progress_after_notes: false,
+            taken_in_turn: Vec::new(),
+        };
+        (w, rx)
+    };
+
+    // Part 1: Auto mode's default keeps a remembered tool when called via CLI or `mcp__` names,
+    // recognizes Build tools via `mcp__` names, and still refuses unremembered tools or explicit Refuse.
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    ws.set_person(|m| m.allowed_actions.push("tool:plugin_tool".into())).unwrap();
+    let engine = runtime_engine();
+    engine.session().settings.auto_mode = true;
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+    let (mut w, _events) = worker_with(&ws, engine);
+    let mut builder = AsksNamed::new(vec![
+        ("1", "mcp__craft-anything__build_command_run"),
+        ("2", "plugin-tool"),
+        ("3", "mcp__craft-anything__plugin_tool"),
+        ("4", "mcp__craft-anything__plugin-tool"),
+        ("5", "other_plugin_tool"),
+    ]);
+    w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    assert_eq!(builder.allowed, ["1", "2", "3", "4"], "refused: {:?}", builder.refused);
+    assert_eq!(builder.refused.len(), 1, "{:?}", builder.refused);
+    assert_eq!(builder.refused[0].0, "5");
+
+    // An explicit Refuse still overrides remembered approvals for every spelling.
+    other_tools(&mut ws, Approval::Refuse);
+    let mut builder = AsksNamed::new(vec![("2", "plugin-tool"), ("3", "mcp__craft-anything__plugin_tool")]);
+    w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    assert!(builder.allowed.is_empty(), "{:?}", builder.allowed);
+    assert_eq!(builder.refused.len(), 2, "{:?}", builder.refused);
+
+    // Part 2: Under Ask, approving a CLI spelling with "always" shows the tool's title and
+    // canonical action, saves `tool:plugin_tool`, and lets an `mcp__` spelling run without a card.
+    let d2 = tempfile::tempdir().unwrap();
+    let mut ws2 = Workspace::create(d2.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    other_tools(&mut ws2, Approval::Ask);
+    let engine2 = runtime_engine();
+    engine2.session().ext.insert(Arc::new(InboxDir(ws2.inbox_dir())));
+    let (mut w2, events2) = worker_with(&ws2, engine2);
+    let inbox2 = Inbox::new(ws2.inbox_dir());
+    let person = std::thread::spawn(move || {
+        while let Ok(e) = events2.recv_timeout(std::time::Duration::from_secs(10)) {
+            if let RunEvent::Ask(r) = e
+                && r.kind == craft_anything_engine::inbox::RequestKind::Approval
+            {
+                let card = (r.title.clone(), r.action.clone());
+                inbox2.answer(&r.id, &Answer { allow: Some(true), always: true, ..Default::default() }).unwrap();
+                return Some(card);
+            }
+        }
+        None
+    });
+    let mut builder = AsksNamed::new(vec![("1", "plugin-tool")]);
+    w2.turn(&mut ws2, &mut builder, "Build it.", true, None).unwrap();
+    let (title, action) = person.join().unwrap().expect("card reached person");
+    assert_eq!(title, "Allow: Custom plugin tool");
+    assert_eq!(action.as_deref(), Some("tool:plugin_tool"));
+    assert_eq!(builder.allowed, ["1"]);
+    assert_eq!(Workspace::open(&ws2.root).unwrap().manifest.allowed_actions, vec!["tool:plugin_tool"]);
+
+    // Subsequent call by `mcp__` spelling reuses the saved approval without posting another card.
+    let mut builder = AsksNamed::new(vec![("2", "mcp__craft-anything__plugin_tool")]);
+    w2.turn(&mut ws2, &mut builder, "Build it.", true, None).unwrap();
+    assert_eq!(builder.allowed, ["2"], "refused: {:?}", builder.refused);
+    assert!(Inbox::new(ws2.inbox_dir()).pending().is_empty());
+}
+
+/// A plugin tool whose registered id happens to look like `mcp__<server>__<built-in>` must keep
+/// its own identity instead of resolving to the built-in tool, skipping the "Other tools" refusal,
+/// or reusing the built-in tool's remembered approval.
+#[test]
+fn plugin_tool_named_like_mcp_build_tool_does_not_bypass_consent() {
+    use craft_anything_engine::registry::{RuntimeTool, custom_toolset};
+    use craft_anything_engine::workspace::Approval;
+    use craft_anything_engine::{Ctx, Effects, Requires, ToolOutput};
+    use craft_anything_evidence::ToolError;
+
+    struct AsksNamed {
+        calls: Vec<(&'static str, &'static str)>,
+        events: Vec<AgentEvent>,
+        allowed: Vec<String>,
+        refused: Vec<(String, String)>,
+    }
+    impl AsksNamed {
+        fn new(calls: Vec<(&'static str, &'static str)>) -> Self {
+            Self { calls, events: Vec::new(), allowed: Vec::new(), refused: Vec::new() }
+        }
+    }
+    impl Conversation for AsksNamed {
+        fn send(&mut self, _text: &str) {
+            self.events = self
+                .calls
+                .iter()
+                .map(|(id, tool)| AgentEvent::ConsentNeeded { call_id: (*id).into(), tool: (*tool).into(), title: (*tool).into(), explanation: String::new() })
+                .chain(std::iter::once(AgentEvent::TurnDone {
+                    backend: "test".into(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    tokens_unknown: false,
+                    cost_usd: None,
+                    cost_is_estimate: false,
+                }))
+                .collect();
+        }
+        fn poll(&mut self) -> Vec<AgentEvent> {
+            std::mem::take(&mut self.events)
+        }
+        fn answer_consent(&mut self, call_id: &str, allow: bool) {
+            assert!(allow, "a refusal says why: {call_id}");
+            self.allowed.push(call_id.into());
+        }
+        fn refuse_consent(&mut self, call_id: &str, why: &str) {
+            self.refused.push((call_id.into(), why.into()));
+        }
+        fn stop(&mut self) {}
+        fn is_busy(&self) -> bool {
+            !self.events.is_empty()
+        }
+    }
+
+    fn noop(_: &mut Ctx<'_>, _: Value) -> Result<ToolOutput, ToolError> {
+        Ok(ToolOutput::Value(json!({})))
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let mut ws = Workspace::create(d.path(), "Sim", "Recreate this game", TargetRef::None).unwrap();
+    // Remembering the built-in tool must not authorize the colliding plugin tool.
+    ws.set_person(|m| m.allowed_actions.push("tool:build_command_run".into())).unwrap();
+
+    let plugin = RuntimeTool {
+        id: "mcp__other__build_command_run".into(),
+        title: "Plugin command".into(),
+        summary: "A test plugin tool.".into(),
+        beginner: "A test plugin tool.".into(),
+        toolset: custom_toolset("mcp__other_").unwrap(),
+        effects: Effects::LAUNCHES_PROCESS | Effects::EXECUTES_FOREIGN_CODE,
+        requires: Requires::Nothing,
+        schema: json!({"type": "object"}),
+        run: noop,
+    };
+    let engine = Engine::shared_with(craft_anything_engine::testing::session(), Vec::new(), vec![plugin]);
+    engine.session().settings.auto_mode = true;
+    engine.session().ext.insert(Arc::new(InboxDir(ws.inbox_dir())));
+
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut w = Worker {
+        wake: Default::default(),
+        engine: engine.clone(),
+        tx,
+        stop: CancelToken::default(),
+        preview: Arc::default(),
+        seen: HashSet::new(),
+        inbox: Inbox::new(ws.inbox_dir()),
+        editor: None,
+        notes: Arc::default(),
+        feed: Arc::new(Mutex::new(feed::FeedLog::open(&ws))),
+        keys: crate::KeyStore::file_only(ws.root.join("keys.toml")),
+        kept_checks: Mutex::default(),
+        long_step: Default::default(),
+        spend: Default::default(),
+        gate: None,
+        assets: false,
+        usage: None,
+        self_check: None,
+        reset_progress_after_notes: false,
+        taken_in_turn: Vec::new(),
+    };
+
+    // Under Auto mode's default (Other tools = Refuse), the plugin tool is refused across all
+    // spellings while the MCP-wrapped built-in Build tool is still recognized and allowed.
+    let mut builder = AsksNamed::new(vec![
+        ("1", "mcp__other__build_command_run"),
+        ("2", "mcp--other--build-command-run"),
+        ("3", "mcp__craft-anything__mcp__other__build_command_run"),
+        ("4", "mcp__craft-anything__build_command_run"),
+    ]);
+    w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    assert_eq!(builder.allowed, ["4"], "refused: {:?}", builder.refused);
+    assert_eq!(builder.refused.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["1", "2", "3"]);
+
+    // Direct inbox consent also does not reuse `tool:build_command_run` for the plugin tool.
+    assert_eq!(craft_anything_engine::inbox::ask_consent(&engine, "mcp__other__build_command_run", "why", &|| true, &mut || {}).unwrap(), Some(false));
+
+    // Once the plugin tool itself is remembered, its spellings are allowed under Auto mode's
+    // default, and still refused when Other tools is explicitly set to Refuse.
+    ws.set_person(|m| m.allowed_actions.push("tool:mcp__other__build_command_run".into())).unwrap();
+    let mut builder = AsksNamed::new(vec![("1", "mcp__other__build_command_run"), ("2", "mcp__craft-anything__mcp__other__build_command_run")]);
+    w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    assert_eq!(builder.allowed, ["1", "2"], "refused: {:?}", builder.refused);
+
+    other_tools(&mut ws, Approval::Refuse);
+    let mut builder = AsksNamed::new(vec![("1", "mcp__other__build_command_run")]);
+    w.turn(&mut ws, &mut builder, "Build it.", true, None).unwrap();
+    assert!(builder.allowed.is_empty(), "{:?}", builder.allowed);
+    assert_eq!(builder.refused.len(), 1);
+}
+
 /// A later request's run, reading the project from disk, reminds only a builder that never
 /// decompiled in it, and only in Deep mode on a program.
 #[test]
