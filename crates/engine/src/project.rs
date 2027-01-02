@@ -295,13 +295,12 @@ impl Project {
 /// file in pieces and moves it into place only once it is complete.
 pub use craft_anything_platform::fs::{AtomicFile, write_atomic, write_new_atomic};
 
-/// Serialises the read-merge-write of annotation files between sessions in this process, so two
-/// sessions saving the same target one after the other each merge with what the other saved. It does
-/// not coordinate separate processes (a second Craft Anything window); there the merge still
-/// narrows the window, but a save that lands in between can be overwritten.
-pub fn annotation_lock() -> craft_anything_platform::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<craft_anything_platform::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| craft_anything_platform::sync::Mutex::new(())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Serialises a project's annotation read-merge-write across sessions and processes. The
+/// sidecar is not the JSON file being replaced: it must remain in place even after a save or a
+/// crash. The OS releases the lock when the guard drops or the process exits. Wait only as long
+/// as the workspace's manifest save, then report a refusal so the session can retry its edit.
+pub fn annotation_lock(project: &Project) -> Result<craft_anything_platform::fs::HeldLock, ToolError> {
+    craft_anything_platform::fs::lock_exclusive(&project.root.join("annotations.lock"), std::time::Duration::from_secs(2), None)
 }
 
 /// The real location of `path`: its canonical form when it exists, otherwise its parent's canonical

@@ -428,7 +428,7 @@ impl Session {
             )
             .with_remediation("Fix or remove the annotations file in the project's annotations folder, then open the target again."));
         }
-        let _guard = crate::project::annotation_lock();
+        let _guard = crate::project::annotation_lock(project)?;
         let on_disk = match project.load_annotations(&open.target.sha256) {
             Ok(disk) => disk,
             Err(error) if error.code == ErrorCode::NotFound => Annotations::default(),
@@ -1115,6 +1115,93 @@ mod tests {
         second.target_mut(&second_id).unwrap().annotations.names.insert(0x1000, "second wins".into());
         second.save_annotations().unwrap();
         assert_eq!(project.load_annotations(&target.sha256).unwrap().names.get(&0x1000).map(String::as_str), Some("second wins"));
+    }
+
+    fn wait_for_annotation_test_file(path: &std::path::Path) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < until, "timed out waiting for {}", path.display());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The child uses a real Session, not the locking helper as a surrogate for saving.
+    #[test]
+    fn annotation_writer_child() {
+        let Some(root) = std::env::var_os("CRAFT_TEST_ANNOTATION_PROJECT") else { return };
+        let root = std::path::PathBuf::from(root);
+        let mut session = Session::isolated(&root.join("child-config"));
+        session.open_project(Project::open(&root).unwrap()).unwrap();
+        let target = Target::from_bytes(root.join("target.bin"), "target.bin".into(), b"\x7fELF\x02\x01 lock".to_vec());
+        let id = session.add_target(target);
+        let base = session.target(&id).unwrap().annotations_base.clone();
+        let original = session.target(&id).unwrap().annotations.clone();
+        assert_eq!(base, original);
+
+        session.target_mut(&id).unwrap().annotations.comments.insert(0x2000, "from child".into());
+        let pending = session.target(&id).unwrap().annotations.clone();
+        let refused = session.save_target_annotations(&id).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::TimedOut);
+        let open = session.target(&id).unwrap();
+        assert_eq!(open.annotations, pending, "the refused save keeps the edit");
+        assert_eq!(open.annotations_base, base, "the refused save does not mark the edit saved");
+        assert!(matches!(open.annotation_store, AnnotationStore::Ready));
+        std::fs::write(root.join("child-refused.test"), b"").unwrap();
+
+        wait_for_annotation_test_file(&root.join("retry.test"));
+        session.save_target_annotations(&id).unwrap();
+        let saved = session.target(&id).unwrap();
+        assert_eq!(saved.annotations.names.get(&0x1000).map(String::as_str), Some("from parent"));
+        assert_eq!(saved.annotations.comments.get(&0x2000).map(String::as_str), Some("from child"));
+        assert_eq!(saved.annotations, saved.annotations_base);
+    }
+
+    #[test]
+    fn annotations_are_locked_across_processes_and_a_refused_save_can_retry() {
+        let dir = crate::testing::temp_dir();
+        let project = Project::create(&dir.join("lock.cany"), "lock", Purpose::Education).unwrap();
+        let target = Target::from_bytes(project.root.join("target.bin"), "target.bin".into(), b"\x7fELF\x02\x01 lock".to_vec());
+        project.save_annotations(&target.sha256, &Annotations::default()).unwrap();
+        let prior_bytes = std::fs::read(saved_path(&project, &target)).unwrap();
+
+        // Keep the permanent sidecar locked while a different process attempts an actual save.
+        let lock = craft_anything_platform::fs::lock_exclusive(&project.root.join("annotations.lock"), std::time::Duration::ZERO, None).unwrap();
+        let root = project.root.clone();
+        let child = std::thread::spawn(move || {
+            craft_anything_platform::Process::new(std::env::current_exe().unwrap())
+                .args(["--exact", "session::tests::annotation_writer_child", "--test-threads=1"])
+                .env("CRAFT_TEST_ANNOTATION_PROJECT", &root)
+                .timeout(std::time::Duration::from_secs(30))
+                .stdout_cap(64 * 1024)
+                .stderr_cap(64 * 1024)
+                .run_checked()
+        });
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let refused_path = project.root.join("child-refused.test");
+        while !refused_path.exists() && !child.is_finished() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let refused = refused_path.exists();
+        let unchanged = std::fs::read(saved_path(&project, &target)).unwrap() == prior_bytes;
+        drop(lock);
+
+        // The parent now saves another entry through the same Session API, before the child retries.
+        // Its newer value must survive the child's retry from the original baseline.
+        if refused && unchanged {
+            let mut parent = crate::testing::session();
+            parent.open_project(project.clone()).unwrap();
+            let id = parent.add_target(target.clone());
+            parent.target_mut(&id).unwrap().annotations.names.insert(0x1000, "from parent".into());
+            parent.save_target_annotations(&id).unwrap();
+        }
+        std::fs::write(project.root.join("retry.test"), b"").unwrap();
+        child.join().unwrap().unwrap();
+        assert!(refused, "the child must time out while the parent holds the lock");
+        assert!(unchanged, "the refused save must not rewrite the annotations");
+        let disk = project.load_annotations(&target.sha256).unwrap();
+        assert_eq!(disk.names.get(&0x1000).map(String::as_str), Some("from parent"));
+        assert_eq!(disk.comments.get(&0x2000).map(String::as_str), Some("from child"));
+        assert!(project.root.join("annotations.lock").is_file(), "the lock file's identity persists");
     }
 
     /// Closing one target saves nothing else: the active target's unsaved edits stay unsaved.
