@@ -250,7 +250,7 @@ pub fn looks_secret(t: &str) -> bool {
         || (t.starts_with("npm_") && t.len() >= 20)
 }
 
-fn is_secret_header(name: &str) -> bool {
+pub(crate) fn is_secret_header(name: &str) -> bool {
     let l = name.to_ascii_lowercase();
     CREDENTIAL_HEADERS.contains(&l.as_str())
         || ["cookie", "auth", "token", "secret", "password", "credential", "csrf", "xsrf", "session", "signature", "api-key", "apikey", "-key"]
@@ -293,7 +293,7 @@ fn is_transport_header(name: &str) -> bool {
 
 /// A JSON key whose text value is a credential. Narrower than for query strings, because `key`,
 /// `code` and `session` are everyday names in a response body; those still get the shape check.
-fn is_secret_json_key(k: &str) -> bool {
+pub(crate) fn is_secret_json_key(k: &str) -> bool {
     let l = k.to_ascii_lowercase().replace('-', "_");
     l == "authorization"
         || l == "cookie"
@@ -314,12 +314,12 @@ struct Scrub {
     dropped: Dropped,
 }
 
-fn is_token_char(c: char) -> bool {
+pub(crate) fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '/' | '=')
 }
 
 /// What follows `Bearer` or `Basic` is a credential, unless it's an ordinary word ("Basic settings").
-fn is_scheme_credential(token: &str, basic: bool) -> bool {
+pub(crate) fn is_scheme_credential(token: &str, basic: bool) -> bool {
     let mut letters = token.chars();
     let first_is_any_case = letters.next().is_some_and(|c| c.is_ascii_alphabetic());
     let rest = letters.as_str();
