@@ -1895,7 +1895,9 @@ fn fresh_conversation_row(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         ui.horizontal(|ui| {
             ui.add_space(theme::space::SM + theme::ControlSize::Medium.icon());
             let words = tr("The builder's next turn starts a new conversation.");
-            ui.add(egui::Label::new(RichText::new(words).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
+            let shown = ui
+                .add(egui::Label::new(RichText::new(words).color(t.text_faint).size(theme::CAPTION).line_height(Some(theme::leading(theme::CAPTION)))).wrap());
+            shown.ctx.accesskit_node_builder(shown.id, |node| node.set_live(egui::accesskit::Live::Polite));
         });
         return;
     }

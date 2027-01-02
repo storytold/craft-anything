@@ -9,7 +9,7 @@ use craft_anything_engine::workspace::{FRESH_CONVERSATION_NOTE, Status, TargetRe
 use craft_anything_engine::{Consent, Engine};
 use craft_anything_ui_egui::{CraftApp, Route, demo};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use std::time::{Duration, Instant};
 
 const ROW: &str = "Start a new builder conversation";
@@ -57,6 +57,7 @@ fn a_project_page_starts_a_new_builder_conversation() {
         h.step();
         std::thread::sleep(Duration::from_millis(20));
     }
+    assert_eq!(h.get_by_label(ASKED).accesskit_node().live(), egui::accesskit::Live::Polite, "the confirmation is announced away from focus");
     let saved = Workspace::open(&ws.root).unwrap().manifest;
     assert!(saved.fresh_conversation, "the request is saved in the project");
     assert_eq!(saved.agent_session.as_deref(), Some("session-1"), "nothing is deleted before the next turn");
