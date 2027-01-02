@@ -290,7 +290,8 @@ pub fn parse(spec: &ToolSpec, schema: &Value, args: &[String]) -> Result<ToolInv
                 }
                 continue;
             }
-            let prop = props.get(&snake).ok_or_else(|| {
+            // As in JSON, a declared name wins over its dashed spelling as an alias for another property.
+            let (param, prop) = props.get_key_value(&key).or_else(|| props.get_key_value(&snake)).ok_or_else(|| {
                 let known: Vec<String> = props.keys().map(|k| format!("--{}", k.replace('_', "-"))).collect();
                 ToolArgsError::UnknownOption {
                     command: spec.cli_name().to_string(),
@@ -301,9 +302,9 @@ pub fn parse(spec: &ToolSpec, schema: &Value, args: &[String]) -> Result<ToolInv
             let ty = prop_type(schema, prop);
             // A list option is repeatable; every other option is given once.
             if ty != "array" {
-                once(&mut seen, &snake)?;
+                once(&mut seen, param)?;
             }
-            if from_json.contains(&snake) {
+            if from_json.contains(param) {
                 return Err(ToolArgsError::Conflict(key));
             }
             let raw = match inline {
@@ -314,13 +315,13 @@ pub fn parse(spec: &ToolSpec, schema: &Value, args: &[String]) -> Result<ToolInv
             };
             let value = convert(&ty, &key, &raw)?;
             if ty == "array"
-                && let Some(Value::Array(existing)) = params.get_mut(&snake)
+                && let Some(Value::Array(existing)) = params.get_mut(param)
                 && let Value::Array(more) = value
             {
                 existing.extend(more);
                 continue;
             }
-            params.insert(snake, value);
+            params.insert(param.clone(), value);
             continue;
         }
         if looks_like_flag(a) && !a.starts_with('@') {
@@ -756,6 +757,35 @@ mod tests {
         assert_eq!(inv.params, json!({"foo-bar": {"x": 1}}));
         let inv = super::parse(spec, &schema, &json_arg(r#"{"based-on-revision":3}"#)).unwrap();
         assert_eq!(inv.params, json!({"based_on_revision": 3}));
+    }
+
+    #[test]
+    fn a_dashed_option_and_json_set_the_same_declared_property() {
+        let r = Registry::with_all_tools();
+        let spec = r.get("core_journal_read").unwrap();
+        let schema = json!({"type": "object", "properties": {"foo-bar": {"type": "object"}, "based_on_revision": {"type": "integer"}}});
+        let run = |args: &[&str]| super::parse(spec, &schema, &args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        let object = r#"{"foo-bar":{"x":1}}"#;
+        let flag = r#"--foo-bar={"x":1}"#;
+        assert_eq!(run(&[flag]).unwrap(), run(&["--json", object]).unwrap());
+        assert_eq!(run(&["--foo-bar", "{}", "--based-on-revision=3"]).unwrap().params, json!({"foo-bar": {}, "based_on_revision": 3}));
+        for args in [["--json", object, flag], [flag, "--json", object]] {
+            assert!(matches!(run(&args), Err(ToolArgsError::Conflict(key)) if key == "foo-bar"));
+        }
+        assert!(matches!(run(&[flag, flag]), Err(ToolArgsError::Duplicate(key)) if key == "foo-bar"));
+    }
+
+    #[test]
+    fn dashed_and_underscore_properties_keep_their_own_values() {
+        let r = Registry::with_all_tools();
+        let spec = r.get("core_journal_read").unwrap();
+        let schema = json!({"type": "object", "properties": {
+            "tag-list": {"type": "array", "items": {"type": "string"}},
+            "tag_list": {"type": "integer"}
+        }});
+        let args = ["--tag-list=a", "--tag_list=3", "--tag-list", r#"["b","c"]"#].map(String::from);
+        let inv = super::parse(spec, &schema, &args).unwrap();
+        assert_eq!(inv.params, json!({"tag-list": ["a", "b", "c"], "tag_list": 3}));
     }
 
     #[test]
