@@ -260,9 +260,9 @@ pub fn opcode(b: u8) -> Op {
         0xc7 => op("ifnonnull", O::Branch2),
         0xc8 => op("goto_w", O::Branch4),
         0xc9 => op("jsr_w", O::Branch4),
-        0xca => op("breakpoint", O::None),
-        0xfe => op("impdep1", O::None),
-        0xff => op("impdep2", O::None),
+        0xca => op("breakpoint", O::Reserved),
+        0xfe => op("impdep1", O::Reserved),
+        0xff => op("impdep2", O::Reserved),
         _ => op("unknown", O::Reserved),
     }
 }
@@ -347,7 +347,8 @@ pub fn decode_one(code: &[u8], pc: usize) -> Option<Insn> {
     let mut insn = base(pc, b, o.name);
     let rel = |d: i32| pc as i64 + i64::from(d);
     match o.operands {
-        Operands::None | Operands::Reserved => {}
+        Operands::None => {}
+        Operands::Reserved => return None,
         Operands::Byte => {
             insn.int = Some(s8(code, pc + 1)?);
             insn.len = 2;
@@ -391,7 +392,9 @@ pub fn decode_one(code: &[u8], pc: usize) -> Option<Insn> {
         }
         Operands::InvokeInterface => {
             insn.cp_index = Some(u16b(code, pc + 1)?);
-            if *code.get(pc + 3)? == 0 || *code.get(pc + 4)? != 0 {
+            let count = *code.get(pc + 3)?;
+            insn.int = Some(i32::from(count));
+            if count == 0 || *code.get(pc + 4)? != 0 {
                 return None;
             }
             insn.len = 5;

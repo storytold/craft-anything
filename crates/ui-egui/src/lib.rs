@@ -972,7 +972,7 @@ impl CraftApp {
     pub fn install_menu_bar(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "macos")]
         {
-            self.menu_bar = menu::MenuBar::install(ctx);
+            self.menu_bar = menu::MenuBar::install(self, ctx);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = ctx;
@@ -2838,6 +2838,8 @@ impl CraftApp {
     /// Draw the whole interface.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.draw(ui);
+        #[cfg(target_os = "macos")]
+        menu::show_about(self, ui.ctx());
         // Read after drawing, on every path out of it: the next frame's Esc needs it.
         self.text_was_focused = ui.ctx().text_edit_focused();
     }
@@ -2853,8 +2855,6 @@ impl CraftApp {
         }
         self.tick(&ctx);
         self.shortcuts(&ctx);
-        #[cfg(target_os = "macos")]
-        menu::update(self, &ctx);
         let t = theme::Tokens::get(&ctx);
         // The title bar is on every screen: it is how the window moves, resizes and closes.
         titlebar::bar(self, ui);
@@ -3038,6 +3038,10 @@ impl CraftApp {
             }
         }
         if esc {
+            #[cfg(target_os = "macos")]
+            if menu::dismiss_about(self) {
+                return;
+            }
             if self.state.palette.open {
                 self.state.palette.open = false;
             } else if self.state.modal.is_some() {
@@ -3140,7 +3144,10 @@ impl eframe::App for CraftApp {
         // `logic` rather than `ui`, because eframe skips `ui` while the window is hidden, and a
         // close (for example Accessibility's AXClose) then has to be kept here too.
         #[cfg(target_os = "macos")]
-        closing::keep_running(ctx, craft_anything_platform::window::hide_this_app);
+        {
+            menu::update(self, ctx);
+            closing::keep_running(ctx, craft_anything_platform::window::hide_this_app);
+        }
         self.background(ctx);
         self.background_done = true;
     }

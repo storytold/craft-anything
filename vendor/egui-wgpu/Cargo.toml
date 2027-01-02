@@ -130,6 +130,14 @@ version = "0.30.13"
 optional = true
 default-features = false
 
+[dev-dependencies.pollster]
+version = "1.0"
+
+[dev-dependencies.wgpu]
+version = "30.0"
+features = ["noop"]
+default-features = false
+
 [lints.clippy]
 allow_attributes = "warn"
 as_ptr_cast_mut = "warn"

@@ -5,13 +5,12 @@
 //! doesn't answer them (egui's text boxes take keys and egui events), so they'd stay greyed out.
 
 use crate::CraftApp;
-use crate::i18n::{self, tr};
+use crate::i18n::tr;
 use crate::palette::{self, AppCommand};
 use crate::state::Screen;
 use craft_anything_engine::Mode;
-use muda::accelerator::{Accelerator, Code, Modifiers};
-use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use std::sync::mpsc::{Receiver, channel};
+use craft_menu::{Builtin, Chord, CommandRef, Event, Gate, Item, ItemRole, Layout, LayoutOptions, Menu, MenuRole, ModalRules, NativeMenu, Node};
+use craft_ui::runtime::egui::input_filter as craft_menu_input;
 
 const REPO: &str = env!("CARGO_PKG_REPOSITORY");
 const NEW_ISSUE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues/new/choose");
@@ -24,13 +23,16 @@ enum Action {
     Mode(Mode),
     Deep(bool),
     Quit,
+    Minimize,
+    About,
+    Fullscreen,
     Updates,
     Url(&'static str),
     Edit(Edit),
 }
 
 /// An Edit item, done by the text box being typed in.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Edit {
     Undo,
     Redo,
@@ -40,159 +42,175 @@ enum Edit {
     SelectAll,
 }
 
-/// A menu entry with a translated label, retitled when the language changes.
-enum Label {
-    Item(MenuItem),
-    Check(CheckMenuItem),
-    Sub(Submenu),
-    System(PredefinedMenuItem),
+/// Shared menu model and the app's deferred commands. Craft Anything owns its text/image
+/// clipboard handling, not the native backend or platform menu tree.
+pub struct MenuBar {
+    driver: NativeMenu,
+    raw_menu_input: craft_menu_input::NativeMenuInput,
+    pending: Vec<Action>,
+    about: bool,
 }
 
-impl Label {
-    /// Shows `text` as the entry's label.
-    fn set(&self, text: &str) {
+const EDIT_COMMANDS: &[(&str, &str, &str, Edit)] = &[
+    ("edit.undo", "Undo", "Cmd+Z", Edit::Undo),
+    ("edit.redo", "Redo", "Cmd+Shift+Z", Edit::Redo),
+    ("edit.cut", "Cut", "Cmd+X", Edit::Cut),
+    ("edit.copy", "Copy", "Cmd+C", Edit::Copy),
+    ("edit.paste", "Paste", "Cmd+V", Edit::Paste),
+    ("edit.select-all", "Select all", "Cmd+A", Edit::SelectAll),
+];
+
+impl Action {
+    fn from_command(command: &CommandRef) -> Option<Self> {
+        if let Some(builtin) = Builtin::of(command) {
+            return match builtin {
+                Builtin::Quit => Some(Self::Quit),
+                Builtin::Minimize => Some(Self::Minimize),
+                // Hide, Services and the standard window items run in the platform backend.
+                _ => None,
+            };
+        }
+        Some(match command.id.as_str() {
+            "app.about" => Self::About,
+            "app.quit" => Self::Quit,
+            "app.settings" => Self::App(AppCommand::Settings),
+            "file.new" => Self::NewProject,
+            "file.open" => Self::App(AppCommand::OpenFile),
+            "file.open-folder" => Self::App(AppCommand::OpenFolder),
+            "file.export" => Self::App(AppCommand::ExportReport),
+            "view.palette" => Self::Palette,
+            "view.theme" => Self::App(AppCommand::ToggleTheme),
+            "view.simple" => Self::Mode(Mode::Beginner),
+            "view.advanced" => Self::Mode(Mode::Experienced),
+            "view.clean-room" => Self::Deep(false),
+            "view.deep" => Self::Deep(true),
+            "view.fullscreen" => Self::Fullscreen,
+            "help.updates" => Self::Updates,
+            "help.website" => Self::Url(REPO),
+            "help.report" => Self::Url(NEW_ISSUE),
+            id => Self::Edit(EDIT_COMMANDS.iter().find(|(edit_id, _, _, _)| *edit_id == id)?.3),
+        })
+    }
+
+    /// First run leaves About, updates, Help, fullscreen and text editing available; a modal
+    /// leaves text editing and the guarded application close available, not drawing actions.
+    fn allowed(self, ready: bool, modal: bool) -> bool {
         match self {
-            Label::Item(i) => i.set_text(text),
-            Label::Check(i) => i.set_text(text),
-            Label::Sub(i) => i.set_text(text),
-            Label::System(i) => i.set_text(text),
+            Self::Edit(_) | Self::Quit | Self::Minimize => true,
+            _ if modal => false,
+            Self::About | Self::Updates | Self::Url(_) | Self::Fullscreen => true,
+            _ => ready,
         }
     }
 }
 
-/// The menu bar, kept alive for as long as the app runs.
-pub struct MenuBar {
-    _menu: Menu,
-    actions: Vec<(MenuId, Action)>,
-    /// Each label with its English text, and the language they're shown in.
-    labels: Vec<(Label, &'static str)>,
-    language: String,
-    /// What only makes sense once first run is done (the palette's rule).
-    gated: Vec<MenuItem>,
-    simple: CheckMenuItem,
-    advanced: CheckMenuItem,
-    clean: CheckMenuItem,
-    deep: CheckMenuItem,
-    picked: Receiver<MenuId>,
-    /// What was picked, other than Edit items, waiting for [`update`].
-    pending: Vec<Action>,
+fn event_action(event: Event) -> Option<Action> {
+    match event {
+        Event::Click(command) => Action::from_command(&command),
+        Event::Tap(chord) | Event::Key(chord) | Event::Repeat(chord) => {
+            // Shared native text equivalents are taps when the text field has the keys. Feed
+            // the very same edit path as a click, including the app's asynchronous image paste.
+            EDIT_COMMANDS.iter().find(|(_, _, key, _)| Chord::parse(key).ok().as_ref() == Some(&chord)).map(|(_, _, _, edit)| Action::Edit(*edit))
+        }
+        _ => None,
+    }
 }
 
-fn cmd(key: Code) -> Option<Accelerator> {
-    Some(Accelerator::new(Modifiers::META, key))
+fn layout(ready: bool, beginner: bool, deep: bool, modal: bool) -> Layout {
+    let item = |id: &str, label: &str, shortcut: &str| {
+        let command = CommandRef::new(id);
+        let enabled = Action::from_command(&command).is_some_and(|action| action.allowed(ready, modal));
+        let mut item = Item::new(command, tr(label)).english(label).enabled(enabled);
+        if let Ok(chord) = Chord::parse(shortcut) {
+            item = item.shortcut(chord);
+            // The app owns these established shortcuts and uses the same action for a key or
+            // a mouse pick. Shared layout-assigned equivalents remain clicks as well.
+            item.layout_shortcut = true;
+        }
+        item
+    };
+    let sep = || Node::Separator;
+    let app = Menu::new(
+        "Craft Anything",
+        vec![
+            item("app.about", "About Craft Anything", "").role(ItemRole::About).into(),
+            item("app.settings", "Settings", "Cmd+Comma").role(ItemRole::Settings).into(),
+            item("app.quit", "Quit Craft Anything", "Cmd+Q").role(ItemRole::Quit).into(),
+        ],
+    )
+    .role(MenuRole::App);
+    let file = Menu::new(
+        tr("File"),
+        vec![
+            item("file.new", "New project", "Cmd+N").into(),
+            item("file.open", "Open a file…", "Cmd+O").into(),
+            item("file.open-folder", "Open a folder or app bundle…", "Cmd+Shift+O").into(),
+            sep(),
+            item("file.export", "Export a report (Markdown)", "").into(),
+        ],
+    )
+    .role(MenuRole::File);
+    let mut edits = Vec::new();
+    for (index, (id, label, shortcut, _)) in EDIT_COMMANDS.iter().enumerate() {
+        if matches!(index, 2 | 5) {
+            edits.push(sep());
+        }
+        edits.push(item(id, label, shortcut).into());
+    }
+    let edit = Menu::new(tr("Edit"), edits).role(MenuRole::Edit);
+    let view = Menu::new(
+        tr("View"),
+        vec![
+            item("view.palette", "Command palette", "Cmd+K").into(),
+            sep(),
+            item("view.simple", "Simple", "").radio(beginner).into(),
+            item("view.advanced", "Advanced", "").radio(!beginner).into(),
+            sep(),
+            item("view.clean-room", "Clean room", "").radio(!deep).into(),
+            item("view.deep", "Deep", "").radio(deep).into(),
+            sep(),
+            item("view.theme", "Switch light / dark theme", "").into(),
+            sep(),
+            item("view.fullscreen", "Full screen", "Cmd+Ctrl+F").into(),
+        ],
+    )
+    .role(MenuRole::View);
+    let help = Menu::new(
+        tr("Help"),
+        vec![
+            item("help.updates", "Check for Updates…", "").into(),
+            sep(),
+            item("help.website", "Craft Anything on GitHub", "").into(),
+            item("help.report", "Report a problem…", "").into(),
+        ],
+    )
+    .role(MenuRole::Help);
+    let translate = |label: &'static str| tr(label);
+    craft_menu::mac_layout(&craft_menu::MenuBar::new(vec![app, file, edit, view, help]), &LayoutOptions::new("Craft Anything").label(&translate))
 }
 
 impl MenuBar {
-    /// Builds the menu bar and puts it in place of the system's default one. Call on the main
-    /// thread once the window is open; `None` (logged) if the system refused it.
-    pub fn install(ctx: &egui::Context) -> Option<Self> {
-        let mut actions = Vec::new();
-        let mut labels = Vec::new();
-        let mut item = |label: &'static str, key: Option<Accelerator>, action: Action| {
-            let i = MenuItem::new(tr(label), true, key);
-            actions.push((i.id().clone(), action));
-            labels.push((Label::Item(i.clone()), label));
-            i
-        };
-        let settings = item("Settings", cmd(Code::Comma), Action::App(AppCommand::Settings));
-        let quit = item("Quit Craft Anything", cmd(Code::KeyQ), Action::Quit);
-        let new_project = item("New project", cmd(Code::KeyN), Action::NewProject);
-        let open_file = item("Open a file…", cmd(Code::KeyO), Action::App(AppCommand::OpenFile));
-        let open_folder =
-            item("Open a folder or app bundle…", Some(Accelerator::new(Modifiers::META | Modifiers::SHIFT, Code::KeyO)), Action::App(AppCommand::OpenFolder));
-        let export = item("Export a report (Markdown)", None, Action::App(AppCommand::ExportReport));
-        let palette = item("Command palette", cmd(Code::KeyK), Action::Palette);
-        let theme = item("Switch light / dark theme", None, Action::App(AppCommand::ToggleTheme));
-        let website = item("Craft Anything on GitHub", None, Action::Url(REPO));
-        let updates = item("Check for Updates…", None, Action::Updates);
-        let report = item("Report a problem…", None, Action::Url(NEW_ISSUE));
-        let undo = item("Undo", cmd(Code::KeyZ), Action::Edit(Edit::Undo));
-        let redo = item("Redo", Some(Accelerator::new(Modifiers::META | Modifiers::SHIFT, Code::KeyZ)), Action::Edit(Edit::Redo));
-        let cut = item("Cut", cmd(Code::KeyX), Action::Edit(Edit::Cut));
-        let copy = item("Copy", cmd(Code::KeyC), Action::Edit(Edit::Copy));
-        let paste = item("Paste", cmd(Code::KeyV), Action::Edit(Edit::Paste));
-        let select_all = item("Select all", cmd(Code::KeyA), Action::Edit(Edit::SelectAll));
-        let mut check = |label: &'static str, action: Action| {
-            let i = CheckMenuItem::new(tr(label), true, false, None);
-            actions.push((i.id().clone(), action));
-            labels.push((Label::Check(i.clone()), label));
-            i
-        };
-        let simple = check("Simple", Action::Mode(Mode::Beginner));
-        let advanced = check("Advanced", Action::Mode(Mode::Experienced));
-        let clean = check("Clean room", Action::Deep(false));
-        let deep = check("Deep", Action::Deep(true));
-
-        let mut sub = |label: &'static str| {
-            let s = Submenu::new(tr(label), true);
-            labels.push((Label::Sub(s.clone()), label));
-            s
-        };
-        // The first submenu is the app menu; macOS titles it with the app's name.
-        let app_menu = Submenu::new("Craft Anything", true);
-        let file = sub("File");
-        let edit = sub("Edit");
-        let view = sub("View");
-        let window = sub("Window");
-        let help = sub("Help");
-        // The system's own items, named in the app's language rather than the system's.
-        let mut system = |make: fn(Option<&str>) -> PredefinedMenuItem, label: &'static str| {
-            let i = make(Some(&tr(label)));
-            labels.push((Label::System(i.clone()), label));
-            i
-        };
-        let services = system(PredefinedMenuItem::services, "Services");
-        let hide = system(PredefinedMenuItem::hide, "Hide Craft Anything");
-        let hide_others = system(PredefinedMenuItem::hide_others, "Hide others");
-        let show_all = system(PredefinedMenuItem::show_all, "Show all");
-        let close_window = system(PredefinedMenuItem::close_window, "Close window");
-        let fullscreen = system(PredefinedMenuItem::fullscreen, "Full screen");
-        let minimise = system(PredefinedMenuItem::minimize, "Minimise");
-        let zoom = system(PredefinedMenuItem::maximize, "Zoom");
-        let to_front = system(PredefinedMenuItem::bring_all_to_front, "Bring all to front");
-        let about_metadata = AboutMetadata { name: Some("Craft Anything".into()), version: Some(env!("CARGO_PKG_VERSION").into()), ..Default::default() };
-        let about = PredefinedMenuItem::about(Some(&tr("About Craft Anything")), Some(about_metadata));
-        labels.push((Label::System(about.clone()), "About Craft Anything"));
-        let sep = PredefinedMenuItem::separator;
-        let menu = Menu::new();
-        let built = app_menu
-            .append_items(&[&about, &sep(), &settings, &sep(), &services, &sep(), &hide, &hide_others, &show_all, &sep(), &quit])
-            .and_then(|()| file.append_items(&[&new_project, &open_file, &open_folder, &sep(), &export, &sep(), &close_window]))
-            .and_then(|()| edit.append_items(&[&undo, &redo, &sep(), &cut, &copy, &paste, &sep(), &select_all]))
-            .and_then(|()| view.append_items(&[&palette, &sep(), &simple, &advanced, &sep(), &clean, &deep, &sep(), &theme, &sep(), &fullscreen]))
-            .and_then(|()| window.append_items(&[&minimise, &zoom, &sep(), &to_front]))
-            .and_then(|()| help.append_items(&[&updates, &sep(), &website, &report]))
-            .and_then(|()| menu.append_items(&[&app_menu, &file, &edit, &view, &window, &help]));
-        if let Err(e) = built {
-            log::warn!("the menu bar couldn't be built: {e}");
-            return None;
-        }
-        menu.init_for_nsapp();
-        window.set_as_windows_menu_for_nsapp();
-        help.set_as_help_menu_for_nsapp();
-
-        // Picks arrive between frames: pass them on and wake the UI to act on them.
-        let (tx, picked) = channel();
-        let ctx = ctx.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-            let _ = tx.send(e.id);
-            ctx.request_repaint();
-        }));
-        let gated = vec![settings, new_project, open_file, open_folder, export, palette, theme];
-        Some(Self { _menu: menu, actions, labels, language: i18n::language(), gated, simple, advanced, clean, deep, picked, pending: Vec::new() })
+    pub fn install(app: &CraftApp, ctx: &egui::Context) -> Option<Self> {
+        let mut driver = craft_menu::mac::install(ctx, &layout(app.settings.first_run_done, app.beginner(), app.settings.deep_mode, false).bar)?;
+        driver.set_modal_rules(ModalRules::default().in_dialogs(std::iter::once("app.quit").chain(EDIT_COMMANDS.iter().map(|(id, _, _, _)| *id))));
+        Some(Self { driver, raw_menu_input: craft_menu_input::NativeMenuInput::default(), pending: Vec::new(), about: false })
     }
 }
 
-/// Turns the Edit items picked since the last frame into input for the frame about to start, for
-/// the focused text box; the rest of the picks wait for [`update`]. Call before the frame runs.
+/// Turns the Edit items picked since the last frame into input for the frame about to start,
+/// using the shared native menu's event drain and dismissal filter. Other picks wait for update.
 pub fn feed(app: &mut CraftApp, ctx: &egui::Context, input: &mut egui::RawInput) {
     let Some(bar) = app.menu_bar.as_mut() else { return };
+    let installing = app.updates.installing();
+    bar.driver.set_gate(Gate::default().modal(app.state.settings_open || bar.about || installing).text_editing(ctx.text_edit_focused()));
     let mut edits = Vec::new();
-    for id in bar.picked.try_iter() {
-        match bar.actions.iter().find(|(i, _)| *i == id).map(|(_, a)| *a) {
-            Some(Action::Edit(edit)) => edits.push(edit),
-            Some(action) => bar.pending.push(action),
-            None => {}
+    for action in bar.driver.poll_raw_events(|tracking| bar.raw_menu_input.dismiss(tracking, input)).into_iter().filter_map(event_action) {
+        if installing {
+            continue;
+        }
+        match action {
+            Action::Edit(edit) => edits.push(edit),
+            action => bar.pending.push(action),
         }
     }
     let command = command_held(ctx, input);
@@ -245,44 +263,31 @@ fn clipboard_text() -> Option<String> {
     arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()
 }
 
-/// Runs what was picked since the last frame and shows the current mode and switches.
+/// Runs deferred actions on the UI thread, including hidden-window logic ticks.
 pub fn update(app: &mut CraftApp, ctx: &egui::Context) {
-    let mut picked = Vec::new();
-    if let Some(bar) = app.menu_bar.as_mut() {
-        let language = i18n::language();
-        if bar.language != language {
-            for (label, text) in &bar.labels {
-                label.set(&tr(text));
-            }
-            bar.language = language;
-        }
-        picked = std::mem::take(&mut bar.pending);
-    }
-    let Some(bar) = app.menu_bar.as_ref() else { return };
-    let ready = app.settings.first_run_done;
-    for i in &bar.gated {
-        if i.is_enabled() != ready {
-            i.set_enabled(ready);
-        }
-    }
-    let deep = app.settings.deep_mode;
-    let beginner = app.beginner();
-    for (item, on) in [(&bar.simple, beginner), (&bar.advanced, !beginner), (&bar.clean, !deep), (&bar.deep, deep)] {
-        if item.is_enabled() != ready {
-            item.set_enabled(ready);
-        }
-        if item.is_checked() != on {
-            item.set_checked(on);
-        }
-    }
+    let Some(bar) = app.menu_bar.as_mut() else { return };
+    let picked = std::mem::take(&mut bar.pending);
     for action in picked {
+        // A prior action in this batch may just have opened Settings/About. Recheck the gate at
+        // execution, not only when the native bar reported the choice.
+        let modal = app.state.settings_open || app.menu_bar.as_ref().is_some_and(|bar| bar.about);
+        if app.updates.installing() || !action.allowed(app.settings.first_run_done, modal) {
+            continue;
+        }
         match action {
             Action::Updates => app.updates.check(ctx),
             Action::Quit => crate::closing::quit(ctx),
+            Action::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Action::About => {
+                if let Some(bar) = app.menu_bar.as_mut() {
+                    bar.about = true;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Action::Fullscreen => ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)))),
             Action::Url(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
-            // Already in the frame's input (`feed`).
             Action::Edit(_) => {}
-            _ if !ready => {}
             Action::App(c) => palette::run_app_command(app, c),
             Action::NewProject => app.state.screen = Screen::Home,
             Action::Palette => palette::toggle(app),
@@ -290,12 +295,100 @@ pub fn update(app: &mut CraftApp, ctx: &egui::Context) {
             Action::Deep(on) => app.set_deep(on),
         }
     }
+    let modal = app.state.settings_open || app.menu_bar.as_ref().is_some_and(|bar| bar.about) || app.updates.installing();
+    let layout = layout(app.settings.first_run_done, app.beginner(), app.settings.deep_mode, modal);
+    if let Some(bar) = app.menu_bar.as_mut() {
+        bar.driver.set_gate(Gate::default().modal(modal).text_editing(ctx.text_edit_focused()));
+        let key = layout.bar.clone();
+        for clash in bar.driver.sync_with(&key, || layout) {
+            log::info!("Craft Anything native menu: {clash:?}");
+        }
+    }
+}
+
+/// Dismiss the topmost native About dialog before any underlying Escape handling.
+pub(crate) fn dismiss_about(app: &mut CraftApp) -> bool {
+    app.menu_bar.as_mut().is_some_and(|bar| std::mem::replace(&mut bar.about, false))
+}
+
+/// About is also available during first-run setup; use the same app-name/version content as
+/// Settings on non-macOS, without bypassing the first-run application gate.
+pub fn show_about(app: &mut CraftApp, ctx: &egui::Context) {
+    let Some(bar) = app.menu_bar.as_mut() else { return };
+    if !bar.about {
+        return;
+    }
+    let resp = egui::Modal::new(egui::Id::unique("native-about")).show(ctx, |ui| {
+        crate::settings_ui::about(ui);
+        ui.button(tr("Close")).clicked()
+    });
+    if resp.inner || resp.should_close() {
+        bar.about = false;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_menu_with_quit() -> MenuBar {
+    struct Empty;
+    impl craft_menu::Backend for Empty {
+        fn sync(&mut self, _: &craft_menu::MenuBar) {}
+        fn drain(&mut self) -> Vec<Event> {
+            Vec::new()
+        }
+        fn attach(&mut self, _: craft_menu::Dispatch) {}
+    }
+    MenuBar {
+        driver: NativeMenu::new(Box::new(Empty)),
+        raw_menu_input: craft_menu_input::NativeMenuInput::default(),
+        pending: vec![Action::Quit],
+        about: false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Edit, command_held, insert};
+    use super::{Action, Edit, command_held, event_action, insert, layout};
     use egui_kittest::kittest::Queryable as _;
+
+    #[test]
+    fn escape_closes_about_without_leaving_the_project() {
+        let ctx = egui::Context::default();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.state.screen = crate::state::Screen::Project;
+        let mut menu = super::test_menu_with_quit();
+        menu.pending.clear();
+        menu.about = true;
+        app.menu_bar = Some(menu);
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.shortcuts(ui.ctx()));
+        output.textures_delta.clear();
+        assert!(!app.menu_bar.as_ref().unwrap().about);
+        assert!(matches!(app.state.screen, crate::state::Screen::Project));
+    }
+
+    #[test]
+    fn shared_menu_keeps_first_run_gate_and_edit_equivalents() {
+        use craft_menu::{Chord, CommandRef, Event, MenuRole};
+        let initial = layout(false, true, false, false).bar;
+        let items = initial.items();
+        let enabled = |id| items.iter().find(|i| i.command.id == id).is_some_and(|i| i.enabled);
+        assert!(!enabled("file.new"));
+        assert!(!enabled("app.settings"));
+        assert!(enabled("app.about"));
+        assert!(enabled("app.quit"));
+        assert!(enabled("edit.paste"));
+        assert!(initial.menu(MenuRole::Window).is_some());
+        assert!(matches!(event_action(Event::Click(CommandRef::new("edit.paste"))), Some(Action::Edit(Edit::Paste))));
+        assert!(matches!(event_action(Event::Tap(Chord::parse("Cmd+V").expect("valid chord"))), Some(Action::Edit(Edit::Paste))));
+        assert!(!Action::NewProject.allowed(true, true), "a queued action behind a newly opened modal is refused");
+        assert!(Action::Edit(Edit::Paste).allowed(false, true));
+        assert!(Action::Quit.allowed(false, true));
+        let active = layout(true, false, true, false).bar;
+        assert_eq!(active.items().iter().find(|i| i.command.id == "view.deep").and_then(|i| i.kind.checked()), Some(true));
+    }
 
     /// A text box shown each frame; `.1` counts the frames that asked for a pasted picture.
     fn text_box(text: &str) -> egui_kittest::Harness<'static, (String, usize)> {

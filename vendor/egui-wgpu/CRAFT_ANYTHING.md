@@ -1,6 +1,6 @@
 # egui-wgpu 0.37.0, patched for Craft Anything
 
-This is a copy of `egui-wgpu` 0.37.0 (from `storytold/egui` `399fc6e`, MIT OR Apache-2.0, see `LICENSE-*`) with one change, used through `[patch."https://github.com/storytold/egui.git"]` in the workspace `Cargo.toml`.
+This is a copy of `egui-wgpu` 0.37.0 (from `storytold/egui` `1934b16`, MIT OR Apache-2.0, see `LICENSE-*`) with one change, used through `[patch."https://github.com/storytold/egui.git"]` in the workspace `Cargo.toml`.
 
 ## The change
 
@@ -18,6 +18,8 @@ directory is upstream's code as published, including its `unsafe` (window handle
 macOS's Metal layer), which the workspace's `unsafe_code = "forbid"` doesn't reach: like
 `vendor/wgpu-hal`, this is a dependency kept as published, not the project's own code. Upstream
 issues in the unchanged code are left to upstream.
+
+The refreshed source also invalidates retained sampler options when a native view is rebound to a managed ID, so the next image update cannot reuse the wrong view.
 
 ## Why
 

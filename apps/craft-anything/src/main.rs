@@ -77,7 +77,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         report_launch_profile_error("config directory override was already selected");
         std::process::exit(2);
     }
-    Some(launch.passthrough_args)
+    Some(launch.passthrough_args_with_launcher_separator())
 }
 
 /// Set when this start draws with the software renderer (WARP), as with
@@ -620,6 +620,22 @@ fn log_to_file() {
 mod graphics_tests {
     use super::*;
     use eframe::wgpu::Dx12Compiler;
+
+    #[test]
+    fn launcher_profile_parser_preserves_literal_startup_targets() {
+        use std::ffi::OsString;
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().canonicalize().unwrap().join("nightly");
+        for target in ["--version", "-V", "--profile-root", "file with spaces.bin"] {
+            let argv = craft_nightly::launch_arguments(&root, &[OsString::from(target)]);
+            let launch =
+                craft_nightly::parse_startup(build_flavor::BuildFlavor::NightlyV1, &build_flavor::profile_spec(), argv, &craft_nightly::StartupOptions::new())
+                    .unwrap();
+            assert!(!launch.is_version_query());
+            let args: Vec<String> = launch.passthrough_args_with_launcher_separator().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(startup_target(&args), Some(PathBuf::from(target)));
+        }
+    }
 
     #[test]
     fn startup_target_preserves_option_looking_filenames_after_a_delimiter() {

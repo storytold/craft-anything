@@ -39,6 +39,8 @@ mod parity {
                 (Ok(a), Ok(b)) => {
                     assert_eq!(format!("{a:?}"), format!("{b:?}"));
                     assert_eq!(a.access, b.access);
+                    assert_eq!(a.deprecated, b.deprecated);
+                    assert_eq!(a.synthetic_attr, b.synthetic_attr);
                     assert_eq!(a.signature, b.signature);
                     assert_eq!(a.annotations, b.annotations);
                     assert_eq!(serde_json::to_value(&a.inner_classes).unwrap(), serde_json::to_value(&b.inner_classes).unwrap());

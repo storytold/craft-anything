@@ -15,7 +15,10 @@ fn config(f: impl FnOnce(&mut [u8])) -> (String, String) {
 
 #[test]
 fn carrier_zero_is_distinct_from_unspecified() {
-    assert_eq!(config(|c| c[6..8].fill(255)).0, "mnc0");
+    // Android stores explicit MNC zero as 0xffff; ResTable_config::toString
+    // displays the stored nonzero value, not the source directory spelling.
+    assert_eq!(config(|c| c[6..8].fill(255)).0, "mnc65535");
+    assert_eq!(config(|c| c[6..8].copy_from_slice(&42u16.to_le_bytes())).0, "mnc42");
     assert_eq!(config(|_| {}).0, "default");
 }
 

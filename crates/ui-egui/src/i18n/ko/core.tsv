@@ -1428,6 +1428,7 @@ Run Engine/Build/BatchFiles/Linux/SetupToolchain.sh in the engine folder to inst
 Unreal is here, but it also needs Xcode.	Unreal은 있지만 Xcode도 필요합니다.
 About 60 GB, an Epic Games account, and Xcode.	약 60 GB, Epic Games 계정, Xcode가 필요합니다.
 File	파일
+Edit	편집
 View	보기
 Window	윈도우
 Help	도움말

@@ -680,6 +680,28 @@ mod tests {
         assert!(harness.state().updates.open, "an update that is installing keeps its window");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_quit_during_install_does_not_arm_a_later_window_close() {
+        let ctx = egui::Context::default();
+        let mut app = crate::demo::app(crate::demo::engine(craft_anything_engine::Mode::Beginner, true));
+        app.menu_bar = Some(crate::menu::test_menu_with_quit());
+        app.updates.installing = true;
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| crate::menu::update(&mut app, ctx));
+        app.updates.installing = false; // The installation failed; the old app remains open.
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        let mut hidden = false;
+        let output = ctx.run_logic(&input, |ctx| {
+            crate::closing::keep_running(ctx, || {
+                hidden = true;
+                true
+            })
+        });
+        assert!(hidden);
+        assert!(output.viewport_commands.get(&egui::ViewportId::ROOT).is_some_and(|commands| commands.contains(&egui::ViewportCommand::CancelClose)));
+    }
+
     #[test]
     fn a_failed_helper_is_reported_when_the_old_app_restarts() {
         let mut updates = Updates::default();

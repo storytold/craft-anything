@@ -295,7 +295,7 @@ fn page_height(ctx: &egui::Context) -> f32 {
 /// The app's name and version, on every system (only macOS has an About in its menu bar). The
 /// version can be selected, or copied with the button beside it, which the keyboard reaches too
 /// (egui leaves selectable labels out of Tab), for a report.
-fn about(ui: &mut Ui) {
+pub(crate) fn about(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     ui.label(theme::heading("Craft Anything", theme::SECTION));
     ui.add_space(theme::space::XS);

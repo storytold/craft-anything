@@ -147,10 +147,19 @@ mod tests {
             args(&["-V"]),
             args(&["--launch-profile", "nightly-v1", "--profile-root", absolute(), "--version"]),
             args(&["--profile-root", absolute(), "--launch-profile", "nightly-v1", "-V"]),
-            args(&["--launch-profile", "nightly-v1", "--profile-root", absolute(), "--", "--version"]),
+            craft_nightly::version_query_arguments(std::path::Path::new(absolute())),
         ] {
             let launch = parse_startup(BuildFlavor::NightlyV1, &spec, argv.clone(), &StartupOptions::new()).unwrap();
             assert!(launch.is_version_query(), "{argv:?}");
+        }
+
+        // The shared startup contract deliberately treats arguments after the
+        // launcher separator as literal filenames, including --version and -V.
+        for name in ["--version", "-V"] {
+            let literal = craft_nightly::launch_arguments(std::path::Path::new(absolute()), &args(&[name]));
+            let launch = parse_startup(BuildFlavor::NightlyV1, &spec, literal, &StartupOptions::new()).unwrap();
+            assert!(!launch.is_version_query());
+            assert_eq!(launch.passthrough_args, args(&[name]));
         }
 
         let extra = parse_startup(BuildFlavor::NightlyV1, &spec, args(&["--version", "extra"]), &StartupOptions::new()).unwrap();
