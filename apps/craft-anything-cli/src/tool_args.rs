@@ -274,7 +274,10 @@ pub fn parse(spec: &ToolSpec, schema: &Value, args: &[String]) -> Result<ToolInv
             continue;
         }
         if let Some((key, inline)) = long {
-            let snake = key.replace('-', "_");
+            // Exact declared property first (a plugin may spell a property with dashes, e.g. `foo-bar`),
+            // then the dash-to-underscore alias (the usual `--output-format` → `output_format`). This keeps
+            // `--flag` and `--json` in agreement for both spellings (RFC-0018 rule 1.4, issue #3420).
+            let snake = if props.contains_key(&key) { key.clone() } else { key.replace('-', "_") };
             let is_target = spec.requires == Requires::Target;
             // Output format and target-open options, unless the tool has an option of the same name.
             if !props.contains_key(&snake) && (snake == "output_format" || snake == "format" || (is_target && OPEN_OPTIONS.contains(&snake.as_str()))) {
@@ -756,6 +759,30 @@ mod tests {
         assert_eq!(inv.params, json!({"foo-bar": {"x": 1}}));
         let inv = super::parse(spec, &schema, &json_arg(r#"{"based-on-revision":3}"#)).unwrap();
         assert_eq!(inv.params, json!({"based_on_revision": 3}));
+    }
+
+    #[test]
+    fn a_dashed_property_is_matched_exactly_by_its_flag_not_only_by_json() {
+        // #3420: a plugin may declare a property with dashes (`foo-bar`); the direct flag `--foo-bar={...}`
+        // must resolve to that exact property (object type), not fall through to `foo_bar` and be refused.
+        let r = Registry::with_all_tools();
+        let spec = r.get("core_journal_read").unwrap();
+        let schema = json!({"type": "object", "properties": {"foo-bar": {"type": "object"}}});
+        let inv = super::parse(spec, &schema, &["--foo-bar={\"x\":1}".to_string()]).unwrap();
+        assert_eq!(inv.params, json!({"foo-bar": {"x": 1}}), "exact dashed property via --flag");
+        // The two spellings agree.
+        let inv = super::parse(spec, &schema, &["--json".to_string(), r#"{"foo-bar":{"x":1}}"#.to_string()]).unwrap();
+        assert_eq!(inv.params, json!({"foo-bar": {"x": 1}}), "--json agrees with --flag");
+
+        // And when BOTH `tag-list` (array) and `tag_list` (string) are declared, each flag selects its own type:
+        let schema2 = json!({"type": "object", "properties": {
+            "tag-list": {"type": "array", "items": {"type": "string"}},
+            "tag_list": {"type": "string"},
+        }});
+        let inv = super::parse(spec, &schema2, &["--tag-list=[\"a\",\"b\"]".to_string()]).unwrap();
+        assert_eq!(inv.params["tag-list"], json!(["a", "b"]), "--tag-list uses the array property (not the tag_list string)");
+        let inv = super::parse(spec, &schema2, &["--tag_list=single".to_string()]).unwrap();
+        assert_eq!(inv.params["tag_list"], json!("single"), "--tag_list uses the string property");
     }
 
     #[test]
