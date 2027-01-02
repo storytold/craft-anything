@@ -48,7 +48,8 @@ pub fn complete(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return None;
     }
-    let matches: Vec<&str> = COMMANDS.iter().filter(|(n, _)| n.starts_with(name)).map(|(n, _)| *n).collect();
+    let name = name.to_ascii_lowercase();
+    let matches: Vec<&str> = COMMANDS.iter().filter(|(n, _)| n.starts_with(&name)).map(|(n, _)| *n).collect();
     if matches.len() == 1 { Some(matches[0]) } else { None }
 }
 
@@ -78,5 +79,25 @@ mod tests {
         assert_eq!(complete("ap"), Some("approvals"));
         assert_eq!(complete(""), None);
         assert_eq!(complete("x"), None);
+        assert_eq!(complete("X"), None);
+        assert_eq!(complete("BtWx"), None);
+    }
+
+    #[test]
+    fn upper_case_btw_prefixes_complete() {
+        assert_eq!(complete("B"), Some("btw"));
+        assert_eq!(complete("BT"), Some("btw"));
+    }
+
+    #[test]
+    fn mixed_case_approvals_prefixes_complete() {
+        assert_eq!(complete("AP"), Some("approvals"));
+        assert_eq!(complete("aP"), Some("approvals"));
+    }
+
+    #[test]
+    fn a_fully_typed_upper_case_name_matches_canonical_command() {
+        assert_eq!(complete("BTW"), Some("btw"));
+        assert_eq!(complete("APPROVALS"), Some("approvals"));
     }
 }
