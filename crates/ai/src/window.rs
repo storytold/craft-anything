@@ -135,7 +135,7 @@ impl WindowProbe for ModelList {
     }
     fn window(&self, server: &Server<'_>, fetch: &dyn Fetch) -> Option<u64> {
         let m = server.listed(fetch)?;
-        ["context_length", "context_window", "max_model_len"].iter().find_map(|k| number(&m, &[k])).or_else(|| number(&m, &["meta", "n_ctx"]))
+        ["context_length", "context_window", "max_model_len"].iter().find_map(|k| number(&m, &[k]).filter(|n| *n >= MIN_WINDOW)).or_else(|| number(&m, &["meta", "n_ctx"]).filter(|n| *n >= MIN_WINDOW))
     }
 }
 
@@ -291,11 +291,24 @@ mod tests {
     }
 
     #[test]
+    fn an_implausible_context_length_does_not_mask_a_valid_field() {
+        let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", "context_length": 0, "context_window": 8192}]}))]);
+        assert_eq!(read("https://svc/v1", "m", &f, false).map(|w| w.tokens), Some(8192));
+    }
+
+    #[test]
     fn each_model_list_field_is_read() {
         for (field, n) in [("context_window", 131_072_u64), ("max_model_len", 32_768)] {
             let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", field: n}]}))]);
             assert_eq!(read("https://svc/v1", "m", &f, false).map(|w| w.tokens), Some(n), "{field}");
         }
+    }
+
+    #[test]
+    fn implausible_context_length_is_skipped_for_valid_fallback() {
+        // Issue #3429: context_length=0 should not mask a valid context_window
+        let f = Canned::new(&[("https://svc/v1/models", json!({"data": [{"id": "m", "context_length": 0, "context_window": 8192}]}))]);
+        assert_eq!(read("https://svc/v1", "m", &f, false).map(|w| w.tokens), Some(8192));
     }
 
     #[test]
