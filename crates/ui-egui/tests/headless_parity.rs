@@ -75,6 +75,7 @@ const ACTIONS: &[Action] = &[
     a("answer_request",      "answer a question or approval card",             Tool(&["project_inbox_answer"])),
     a("pause",               "stop the running build",                         Tool(&["rebuild_stop"])),
     a("unsend",              "take back a note the builder hasn't read yet",   Tool(&["rebuild_note_withdraw"])),
+    a("Project › Start a new builder conversation", "start the builder's next turn in a new conversation", Tool(&["rebuild_conversation_restart"])),
     a("continue_build",      "carry on a build that stopped part-way",         Cli("rebuild <target> <request> --continue-in --resume")),
     a("open_preview",        "open the built website in the browser",          Tool(&["project_preview"])),
     a("play",                "play the built game or start the built app",     Tool(&["project_play"])),
