@@ -295,6 +295,8 @@ pub struct TurnResult {
     pub message: Msg,
     pub stop: StopReason,
     pub usage: Usage,
+    /// The backend detected missing token counts needed for pricing this reply.
+    pub usage_incomplete: bool,
     pub model: String,
     /// A provider-specific instruction to send to the model before continuing.
     pub follow_up: Option<String>,
@@ -347,6 +349,10 @@ pub trait ChatModel: Send {
     fn turn(&mut self, req: &TurnRequest<'_>, on_delta: &mut dyn FnMut(Delta), stop: &Stop) -> Result<TurnResult, ToolError>;
     /// Model id, for display, journal and pricing.
     fn model(&self) -> String;
+    /// Whether this client's billing endpoint uses first-party OpenAI prices.
+    fn uses_openai_standard_rates(&self) -> bool {
+        false
+    }
     /// The context window its server says it has loaded, when it says one (see [`crate::window`]).
     /// Asked on the agent's worker, never on the UI thread.
     fn context_window(&self, _tag: &crate::requests::Tag) -> Option<crate::window::Window> {

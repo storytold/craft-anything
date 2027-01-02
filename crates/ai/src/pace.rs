@@ -65,6 +65,10 @@ impl ChatModel for Paced {
         self.inner.model()
     }
 
+    fn uses_openai_standard_rates(&self) -> bool {
+        self.inner.uses_openai_standard_rates()
+    }
+
     fn context_window(&self, tag: &crate::requests::Tag) -> Option<crate::window::Window> {
         self.inner.context_window(tag)
     }

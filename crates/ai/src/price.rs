@@ -1,17 +1,18 @@
 //! The cost meter: USD per million tokens by model, overridable in settings.
 
 use crate::config::Price;
-use crate::model::Usage;
+use crate::model::{TurnResult, Usage};
 use std::collections::BTreeMap;
 
 const fn p(input: f64, output: f64, cache_read: f64) -> Price {
     Price { input_per_mtok: input, output_per_mtok: output, cache_read_per_mtok: Some(cache_read), cache_write_per_mtok: None }
 }
 
-/// Built-in list prices (USD per million tokens, first-party API rates, checked 2026-10; Opus 5.6 2026-12-22).
+/// Built-in prices that do not require the OpenAI billing endpoint.
 pub fn builtin(model: &str) -> Option<Price> {
     let m = model.rsplit('/').next().unwrap_or(model);
     Some(match m {
+        // Anthropic API rates (checked 2026-10; Opus 5.6 2026-12-22).
         "claude-opus-5-6" => p(4.0, 20.0, 0.20),
         "claude-opus-5-5" => p(4.0, 20.0, 0.20),
         "claude-sonnet-5-5" => p(2.0, 10.0, 0.20),
@@ -25,12 +26,60 @@ pub fn builtin(model: &str) -> Option<Price> {
     })
 }
 
-/// Cost of one turn's usage, or `None` when the price is unknown. Local models cost nothing.
+const GPT_5_ALIAS: &str = "gpt-5";
+const GPT_5_SNAPSHOT: &str = "gpt-5-2025-08-07";
+
+/// A documented snapshot the first-party endpoint may report for a requested alias.
+/// https://developers.openai.com/api/docs/models/gpt-5
+pub(crate) fn openai_snapshot(requested: &str, openai_standard: bool) -> Option<&'static str> {
+    (openai_standard && requested == GPT_5_ALIAS).then_some(GPT_5_SNAPSHOT)
+}
+
+/// OpenAI Standard text-token rates (checked 2026-12-27). Without a reported token
+/// count, reserve at the higher rate: an estimate cannot rule out crossing the tier.
+fn openai_builtin(model: &str, input_tokens: Option<u64>) -> Option<Price> {
+    let tiered = |input, output, cache_read| {
+        if input_tokens.is_none_or(|n| n > 272_000) { p(input * 2.0, output * 1.5, cache_read * 2.0) } else { p(input, output, cache_read) }
+    };
+    Some(match model {
+        GPT_5_ALIAS | GPT_5_SNAPSHOT => p(1.25, 10.0, 0.125),
+        // https://developers.openai.com/api/docs/pricing.md
+        "gpt-6.3-astra" | "gpt-6.2-astra" => tiered(8.0, 40.0, 0.40),
+        "gpt-6.2-sol" | "gpt-6.1-sol" => tiered(2.0, 10.0, 0.10),
+        "gpt-6.1-terra" => tiered(1.0, 5.0, 0.05),
+        "gpt-6-luna" => tiered(0.10, 0.50, 0.01),
+        _ => return None,
+    })
+}
+
+pub(crate) fn for_request(model: &str, input_tokens: Option<u64>, overrides: &BTreeMap<String, Price>, openai_standard: bool) -> Option<Price> {
+    overrides.get(model).copied().or_else(|| builtin_for_endpoint(model, input_tokens, openai_standard))
+}
+
+fn builtin_for_endpoint(model: &str, input_tokens: Option<u64>, openai_standard: bool) -> Option<Price> {
+    builtin(model).or_else(|| if openai_standard { openai_builtin(model, input_tokens) } else { None })
+}
+
+/// Cost of one turn's usage without first-party OpenAI billing context.
+/// Local models cost nothing. An unknown price returns `None`.
 pub fn cost(model: &str, usage: &Usage, overrides: &BTreeMap<String, Price>, local: bool) -> Option<f64> {
+    if local { Some(0.0) } else { reported_cost(model, model, usage, overrides, false) }
+}
+
+pub(crate) fn turn_cost(requested: &str, turn: &TurnResult, overrides: &BTreeMap<String, Price>, local: bool, openai_standard: bool) -> Option<f64> {
     if local {
         return Some(0.0);
     }
-    let price = overrides.get(model).copied().or_else(|| builtin(model))?;
+    if turn.usage_incomplete {
+        return None;
+    }
+    reported_cost(requested, &turn.model, &turn.usage, overrides, openai_standard)
+}
+
+fn reported_cost(requested: &str, model: &str, usage: &Usage, overrides: &BTreeMap<String, Price>, openai_standard: bool) -> Option<f64> {
+    let total_input = usage.input_tokens.saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens);
+    let alias_override = (openai_snapshot(requested, openai_standard) == Some(model)).then(|| overrides.get(requested)).flatten();
+    let price = overrides.get(model).or(alias_override).copied().or_else(|| builtin_for_endpoint(model, Some(total_input), openai_standard))?;
     let per = |tokens: u64, rate: f64| tokens as f64 * rate / 1_000_000.0;
     let read = price.cache_read_per_mtok.unwrap_or(price.input_per_mtok * 0.1);
     let write = price.cache_write_per_mtok.unwrap_or(price.input_per_mtok * 1.25);
@@ -47,7 +96,7 @@ pub fn cost(model: &str, usage: &Usage, overrides: &BTreeMap<String, Price>, loc
 pub struct Meter {
     pub usage: Usage,
     pub cost_usd: f64,
-    /// False once any turn had an unknown price.
+    /// False once any turn had an unknown cost.
     pub cost_known: bool,
     turns: u64,
 }

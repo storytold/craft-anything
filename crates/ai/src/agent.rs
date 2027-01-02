@@ -577,6 +577,7 @@ impl AgentLoop {
         }
         let max_turns = self.chain.get(self.current).map(|s| s.max_turns).unwrap_or(DEFAULT_MAX_TURNS).max(1);
         let mut msg_usage = Usage::default();
+        let mut usage_incomplete = false;
         let mut msg_cost: Option<f64> = Some(0.0);
         let mut turns = 0u32;
         self.failed_builds = 0;
@@ -601,15 +602,13 @@ impl AgentLoop {
             turns += 1;
             // Ask the server for its window before choosing the tools, so Auto chooses from it.
             self.ask_window();
-            let Some(result) = self.one_turn(&mut msg_usage, &mut msg_cost) else { break };
+            let Some(result) = self.one_turn(&mut msg_usage, &mut usage_incomplete, &mut msg_cost) else { break };
             self.last_input = result.usage.input_tokens + result.usage.cache_read_tokens + result.usage.cache_write_tokens;
             self.last_history_estimate = context::estimate_tokens(&self.history).max(1);
             self.last_overhead_estimate = self.sent_overhead_estimate;
-            let (slot_name, local, model_id) = match self.chain.get(self.current) {
-                Some(s) => (s.name.clone(), s.local, result.model.clone()),
-                None => break,
-            };
-            let cost = price::cost(&model_id, &result.usage, &self.cfg.prices, local);
+            let Some(slot) = self.chain.get(self.current) else { break };
+            let cost = price::turn_cost(&slot.model.model(), &result, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates());
+            usage_incomplete |= result.usage_incomplete;
             self.meter.add(result.usage, cost);
             msg_usage.add(result.usage);
             msg_cost = match (msg_cost, cost) {
@@ -619,7 +618,7 @@ impl AgentLoop {
             self.host.journal(
                 "model_turn",
                 json!({
-                    "backend": slot_name, "model": model_id, "input_tokens": result.usage.input_tokens,
+                    "backend": slot.name, "model": result.model, "input_tokens": result.usage.input_tokens,
                     "output_tokens": result.usage.output_tokens, "cache_read_tokens": result.usage.cache_read_tokens,
                     "cache_write_tokens": result.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": result.stop.as_str(),
                     "effort": self.effort().as_str(),
@@ -633,7 +632,7 @@ impl AgentLoop {
                         remediation: Some("Rephrase the question, say why you're examining the software, or try another backend.".into()),
                         log: None,
                     });
-                    self.host.journal("error", json!({"kind": "refusal", "backend": slot_name}));
+                    self.host.journal("error", json!({"kind": "refusal", "backend": slot.name}));
                     // Drop the refused turn so the conversation stays usable.
                     break;
                 }
@@ -697,7 +696,7 @@ impl AgentLoop {
             backend,
             input_tokens: msg_usage.input_tokens.saturating_add(msg_usage.cache_read_tokens).saturating_add(msg_usage.cache_write_tokens),
             output_tokens: msg_usage.output_tokens,
-            tokens_unknown: false,
+            tokens_unknown: usage_incomplete,
             cost_usd: msg_cost,
             cost_is_estimate: false,
         });
@@ -759,7 +758,7 @@ impl AgentLoop {
     /// Make room when the conversation has outgrown its budget: trim old tool results first; when
     /// that isn't enough, replace the oldest part with a summary the model writes. Return the
     /// successful summary call's usage so the message and build account for it too.
-    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Result<Option<(Usage, Option<f64>)>, HeldBack> {
+    fn fit_context(&mut self, system: &str, tools: &[ToolDef]) -> Result<Option<(crate::model::TurnResult, Option<f64>)>, HeldBack> {
         let budget = self.context_budget();
         let estimate = context::estimate_tokens(&self.history).max(1);
         // Without a reported count (a local server often sends none), the system prompt and tool
@@ -800,24 +799,24 @@ impl AgentLoop {
         let mut accounted = None;
         let text = match summary {
             Some(Ok(r)) => {
-                let local = self.chain.get(self.current).is_some_and(|s| s.local);
-                let backend = self.chain.get(self.current).map(|s| s.name.as_str()).unwrap_or_default();
-                let cost = price::cost(&r.model, &r.usage, &self.cfg.prices, local);
+                let Some(slot) = self.chain.get(self.current) else { return Ok(None) };
+                let cost = price::turn_cost(&slot.model.model(), &r, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates());
                 if let Some(t) = ticket {
                     t.settle(cost);
                 }
                 self.meter.add(r.usage, cost);
-                accounted = Some((r.usage, cost));
                 self.host.journal(
                     "model_turn",
                     json!({
-                        "backend": backend, "model": r.model, "input_tokens": r.usage.input_tokens,
+                        "backend": slot.name, "model": r.model, "input_tokens": r.usage.input_tokens,
                         "output_tokens": r.usage.output_tokens, "cache_read_tokens": r.usage.cache_read_tokens,
                         "cache_write_tokens": r.usage.cache_write_tokens, "cost_usd": cost, "stop_reason": r.stop.as_str(),
                         "effort": Effort::Low.as_str(), "purpose": "context_summary",
                     }),
                 );
-                r.message.text()
+                let text = r.message.text();
+                accounted = Some((r, cost));
+                text
             }
             Some(Err(e)) => {
                 // Turned away or never sent: nothing was billed. Otherwise its worst case stays.
@@ -864,7 +863,7 @@ impl AgentLoop {
     fn hold(&self, input: u64, max_tokens: u32) -> Result<Option<HoldTicket>, HeldBack> {
         let Some(gate) = &self.cfg.spend_gate else { return Ok(None) };
         let Some(slot) = self.chain.get(self.current).filter(|s| !s.local) else { return Ok(None) };
-        gate.reserve(&slot.model.model(), input, max_tokens, &self.cfg.prices).inspect_err(|_| {
+        gate.reserve(&slot.model.model(), input, max_tokens, &self.cfg.prices, slot.model.uses_openai_standard_rates()).inspect_err(|_| {
             self.emit(AgentEvent::Status { text: HELD_BACK.into() });
         })
     }
@@ -886,7 +885,7 @@ impl AgentLoop {
     }
 
     /// One model call, falling back along the chain when a backend fails before producing output.
-    fn one_turn(&mut self, msg_usage: &mut Usage, msg_cost: &mut Option<f64>) -> Option<crate::model::TurnResult> {
+    fn one_turn(&mut self, msg_usage: &mut Usage, usage_incomplete: &mut bool, msg_cost: &mut Option<f64>) -> Option<crate::model::TurnResult> {
         // Chain positions already fitted to a window their server reported: each is asked once more.
         let mut refitted = BTreeSet::new();
         loop {
@@ -896,8 +895,9 @@ impl AgentLoop {
             let (system, tools) = (system.as_str(), tools.as_slice());
             // A fallback can have a smaller window than the backend that just failed (its server
             // is asked when it takes over).
-            if let Some((usage, cost)) = self.fit_context(system, tools).ok()? {
-                msg_usage.add(usage);
+            if let Some((summary, cost)) = self.fit_context(system, tools).ok()? {
+                msg_usage.add(summary.usage);
+                *usage_incomplete |= summary.usage_incomplete;
                 *msg_cost = match (*msg_cost, cost) {
                     (Some(a), Some(b)) => Some(a + b),
                     _ => None,
@@ -914,7 +914,6 @@ impl AgentLoop {
             tag.retry = std::mem::take(&mut self.resend);
             let req = TurnRequest { system, messages: &self.history, tools, effort: self.effort(), max_tokens: crate::anthropic::MAX_TOKENS, tag };
             let slot = self.chain.get_mut(self.current)?;
-            let local = slot.local;
             *self.asked.lock().unwrap_or_else(PoisonError::into_inner) = Asked { backend: slot.name.clone(), got_429: false };
             let r = slot.model.turn(
                 &req,
@@ -930,12 +929,11 @@ impl AgentLoop {
                 },
                 &stop,
             );
-            // Settled at what the answer cost, and at nothing for a request the service turned away
-            // or never got. Any other failure keeps its worst case until the turn's cost is
-            // recorded, since what it cost isn't known.
+            // Settle at the measured cost, or at zero if the service refused or never got the
+            // request. An incomplete reply or another failure leaves the estimated hold in place.
             if let Some(t) = ticket {
                 match &r {
-                    Ok(r) => t.settle(price::cost(&r.model, &r.usage, &self.cfg.prices, local)),
+                    Ok(r) => t.settle(price::turn_cost(&slot.model.model(), r, &self.cfg.prices, slot.local, slot.model.uses_openai_standard_rates())),
                     Err(e) if crate::http::never_answered(e) => t.settle(Some(0.0)),
                     Err(_) => drop(t),
                 }
@@ -971,8 +969,9 @@ impl AgentLoop {
                             self.last_overhead_estimate = self.sent_overhead_estimate;
                         }
                         self.emit(AgentEvent::Status { text: format!("{name} has room for {window} tokens; making room…") });
-                        if let Some((usage, cost)) = self.fit_context(&system, &tools).ok()? {
-                            msg_usage.add(usage);
+                        if let Some((summary, cost)) = self.fit_context(&system, &tools).ok()? {
+                            msg_usage.add(summary.usage);
+                            *usage_incomplete |= summary.usage_incomplete;
                             *msg_cost = match (*msg_cost, cost) {
                                 (Some(a), Some(b)) => Some(a + b),
                                 _ => None,
@@ -1469,6 +1468,7 @@ pub(crate) mod tests {
             stop,
             usage: Usage { input_tokens: 10, output_tokens: 5, ..Default::default() },
             model: "claude-opus-5-5".into(),
+            usage_incomplete: false,
             follow_up: None,
         })
     }
@@ -1891,6 +1891,28 @@ pub(crate) mod tests {
             let journal = host.journal.lock().unwrap();
             assert_eq!(journal.iter().filter(|(kind, _)| kind == "model_turn").count(), if failed { 3 } else { 4 });
         }
+    }
+
+    #[test]
+    fn openai_review_a_summary_without_usage_leaves_the_turn_cost_unknown() {
+        let host = Arc::new(FakeHost { calls: Mutex::default(), journal: Mutex::default() });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let look = |id: &str| turn(vec![Block::ToolUse { id: id.into(), name: "look".into(), input: json!({}) }], StopReason::ToolUse);
+        let summary = crate::tests::openai_reply(&[json!({"choices":[{"delta":{"content":"Earlier work."},"finish_reason":"stop"}]})], "claude-opus-5-5");
+        let script = Scripted {
+            turns: VecDeque::from([look("a"), look("b"), Ok(summary), turn(vec![Block::Text { text: "done".into() }], StopReason::EndTurn)]),
+            seen: seen.clone(),
+        };
+        let slot =
+            ModelSlot { name: "Fake".into(), model: Box::new(script), local: false, effort: None, max_turns: 10, context_tokens: 0, tools: Default::default() };
+        let mut c = ApiConversation::start(host.clone(), vec![slot], LoopConfig { context_tokens: 5, ..LoopConfig::default() }).unwrap();
+        c.send("Build it");
+        let events = drain_until_done(&mut c, |_, _| {});
+        assert_eq!(seen.lock().unwrap().len(), 4, "the summary was attempted");
+        assert!(matches!(events.last(), Some(AgentEvent::TurnDone { input_tokens: 30, tokens_unknown: true, cost_usd: None, .. })), "{events:?}");
+        let journal = host.journal.lock().unwrap();
+        let (_, summary) = journal.iter().find(|(_, entry)| entry["purpose"] == "context_summary").unwrap();
+        assert!(summary["cost_usd"].is_null(), "{summary:?}");
     }
 
     /// A huge backend budget can trim a kept conversation without overflow.

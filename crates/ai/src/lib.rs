@@ -783,6 +783,10 @@ impl ChatModel for Tunneled {
         self.inner.model()
     }
 
+    fn uses_openai_standard_rates(&self) -> bool {
+        self.inner.uses_openai_standard_rates()
+    }
+
     fn context_window(&self, tag: &requests::Tag) -> Option<window::Window> {
         self.inner.context_window(tag)
     }

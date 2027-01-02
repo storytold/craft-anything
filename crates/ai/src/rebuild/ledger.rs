@@ -7,10 +7,10 @@
 //!
 //! - at a known cost (what the answer cost, or nothing for a request the service turned away or
 //!   never got), and it leaves the ledger once the turn's cost is in `usage.json`. When the turn's
-//!   saved report has no cost (another of its requests had no price), its known costs aren't in
+//!   saved report has no cost (another request had no price or usage), its known costs aren't in
 //!   `usage.json` either: they are kept as below;
 //! - at its worst case when what it cost can't be known (an answer cut off, a wait that ran out
-//!   after the request was sent, a stop). No turn's report includes that cost, so it is kept until
+//!   after the request was sent, missing usage, a stop). No turn's report includes that cost, so it is kept until
 //!   the build run that made it ends: a few such requests can use up the rest of the limit, and
 //!   the card that then asks says so.
 //!
@@ -111,12 +111,20 @@ fn counts(h: &Hold, now: u64, pid: u32, live: &BTreeSet<String>) -> bool {
     fresh && sane
 }
 
-/// What a request could cost at most: `input_tokens` at the dearer of the input and cache-write
-/// rates, plus `max_tokens` of output. `None` when no price is known for `model`.
-pub(crate) fn worst_case(model: &str, input_tokens: u64, max_tokens: u32, prices: &BTreeMap<String, Price>) -> Option<f64> {
-    let price = prices.get(model).copied().or_else(|| crate::price::builtin(model))?;
-    let input = price.input_per_mtok.max(price.cache_write_per_mtok.unwrap_or(price.input_per_mtok * 1.25));
-    let usd = input_tokens as f64 * input / 1_000_000.0 + f64::from(max_tokens) * price.output_per_mtok / 1_000_000.0;
+/// What a request could cost at most: `input_tokens` at the highest input or cache
+/// rate, plus `max_tokens` of output. Input is estimated, so use the higher rate
+/// when the model has tiers. `None` when no price is known for `model`.
+fn worst_case(model: &str, input_tokens: u64, max_tokens: u32, prices: &BTreeMap<String, Price>, openai_standard: bool) -> Option<f64> {
+    let estimate = |price: Price| {
+        let read = price.cache_read_per_mtok.unwrap_or(price.input_per_mtok * 0.1);
+        let write = price.cache_write_per_mtok.unwrap_or(price.input_per_mtok * 1.25);
+        let input = price.input_per_mtok.max(read).max(write);
+        input_tokens as f64 * input / 1_000_000.0 + f64::from(max_tokens) * price.output_per_mtok / 1_000_000.0
+    };
+    let requested = crate::price::for_request(model, None, prices, openai_standard)?;
+    // If the reply identifies its snapshot, an exact snapshot override wins over the alias.
+    let snapshot = crate::price::openai_snapshot(model, openai_standard).and_then(|id| prices.get(id)).copied();
+    let usd = std::iter::once(requested).chain(snapshot).map(estimate).reduce(f64::max)?;
     usd.is_finite().then_some(usd)
 }
 
@@ -276,6 +284,7 @@ impl SpendGate {
         input_tokens: u64,
         max_tokens: u32,
         prices: &BTreeMap<String, Price>,
+        openai_standard: bool,
     ) -> Result<Option<HoldTicket>, HeldBack> {
         let (unheld, unpriced) = {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -290,7 +299,7 @@ impl SpendGate {
             LimitRead::Unreadable => return Err(self.refuse(Spend::ProjectUnreadable)),
             LimitRead::Known(Some(limit)) => limit,
         };
-        let Some(next) = worst_case(model, input_tokens, max_tokens, prices) else {
+        let Some(next) = worst_case(model, input_tokens, max_tokens, prices, openai_standard) else {
             return if unpriced { Ok(None) } else { Err(self.refuse(Spend::UnknownPrice { limit })) };
         };
         let id = format!("{}-{}", self.owner, craft_anything_engine::inbox::next_counter());
@@ -385,7 +394,7 @@ impl SpendGate {
     /// Save a finished turn's cost with `save`, under the ledger's lock. When it was saved, this
     /// run's reservations settled at a known cost are in `usage.json` now if the saved report
     /// `carried` a cost: they leave, as they are counted there. If it carried none (another request
-    /// of the turn had no price), their cost isn't in `usage.json`, so they are kept until the run
+    /// had no price or usage), their cost isn't in `usage.json`, so they are kept until the run
     /// ends, as one whose cost isn't known is; a later turn's save, which never includes them,
     /// doesn't take them away.
     /// A ledger that can't be locked doesn't stop the save; the reservations then wait for the next.
@@ -493,7 +502,7 @@ mod tests {
     }
 
     fn million(gate: &Arc<SpendGate>) -> Result<Option<HoldTicket>, HeldBack> {
-        gate.reserve("m", 500_000, 500_000, &priced())
+        gate.reserve("m", 500_000, 500_000, &priced(), false)
     }
 
     /// A request whose worst case would pass the limit isn't reserved, and the gate says why.
@@ -693,10 +702,10 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let limited = project(other.path(), Some(10.0), 0.0);
         let gate = SpendGate::new(&limited);
-        assert!(gate.reserve("unpriced", 1, 1, &priced()).is_err());
+        assert!(gate.reserve("unpriced", 1, 1, &priced(), false).is_err());
         assert!(matches!(gate.take_refused(), Some(Spend::UnknownPrice { .. })));
         gate.allow_unpriced();
-        assert!(matches!(gate.reserve("unpriced", 1, 1, &priced()), Ok(None)), "allowed for this turn");
+        assert!(matches!(gate.reserve("unpriced", 1, 1, &priced(), false), Ok(None)), "allowed for this turn");
         gate.new_turn();
         std::fs::create_dir_all(limited.join("inbox")).unwrap();
         std::fs::write(limited.join(LEDGER_FILE), b"{ not json").unwrap();
@@ -708,9 +717,149 @@ mod tests {
     /// The worst case is the input at its dearer rate plus every output token allowed.
     #[test]
     fn the_worst_case_grows_with_input_and_output() {
-        let small = worst_case("claude-opus-5-5", 1_000, 1_000, &BTreeMap::new()).unwrap();
-        assert!(worst_case("claude-opus-5-5", 100_000, 1_000, &BTreeMap::new()).unwrap() > small);
-        assert!(worst_case("claude-opus-5-5", 1_000, 64_000, &BTreeMap::new()).unwrap() > small);
-        assert_eq!(worst_case("unpriced", 1, 1, &BTreeMap::new()), None);
+        let small = worst_case("claude-opus-5-5", 1_000, 1_000, &BTreeMap::new(), false).unwrap();
+        assert!(worst_case("claude-opus-5-5", 100_000, 1_000, &BTreeMap::new(), false).unwrap() > small);
+        assert!(worst_case("claude-opus-5-5", 1_000, 64_000, &BTreeMap::new(), false).unwrap() > small);
+        assert_eq!(worst_case("unpriced", 1, 1, &BTreeMap::new(), false), None);
+    }
+
+    #[test]
+    fn openai_review_missing_usage_keeps_the_shared_hold_after_saving() {
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use crate::tests::{chat_sse, mock, run};
+        use serde_json::json;
+
+        // Synthetic replies distinguish absent, partial, explicit zero and measured usage.
+        for (counts, complete) in [
+            (json!(null), false),
+            (json!({"prompt_tokens":10}), false),
+            (json!({"prompt_tokens":0,"completion_tokens":0}), true),
+            (json!({"prompt_tokens":10,"completion_tokens":5}), true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = project(dir.path(), Some(0.10), 0.0);
+            let gate = SpendGate::new(&root);
+            let reply = chat_sse(&[json!({
+                "choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}],
+                "usage": counts
+            })]);
+            let (url, _) = mock(vec![(200, "text/event-stream", reply)]);
+            let model = crate::openai::OpenAi::compatible("Mock", &url, None, "m");
+            let slot = ModelSlot {
+                name: "Mock".into(),
+                model: Box::new(model),
+                local: false,
+                effort: None,
+                max_turns: 1,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let host = Arc::new(EngineHost(Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::testing::session()))));
+            let cfg = LoopConfig { spend_gate: Some(gate.clone()), prices: priced(), ..Default::default() };
+            let mut conversation: Box<dyn crate::Conversation> = Box::new(ApiConversation::start(host, vec![slot], cfg).unwrap());
+            let events = run(&mut conversation, "Ready?");
+            let Some(crate::AgentEvent::TurnDone { cost_usd, tokens_unknown, .. }) = events.last() else { panic!("{events:?}") };
+            assert_eq!(cost_usd.is_some(), complete, "{counts}");
+            assert_eq!(*tokens_unknown, !complete, "{counts}");
+            gate.recorded_with(cost_usd.is_some(), || ProjectUsage::update(&root, |u| u.add_turn(0, 0, *cost_usd, false))).unwrap();
+            let other = SpendGate::new(&root);
+            assert_eq!(other.reserve("m", 0, 90_000, &priced(), false).is_ok(), complete, "{counts}");
+        }
+    }
+
+    #[test]
+    fn openai_review_reserves_the_long_rate_for_an_estimated_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project(dir.path(), Some(6.0), 0.0);
+        let gate = SpendGate::new(&root);
+        let decision = gate.reserve("gpt-6.3-astra", 272_000, 64_000, &BTreeMap::new(), true);
+        assert!(decision.is_err(), "{decision:?}");
+        let reason = gate.take_refused();
+        assert!(matches!(reason, Some(Spend::Next { .. })), "{reason:?}");
+    }
+
+    #[test]
+    fn openai_alias_settlement_uses_the_same_eligible_overrides_as_admission() {
+        use crate::agent::{ApiConversation, EngineHost, LoopConfig, ModelSlot};
+        use crate::model::{ChatModel, Delta, Stop, TurnRequest, TurnResult};
+        use crate::tests::{openai_reply, run};
+        use serde_json::json;
+
+        // Synthetic Chat Completions payload with the official client's billing identity.
+        struct Snapshot(crate::openai::OpenAi);
+        impl ChatModel for Snapshot {
+            fn model(&self) -> String {
+                self.0.model()
+            }
+
+            fn uses_openai_standard_rates(&self) -> bool {
+                self.0.uses_openai_standard_rates()
+            }
+
+            fn turn(&mut self, _: &TurnRequest<'_>, _: &mut dyn FnMut(Delta), _: &Stop) -> Result<TurnResult, ToolError> {
+                Ok(openai_reply(
+                    &[json!({
+                        "model":"gpt-5-2025-08-07",
+                        "choices":[{"delta":{"content":"Ready."},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":1_000,"completion_tokens":1_000}
+                    })],
+                    &self.model(),
+                ))
+            }
+        }
+
+        let alias = ("gpt-5".to_string(), Price { input_per_mtok: 0.5, output_per_mtok: 5.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+        let snapshot =
+            ("gpt-5-2025-08-07".to_string(), Price { input_per_mtok: 2.0, output_per_mtok: 30.0, cache_read_per_mtok: None, cache_write_per_mtok: None });
+        for (prices, limit, expected) in [
+            (BTreeMap::from([alias.clone()]), 0.40, Some(0.0055)),
+            (BTreeMap::from([snapshot.clone()]), 0.80, None),
+            (BTreeMap::from([snapshot.clone()]), 3.0, Some(0.032)),
+            (BTreeMap::from([alias.clone(), snapshot.clone()]), 0.40, None),
+            (BTreeMap::from([alias, snapshot]), 3.0, Some(0.032)),
+            (BTreeMap::new(), 1.0, Some(0.01125)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = project(dir.path(), Some(limit), 0.0);
+            let gate = SpendGate::new(&root);
+            let model = Snapshot(crate::openai::OpenAi::official(None, String::new(), "gpt-5"));
+            let slot = ModelSlot {
+                name: "Mock".into(),
+                model: Box::new(model),
+                local: false,
+                effort: None,
+                max_turns: 1,
+                context_tokens: 0,
+                tools: Default::default(),
+            };
+            let host = Arc::new(EngineHost(Arc::new(craft_anything_engine::Engine::new(craft_anything_engine::testing::session()))));
+            let cfg = LoopConfig { spend_gate: Some(gate.clone()), prices, ..Default::default() };
+            let mut conversation: Box<dyn crate::Conversation> = Box::new(ApiConversation::start(host, vec![slot], cfg).unwrap());
+            let events = run(&mut conversation, "Ready?");
+            let Some(crate::AgentEvent::TurnDone { cost_usd, .. }) = events.last() else { panic!("{events:?}") };
+            if let Some(expected) = expected {
+                assert!((cost_usd.unwrap() - expected).abs() < 1e-9, "{events:?}");
+                assert!((held_in(&read(&root).unwrap()).0 - expected).abs() < 1e-9);
+                gate.recorded_with(true, || ProjectUsage::update(&root, |u| u.add_turn(1_000, 1_000, *cost_usd, false))).unwrap();
+                assert!((ProjectUsage::read(&root).known().unwrap().api_billed_usd - expected).abs() < 1e-9);
+            } else {
+                assert!(matches!(gate.take_refused(), Some(Spend::Next { .. })), "{events:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn openai_review_admission_respects_endpoint_and_exact_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = project(dir.path(), Some(6.0), 0.0);
+        let gate = SpendGate::new(&root);
+        let model = "openai/gpt-6.3-astra";
+        let custom = Price { input_per_mtok: 8.0, output_per_mtok: 40.0, cache_read_per_mtok: None, cache_write_per_mtok: None };
+        let mut prices = BTreeMap::from([("gpt-6.3-astra".into(), custom)]);
+        assert!(gate.reserve(model, 272_000, 64_000, &prices, false).is_err());
+        assert!(matches!(gate.take_refused(), Some(Spend::UnknownPrice { .. })));
+        prices.insert(model.into(), custom);
+        gate.reserve(model, 272_000, 64_000, &prices, false).unwrap().unwrap().settle(Some(0.0));
+        assert!(gate.reserve("gpt-6.3-astra", 272_000, 64_000, &prices, true).unwrap().is_some());
     }
 }

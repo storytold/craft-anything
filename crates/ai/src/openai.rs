@@ -674,6 +674,10 @@ impl ChatModel for OpenAi {
         self.model.clone()
     }
 
+    fn uses_openai_standard_rates(&self) -> bool {
+        self.base_url == OPENAI_BASE
+    }
+
     fn context_window(&self, tag: &Tag) -> Option<crate::window::Window> {
         if !self.asks_window {
             return None;
@@ -928,7 +932,14 @@ impl ChatStream {
         // Some servers say "stop" for tool calls. A limit or refusal must still prevent execution.
         let stop = if has_calls && stop == StopReason::EndTurn { StopReason::ToolUse } else { stop };
         let model = if self.model.is_empty() { fallback_model.to_string() } else { self.model };
-        Ok(TurnResult { message: Msg { role: Speaker::Assistant, blocks }, stop, usage: self.usage, model, follow_up: None })
+        Ok(TurnResult {
+            message: Msg { role: Speaker::Assistant, blocks },
+            stop,
+            usage: self.usage,
+            usage_incomplete: self.prompt_tokens.is_none() || !self.said.output,
+            model,
+            follow_up: None,
+        })
     }
 }
 
@@ -1392,6 +1403,7 @@ mod tests {
             message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.into() }] },
             stop: StopReason::EndTurn,
             usage: Usage::default(),
+            usage_incomplete: false,
             model: String::new(),
             follow_up: None,
         };
@@ -1471,6 +1483,7 @@ mod tests {
             message: Msg { role: Speaker::Assistant, blocks: vec![Block::Text { text: text.into() }] },
             stop: StopReason::EndTurn,
             usage: Usage::default(),
+            usage_incomplete: false,
             model: String::new(),
             follow_up: None,
         };
