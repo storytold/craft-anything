@@ -50,12 +50,13 @@ pub struct InboxDir(pub PathBuf);
 
 /// Ask the person (through the session's inbox) to allow one consent-gated call of tool `name`.
 /// `None` when the session has no inbox. Used by our MCP server and by a build on an API model,
-/// so both ask the same way (#1938).
+/// so both ask the same way (#1938). `posted` runs once the card is in the inbox, before the wait:
+/// a build relays it to the app and the CLI there, since its own loop is the one waiting.
 ///
 /// "Always for this project" is remembered in the project (the inbox's folder is the project's,
 /// `allowed_actions` as `tool:<id>`), and a tool the person already always allowed isn't asked
 /// about again (#563: it was asked every time, whatever was chosen).
-pub fn ask_consent(engine: &crate::Engine, name: &str, why: &str, cancelled: &dyn Fn() -> bool) -> Result<Option<bool>, ToolError> {
+pub fn ask_consent(engine: &crate::Engine, name: &str, why: &str, cancelled: &dyn Fn() -> bool, posted: &mut dyn FnMut()) -> Result<Option<bool>, ToolError> {
     let Some(dir) = engine.session().ext.get::<InboxDir>() else { return Ok(None) };
     let inbox = Inbox::new(dir.0.clone());
     let kind = format!("tool:{name}");
@@ -65,6 +66,7 @@ pub fn ask_consent(engine: &crate::Engine, name: &str, why: &str, cancelled: &dy
     }
     let title = engine.registry().get(name).map(|s| s.title).unwrap_or(name);
     let id = inbox.post(RequestKind::Approval, &format!("Allow: {title}"), why, Vec::new(), false, Some(kind.clone()))?;
+    posted();
     let answer = inbox.try_wait(&id, Duration::from_secs(30 * 60), cancelled)?;
     let allowed = answer.as_ref().and_then(|a| a.allow).unwrap_or(false);
     if allowed

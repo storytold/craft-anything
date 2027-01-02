@@ -626,7 +626,7 @@ impl Server {
     /// Ask the person (through the session's inbox) to allow one consent-gated call. `None` when
     /// there is no inbox.
     fn ask_consent(&self, name: &str, why: &str, token: &CancelToken) -> Result<Option<bool>, ToolError> {
-        craft_anything_engine::inbox::ask_consent(&self.engine, name, why, &|| token.is_cancelled())
+        craft_anything_engine::inbox::ask_consent(&self.engine, name, why, &|| token.is_cancelled(), &mut || {})
     }
 
     fn success_body(&self, name: &str, out: &ToolOutput) -> Value {
