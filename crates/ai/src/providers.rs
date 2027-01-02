@@ -106,6 +106,15 @@ pub const PROVIDERS: &[Provider] = &[
         default_model: "anthropic/claude-opus-5-5",
         catalog_id: "requesty",
     },
+    Provider {
+        name: "AI API (aiapi.network)",
+        kind: BackendKind::OpenaiCompatible,
+        base_url: "https://api.aiapi.network/v1",
+        key_env: "AIAPI_NETWORK_API_KEY",
+        alt_key_env: None,
+        default_model: "deepseek-v4.1-flash",
+        catalog_id: "aiapi-network",
+    },
 ];
 
 impl Provider {
@@ -281,5 +290,19 @@ mod tests {
         assert!(of_base("https://router.requesty.ai.example.test/v1").is_none());
         let found = env_key_with("https://router.requesty.ai/v1", |name| (name == "REQUESTY_API_KEY").then(|| "k".to_string()));
         assert_eq!(found.as_deref(), Some("k"));
+    }
+
+    /// AI API's key goes to its own host only, and the generic `AI_API_KEY`, which may belong to
+    /// another service, is not read for it.
+    #[test]
+    fn aiapi_network_key_goes_to_its_own_host_only() {
+        let base = "https://api.aiapi.network/v1";
+        let p = of_base(base).expect("AI API row");
+        assert_eq!(of_base("https://api.aiapi.network"), Some(p));
+        assert!(of_base("http://api.aiapi.network/v1").is_none());
+        assert!(of_base("https://api.aiapi.network.example.test/v1").is_none());
+        let found = env_key_with(base, |name| (name == "AIAPI_NETWORK_API_KEY").then(|| "k".to_string()));
+        assert_eq!(found.as_deref(), Some("k"));
+        assert_eq!(env_key_with(base, |name| (name == "AI_API_KEY").then(|| "k".to_string())), None);
     }
 }
