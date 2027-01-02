@@ -48,7 +48,8 @@ pub fn complete(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return None;
     }
-    let matches: Vec<&str> = COMMANDS.iter().filter(|(n, _)| n.starts_with(name)).map(|(n, _)| *n).collect();
+    let needle = name.to_ascii_lowercase();
+    let matches: Vec<&str> = COMMANDS.iter().filter(|(n, _)| n.starts_with(&needle)).map(|(n, _)| *n).collect();
     if matches.len() == 1 { Some(matches[0]) } else { None }
 }
 
@@ -76,6 +77,10 @@ mod tests {
         assert_eq!(complete("b"), Some("btw"));
         assert_eq!(complete("bt"), Some("btw"));
         assert_eq!(complete("ap"), Some("approvals"));
+        // #3435: completion is case-insensitive, like the command parser (read uses eq_ignore_ascii_case).
+        assert_eq!(complete("B"), Some("btw"));
+        assert_eq!(complete("BTW"), Some("btw"));
+        assert_eq!(complete("AP"), Some("approvals"));
         assert_eq!(complete(""), None);
         assert_eq!(complete("x"), None);
     }
