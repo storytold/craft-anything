@@ -10,6 +10,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 schemars = { workspace = true }
 craft-anything-evidence = { workspace = true }
@@ -20,6 +23,7 @@ craft-anything-platform = { workspace = true }
 craft-nightly = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 log = { workspace = true }
 regex = { workspace = true }
 # Already present transitively; explicit language tags use ICU's parser.
