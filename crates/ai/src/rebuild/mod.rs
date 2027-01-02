@@ -78,6 +78,8 @@ use output::*;
 pub use output::{built_program, launch, site_dir};
 pub use runs::{RunSet, Started, Stopped, keep_queue_moving};
 pub use stand_in::StandIns;
+#[cfg(test)]
+pub(crate) use tests::{LOG, LOG_TESTS, THIS_THREAD_LOG};
 
 pub use craft_anything_engine::workspace::Step;
 
